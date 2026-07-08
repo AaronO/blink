@@ -9,7 +9,7 @@
 #define OWC_JIT_VERSION 0
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
-#define OWC_JIT_HOT_THRESHOLD_DEFAULT 50
+#define OWC_JIT_HOT_THRESHOLD_DEFAULT 500
 #endif
 
 #ifndef OWC_JIT_VERIFY
@@ -44,6 +44,7 @@ void OwcJitCommitStashIfNeeded(struct Machine *);
 void OwcJitEndOp(struct Machine *);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitAppendRecord(struct JitBlock *, unsigned, void *, u64, u64, u64);
+bool OwcJitAppendEndOpIfNeeded(struct JitBlock *);
 bool OwcJitAppendOp(struct JitBlock *, void (*)(struct Machine *, u64, i64, u64),
                     u64, i64, u64);
 

@@ -528,9 +528,113 @@ static bool IsPure(u64 rde) {
   }
 }
 
+#ifdef OWC_JIT
+static bool OwcJitCanDeferIp(u64 rde) {
+  switch (Mopcode(rde)) {
+    case 0x004:            // add al,Ib
+    case 0x005:            // add rax,Ivds
+    case 0x00C:            // or al,Ib
+    case 0x00D:            // or rax,Ivds
+    case 0x014:            // adc al,Ib
+    case 0x015:            // adc rax,Ivds
+    case 0x01C:            // sbb al,Ib
+    case 0x01D:            // sbb rax,Ivds
+    case 0x024:            // and al,Ib
+    case 0x025:            // and rax,Ivds
+    case 0x02C:            // sub al,Ib
+    case 0x02D:            // sub rax,Ivds
+    case 0x034:            // xor al,Ib
+    case 0x035:            // xor rax,Ivds
+    case 0x03C:            // cmp al,Ib
+    case 0x03D:            // cmp rax,Ivds
+    case 0x090:            // nop
+    case 0x091 ... 0x097:  // xchg rax,rN
+    case 0x098:            // sax
+    case 0x099:            // convert
+    case 0x09E:            // sahf
+    case 0x09F:            // lahf
+    case 0x0B0 ... 0x0BF:  // mov imm,reg
+    case 0x0D6:            // salc
+    case 0x0F5:            // cmc
+    case 0x0F8:            // clc
+    case 0x0F9:            // stc
+    case 0x1C8 ... 0x1CF:  // bswap
+      return true;
+    case 0x000:
+    case 0x001:
+    case 0x002:
+    case 0x003:
+    case 0x008:
+    case 0x009:
+    case 0x00A:
+    case 0x00B:
+    case 0x010:
+    case 0x011:
+    case 0x012:
+    case 0x013:
+    case 0x018:
+    case 0x019:
+    case 0x01A:
+    case 0x01B:
+    case 0x020:
+    case 0x021:
+    case 0x022:
+    case 0x023:
+    case 0x028:
+    case 0x029:
+    case 0x02A:
+    case 0x02B:
+    case 0x030:
+    case 0x031:
+    case 0x032:
+    case 0x033:
+    case 0x038:
+    case 0x039:
+    case 0x03A:
+    case 0x03B:
+    case 0x080:
+    case 0x081:
+    case 0x082:
+    case 0x083:
+    case 0x084:
+    case 0x085:
+    case 0x086:
+    case 0x087:
+    case 0x088:
+    case 0x089:
+    case 0x08A:
+    case 0x08B:
+    case 0x0C0:
+    case 0x0C1:
+    case 0x0D0:
+    case 0x0D1:
+    case 0x0D2:
+    case 0x0D3:
+    case 0x140 ... 0x14F:
+    case 0x190 ... 0x19F:
+    case 0x210:
+    case 0x214:
+    case 0x215:
+    case 0x308:
+    case 0x309:
+    case 0x30A:
+    case 0x30B:
+    case 0x320:
+    case 0x322:
+      return IsModrmRegister(rde);
+    default:
+      return false;
+  }
+}
+#endif
+
 static bool MustUpdateIp(P) {
 #ifdef OWC_JIT
-  return true;
+  u64 next;
+  if (!OwcJitCanDeferIp(rde)) return true;
+  next = m->ip + Oplength(rde);
+  if (GetJitHook(&m->system->jit, next)) return true;
+  return false;
 #else
   u64 next;
   if (!IsPure(rde)) return true;
@@ -624,6 +728,9 @@ void CompletePath(P) {
 
 void FinishPath(struct Machine *m) {
   unassert(IsMakingPath(m));
+#ifdef OWC_JIT
+  OwcJitAppendEndOpIfNeeded(m->path.jb);
+#endif
   FlushCod(m->path.jb);
   STATISTIC(path_longest_bytes =
                 MAX(path_longest_bytes, m->path.jb->index - m->path.jb->start));
@@ -684,6 +791,7 @@ void AddPath_StartOp(P) {
     m->path.skew += Oplength(rde);
   }
   m->reserving = false;
+  m->path.jb->owc_needs_end_op = true;
 #else
 #if LOG_CPU
   Jitter(A, "qmq", LogCpu);
@@ -743,7 +851,9 @@ void AddPath_StartOp(P) {
 
 void AddPath_EndOp(P) {
 #ifdef OWC_JIT
-  OwcJitAppendRecord(m->path.jb, kOwcJitSigM, (void *)OwcJitEndOp, 0, 0, 0);
+  if (m->reserving) {
+    OwcJitAppendEndOpIfNeeded(m->path.jb);
+  }
 #else
   _Static_assert(offsetof(struct Machine, stashaddr) < 128, "");
   if (m->reserving) {

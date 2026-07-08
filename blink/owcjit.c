@@ -204,6 +204,15 @@ void OwcJitEndOp(struct Machine *m) {
   m->reserving = false;
 }
 
+bool OwcJitAppendEndOpIfNeeded(struct JitBlock *jb) {
+  if (!jb || !jb->owc_needs_end_op) return true;
+  if (!OwcJitAppendRecord(jb, kOwcJitSigM, (void *)OwcJitEndOp, 0, 0, 0)) {
+    return false;
+  }
+  jb->owc_needs_end_op = false;
+  return true;
+}
+
 static bool OwcJitCanVerifyOp(u64 rde) {
   switch (Mopcode(rde)) {
     case 0x004:  // add al,Ib

@@ -200,6 +200,7 @@ struct JitBlock {
   unsigned owc_steps;
   bool owc_failed;
   bool owc_verify_safe;
+  bool owc_needs_end_op;
 #endif
 };
 

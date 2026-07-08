@@ -8,7 +8,7 @@ RIPs stay on the interpreter and never allocate an OJIT buffer or call
 `owc.jit_compile`.
 
 Hotness is counted in Blink's OWC hook table, keyed by guest RIP. A block becomes
-eligible when its count reaches `OWC_JIT_HOT_THRESHOLD_DEFAULT`, currently `50`.
+eligible when its count reaches `OWC_JIT_HOT_THRESHOLD_DEFAULT`, currently `500`.
 `OWC_JIT_HOT_THRESHOLD=1` restores eager behavior. `OWC_JIT_HOT_THRESHOLD=0`,
 `off`, `false`, `disabled`, `inf`, or `infinity` disables OWC JIT at Blink's gate;
 `OWC_JIT_DISABLE=1` does the same. The threshold may also be set at build time with
