@@ -394,10 +394,19 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
     memset(&m->freelist, 0, sizeof(m->freelist));
     memset(&m->pagelocks, 0, sizeof(m->pagelocks));
     ResetInstructionCache(m);
+    atomic_store_explicit(&m->attention, false, memory_order_relaxed);
+    atomic_store_explicit(&m->killed, false, memory_order_relaxed);
     m->insyscall = false;
     m->nofault = false;
+    m->restored = false;
+    m->selfmodifying = false;
+    m->reserving = false;
     m->sysdepth = 0;
     m->sigdepth = 0;
+    m->interrupted = false;
+    m->trapno = 0;
+    m->segvcode = 0;
+    m->stashaddr = 0;
     m->signals = 0;
   } else {
     memset(m, 0, sizeof(*m));

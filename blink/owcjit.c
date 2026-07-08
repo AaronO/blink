@@ -196,6 +196,14 @@ void OwcJitCommitStashIfNeeded(struct Machine *m) {
   }
 }
 
+void OwcJitEndOp(struct Machine *m) {
+  if (m->stashaddr) {
+    CommitStash(m);
+  }
+  m->oplen = 0;
+  m->reserving = false;
+}
+
 static bool OwcJitCanVerifyOp(u64 rde) {
   switch (Mopcode(rde)) {
     case 0x004:  // add al,Ib

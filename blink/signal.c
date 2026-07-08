@@ -103,6 +103,8 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
   Write64(sf.uc.rip, m->ip);
   Write64(sf.uc.eflags, m->flags);
   Write16(sf.fp.cwd, m->fpu.cw);
+  Write32(sf.fp.mxcsr, m->mxcsr);
+  Write32(sf.fp.mxcr_mask, 0xffff);
 #ifndef DISABLE_X87
   Write16(sf.fp.swd, m->fpu.sw);
   Write16(sf.fp.ftw, m->fpu.tw);
@@ -199,6 +201,7 @@ void SigRestore(struct Machine *m) {
   memcpy(m->ax, sf.uc.rax, 8);
   memcpy(m->cx, sf.uc.rcx, 8);
   m->fpu.cw = Read16(sf.fp.cwd);
+  m->mxcsr = Read32(sf.fp.mxcsr);
   memcpy(m->sp, sf.uc.rsp, 8);
 #ifndef DISABLE_X87
   m->fpu.sw = Read16(sf.fp.swd);

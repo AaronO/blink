@@ -41,6 +41,7 @@ void OwcJitAddIp(struct Machine *, u64);
 void OwcJitAdvanceIp(struct Machine *, u64);
 void OwcJitSkewIp(struct Machine *, u64, u64);
 void OwcJitCommitStashIfNeeded(struct Machine *);
+void OwcJitEndOp(struct Machine *);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitAppendRecord(struct JitBlock *, unsigned, void *, u64, u64, u64);
 bool OwcJitAppendOp(struct JitBlock *, void (*)(struct Machine *, u64, i64, u64),

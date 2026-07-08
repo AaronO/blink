@@ -208,6 +208,11 @@ static void OwcSchedCleanupJump(struct Machine *m, int rc) {
   m->canhalt = false;
   m->nofault = false;
   m->insyscall = false;
+  if (m->stashaddr) {
+    CommitStash(m);
+  }
+  m->oplen = 0;
+  m->reserving = false;
   CollectPageLocks(m);
   CollectGarbage(m, 0);
   if (IsMakingPath(m)) {

@@ -520,11 +520,15 @@ static bool IsPure(u64 rde) {
 }
 
 static bool MustUpdateIp(P) {
+#ifdef OWC_JIT
+  return true;
+#else
   u64 next;
   if (!IsPure(rde)) return true;
   next = m->ip + Oplength(rde);
   if (GetJitHook(&m->system->jit, next)) return true;
   return false;
+#endif
 }
 
 static void InitPaths(struct System *s) {
@@ -730,8 +734,7 @@ void AddPath_StartOp(P) {
 
 void AddPath_EndOp(P) {
 #ifdef OWC_JIT
-  OwcJitAppendRecord(m->path.jb, kOwcJitSigM,
-                     (void *)OwcJitCommitStashIfNeeded, 0, 0, 0);
+  OwcJitAppendRecord(m->path.jb, kOwcJitSigM, (void *)OwcJitEndOp, 0, 0, 0);
 #else
   _Static_assert(offsetof(struct Machine, stashaddr) < 128, "");
   if (m->reserving) {
