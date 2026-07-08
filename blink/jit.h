@@ -195,14 +195,37 @@ struct JitBlock {
   struct Dll *jumps;
   struct Dll *staged;
   struct Dll *freejumps;
+#ifdef OWC_JIT
+  unsigned owc_records;
+  unsigned owc_steps;
+  bool owc_failed;
+  bool owc_verify_safe;
+#endif
 };
 
+#ifdef OWC_JIT
+struct OwcJitHook {
+  u64 virt;
+  uintptr_t func;
+  unsigned steps;
+  bool verify;
+  bool verify_safe;
+  bool blacklisted;
+};
+
+struct JitHooks {
+  unsigned i;
+  unsigned n;
+  struct OwcJitHook *p;
+};
+#else
 struct JitHooks {
   unsigned i;
   _Atomic(unsigned) n;
   _Atomic(_Atomic(int) *) funcs;
   _Atomic(_Atomic(uintptr_t) *) virts;
 };
+#endif
 
 struct Jit {
   int staging;

@@ -30,7 +30,7 @@
  */
 
 bool FuseBranchTest(P) {
-#ifdef HAVE_JIT
+#if defined(HAVE_JIT) && !defined(OWC_JIT)
   i64 bdisp;
   u8 *p, jcc, jlen;
   if (RegLog2(rde) < 2) {
@@ -144,7 +144,7 @@ bool FuseBranchTest(P) {
 }
 
 bool FuseBranchCmp(P, bool imm) {
-#ifdef HAVE_JIT
+#if defined(HAVE_JIT) && !defined(OWC_JIT)
   i64 bdisp;
   u8 *p, jcc, jlen;
   if (RegLog2(rde) < 2) {

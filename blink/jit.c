@@ -116,7 +116,7 @@ const u8 kJitRes[2] = {kJitRes0, kJitRes1};
 const u8 kJitArg[4] = {kJitArg0, kJitArg1, kJitArg2, kJitArg3};
 const u8 kJitSav[5] = {kJitSav0, kJitSav1, kJitSav2, kJitSav3, kJitSav4};
 
-#ifdef HAVE_JIT
+#if defined(HAVE_JIT) && !defined(OWC_JIT)
 
 #define ACTION_MOVE    0x010000
 #define ACTION(a)      ((0xff0000 & a))
@@ -2052,4 +2052,4 @@ bool AppendJitTrap(struct JitBlock *jb) {
   return AppendJit(jb, buf, sizeof(buf));
 }
 
-#endif /* HAVE_JIT */
+#endif /* HAVE_JIT && !OWC_JIT */

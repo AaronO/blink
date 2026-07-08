@@ -386,6 +386,10 @@ __attribute__((import_module("owc"), import_name("boot_info"))) int32_t
 OwcImportBootInfo(char *, int32_t);
 __attribute__((import_module("owc"), import_name("sched_yield"))) int32_t
 OwcImportSchedYield(void);
+__attribute__((import_module("owc"), import_name("jit_compile"))) int32_t
+OwcImportJitCompile(const void *, int32_t);
+__attribute__((import_module("owc"), import_name("jit_free"))) int32_t
+OwcImportJitFree(uintptr_t);
 
 int OwcErrno(int64_t);
 int OwcReturn(int64_t);

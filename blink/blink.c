@@ -390,7 +390,11 @@ int main(int argc, char *argv[]) {
   InitMap();
 #ifdef OWC_WASM
   FLAG_nolinear = true;
+#ifdef OWC_JIT
+  FLAG_nojit = getenv("BLINK_DISABLE_JIT") != 0;
+#else
   FLAG_nojit = true;
+#endif
 #ifndef DISABLE_VFS
   FLAG_prefix = getenv("BLINK_PREFIX");
 #endif

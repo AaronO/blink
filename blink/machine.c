@@ -43,6 +43,9 @@
 #include "blink/macros.h"
 #include "blink/map.h"
 #include "blink/modrm.h"
+#ifdef OWC_JIT
+#include "blink/owcjit.h"
+#endif
 #include "blink/random.h"
 #include "blink/signal.h"
 #include "blink/sse.h"
@@ -431,7 +434,7 @@ static void OpMovImm(P) {
 // we want to have independent jit paths jump directly into one another
 // to avoid having control flow drop back to the main interpreter loop.
 void Connect(P, u64 pc, bool avoid_cycles) {
-#ifdef HAVE_JIT
+#if defined(HAVE_JIT) && !defined(OWC_JIT)
   void *jump;
   uintptr_t f;
   STATISTIC(++path_connected_total);
@@ -2130,6 +2133,9 @@ static void GeneralDispatch(P) {
       IsMakingPath(m) && (m->ip & -4096) != (m->path.start & -4096);
   if (IsMakingPath(m) &&
       (opclass == kOpPrecious || opclass == kOpSerializing ||
+#ifdef OWC_JIT
+       opclass == kOpBranching ||
+#endif
        op_overlaps_page_boundary || path_would_overlap_page_boundary)) {
     // complete path where last instruction in path is previously run op
     CompletePath(A);
@@ -2137,6 +2143,9 @@ static void GeneralDispatch(P) {
   // if we're in a jit path, or we're able to create a new path
   if (IsMakingPath(m) ||
       (opclass != kOpPrecious && opclass != kOpSerializing &&
+#ifdef OWC_JIT
+       opclass != kOpBranching &&
+#endif
        !op_overlaps_page_boundary && CanJit(m) && CreatePath(A))) {
     // begin adding this op to the jit path
     unassert(opclass == kOpNormal || opclass == kOpBranching);
@@ -2186,6 +2195,26 @@ void ExecuteInstruction(struct Machine *m) {
   LogCpu(m);
 #endif
 #ifdef HAVE_JIT
+#ifdef OWC_JIT
+  uintptr_t func;
+  unassert(m->canhalt);
+  if (CanJit(m)) {
+    if ((func = GetJitHook(&m->system->jit, m->ip))) {
+      if (IsMakingPath(m)) {
+        CompletePath(DISPATCH_NOTHING);
+      }
+      if (func == (uintptr_t)JitlessDispatch) {
+        JitlessDispatch(DISPATCH_NOTHING);
+      } else {
+        OwcJitEnter(m, func);
+      }
+      return;
+    }
+    GeneralDispatch(DISPATCH_NOTHING);
+  } else {
+    JitlessDispatch(DISPATCH_NOTHING);
+  }
+#else
   u8 *dst;
   nexgen32e_f func;
   unassert(m->canhalt);
@@ -2225,6 +2254,7 @@ void ExecuteInstruction(struct Machine *m) {
   } else {
     JitlessDispatch(DISPATCH_NOTHING);
   }
+#endif
 #else
   JitlessDispatch(DISPATCH_NOTHING);
 #endif

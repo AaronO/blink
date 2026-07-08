@@ -1,0 +1,43 @@
+#ifndef BLINK_OWCJIT_H_
+#define BLINK_OWCJIT_H_
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "blink/types.h"
+
+#define OWC_JIT_MAGIC   0x4F4A4954u
+#define OWC_JIT_VERSION 0
+
+#ifndef OWC_JIT_VERIFY
+#define OWC_JIT_VERIFY 1
+#endif
+
+struct JitBlock;
+struct Machine;
+
+enum OwcJitSig {
+  kOwcJitSigM = 0,
+  kOwcJitSigM1 = 1,
+  kOwcJitSigM2 = 2,
+  kOwcJitSigM3 = 3,
+};
+
+#ifdef OWC_JIT_MOCK
+intptr_t owc_jit_compile(const void *, int);
+int owc_jit_free(uintptr_t);
+bool OwcJitMockRememberFunction(u32, void *);
+#else
+#include "blink/owc.h"
+#endif
+
+void OwcJitEnter(struct Machine *, uintptr_t);
+void OwcJitAddIp(struct Machine *, u64);
+void OwcJitAdvanceIp(struct Machine *, u64);
+void OwcJitSkewIp(struct Machine *, u64, u64);
+void OwcJitCommitStashIfNeeded(struct Machine *);
+void OwcJitMarkPathOp(struct JitBlock *, u64);
+bool OwcJitAppendRecord(struct JitBlock *, unsigned, void *, u64, u64, u64);
+bool OwcJitAppendOp(struct JitBlock *, void (*)(struct Machine *, u64, i64, u64),
+                    u64, i64, u64);
+
+#endif /* BLINK_OWCJIT_H_ */

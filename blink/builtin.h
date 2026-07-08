@@ -257,8 +257,9 @@
 #define __SANITIZE_UNDEFINED__
 #endif
 
-#if !defined(DISABLE_JIT) && (defined(__x86_64__) || defined(__aarch64__)) && \
-    !defined(__SANITIZE_MEMORY__) && !defined(__SANITIZE_THREAD__) &&         \
+#if !defined(DISABLE_JIT) &&                                                \
+    (defined(OWC_JIT) || defined(__x86_64__) || defined(__aarch64__)) &&    \
+    !defined(__SANITIZE_MEMORY__) && !defined(__SANITIZE_THREAD__) &&       \
     !defined(__NetBSD__) && !defined(NOJIT) && !defined(__FILC__)
 #define HAVE_JIT
 #endif

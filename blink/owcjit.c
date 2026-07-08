@@ -1,0 +1,737 @@
+/*-*- mode:c;indent-tabs-mode:nil;c-basic-offset:2;tab-width:8;coding:utf-8 -*-*/
+#include "blink/owcjit.h"
+#include "blink/builtin.h"
+
+#if defined(HAVE_JIT) && defined(OWC_JIT)
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "blink/assert.h"
+#include "blink/bitscan.h"
+#include "blink/dll.h"
+#include "blink/endian.h"
+#include "blink/errno.h"
+#include "blink/jit.h"
+#include "blink/log.h"
+#include "blink/machine.h"
+#include "blink/macros.h"
+#include "blink/rde.h"
+#include "blink/stats.h"
+#include "blink/thread.h"
+
+struct OwcJitMachineState {
+  u64 ip;
+  u32 flags;
+  u8 weg[16][8];
+  u8 xmm[16][16];
+  struct DescriptorCache seg[8];
+  struct MachineFpu fpu;
+  u32 mxcsr;
+};
+
+static inline u64 RoundupTwoPow(u64 x) {
+  return x > 1 ? (u64)2 << bsr(x - 1) : x ? 1 : 0;
+}
+
+static void LockJit(struct Jit *jit) {
+  if (jit->threaded) {
+    LOCK(&jit->lock);
+  }
+}
+
+static void UnlockJit(struct Jit *jit) {
+  if (jit->threaded) {
+    UNLOCK(&jit->lock);
+  }
+}
+
+static void SnapshotMachineState(struct OwcJitMachineState *s,
+                                 const struct Machine *m) {
+  s->ip = m->ip;
+  s->flags = m->flags;
+  memcpy(s->weg, m->weg, sizeof(s->weg));
+  memcpy(s->xmm, m->xmm, sizeof(s->xmm));
+  memcpy(s->seg, m->seg, sizeof(s->seg));
+  memcpy(&s->fpu, &m->fpu, sizeof(s->fpu));
+  s->mxcsr = m->mxcsr;
+}
+
+static void RestoreMachineState(struct Machine *m,
+                                const struct OwcJitMachineState *s) {
+  m->ip = s->ip;
+  m->flags = s->flags;
+  memcpy(m->weg, s->weg, sizeof(s->weg));
+  memcpy(m->xmm, s->xmm, sizeof(s->xmm));
+  memcpy(m->seg, s->seg, sizeof(s->seg));
+  memcpy(&m->fpu, &s->fpu, sizeof(s->fpu));
+  m->mxcsr = s->mxcsr;
+  m->oplen = 0;
+  m->stashaddr = 0;
+  m->reserving = false;
+}
+
+static bool EqualMachineState(const struct OwcJitMachineState *a,
+                              const struct OwcJitMachineState *b) {
+  return a->ip == b->ip && a->flags == b->flags &&
+         !memcmp(a->weg, b->weg, sizeof(a->weg)) &&
+         !memcmp(a->xmm, b->xmm, sizeof(a->xmm)) &&
+         !memcmp(a->seg, b->seg, sizeof(a->seg)) &&
+         !memcmp(&a->fpu, &b->fpu, sizeof(a->fpu)) && a->mxcsr == b->mxcsr;
+}
+
+static void InitJitHeader(struct JitBlock *jb) {
+  Write32(jb->addr + 0, OWC_JIT_MAGIC);
+  Write16(jb->addr + 4, OWC_JIT_VERSION);
+  Write16(jb->addr + 6, 0);
+}
+
+static bool GrowJitBuf(struct JitBlock *jb, size_t need) {
+  u8 *p;
+  size_t n;
+  if (need <= (size_t)jb->committed) return true;
+  n = jb->committed ? (size_t)jb->committed : 64;
+  while (n < need) {
+    n += n >> 1;
+  }
+  if (n > kJitBlockSize) return false;
+  if ((p = (u8 *)realloc(jb->addr, n))) {
+    jb->addr = p;
+    jb->committed = n;
+    return true;
+  }
+  return false;
+}
+
+static bool FailJitBlock(struct JitBlock *jb) {
+  jb->owc_failed = true;
+  return false;
+}
+
+static size_t RecordSize(unsigned sig) {
+  if (sig > kOwcJitSigM3) return 0;
+  return 6 + sig * 8;
+}
+
+bool OwcJitAppendRecord(struct JitBlock *jb, unsigned sig, void *fn, u64 a,
+                        u64 b, u64 c) {
+  u32 fn32;
+  size_t n, off;
+  if (!jb || jb->owc_failed) return false;
+  if (!(n = RecordSize(sig))) return FailJitBlock(jb);
+  if (jb->owc_records == 0xffff) return FailJitBlock(jb);
+  fn32 = (u32)(uintptr_t)fn;
+#ifdef OWC_JIT_MOCK
+  if (!OwcJitMockRememberFunction(fn32, fn)) return FailJitBlock(jb);
+#endif
+  off = jb->index;
+  if (!GrowJitBuf(jb, off + n)) return FailJitBlock(jb);
+  jb->addr[off + 0] = sig;
+  jb->addr[off + 1] = 0;
+  Write32(jb->addr + off + 2, fn32);
+  if (sig > 0) Write64(jb->addr + off + 6, a);
+  if (sig > 1) Write64(jb->addr + off + 14, b);
+  if (sig > 2) Write64(jb->addr + off + 22, c);
+  jb->index += n;
+  Write16(jb->addr + 6, ++jb->owc_records);
+  STATISTIC(++owc_jit_records);
+  return true;
+}
+
+bool OwcJitAppendOp(struct JitBlock *jb,
+                    void (*fn)(struct Machine *, u64, i64, u64), u64 rde,
+                    i64 disp, u64 uimm0) {
+  return OwcJitAppendRecord(jb, kOwcJitSigM3, (void *)fn, rde, disp, uimm0);
+}
+
+void OwcJitAddIp(struct Machine *m, u64 oplen) {
+  AddIp(m, (long)oplen);
+}
+
+void OwcJitAdvanceIp(struct Machine *m, u64 oplen) {
+  AdvanceIp(m, (long)oplen);
+}
+
+void OwcJitSkewIp(struct Machine *m, u64 oplen, u64 delta) {
+  SkewIp(m, (long)oplen, (long)delta);
+}
+
+void OwcJitCommitStashIfNeeded(struct Machine *m) {
+  if (m->stashaddr) {
+    CommitStash(m);
+  }
+}
+
+static bool OwcJitCanVerifyOp(u64 rde) {
+  switch (Mopcode(rde)) {
+    case 0x004:  // add al,Ib
+    case 0x005:  // add rax,Ivds
+    case 0x00C:  // or al,Ib
+    case 0x00D:  // or rax,Ivds
+    case 0x014:  // adc al,Ib
+    case 0x015:  // adc rax,Ivds
+    case 0x01C:  // sbb al,Ib
+    case 0x01D:  // sbb rax,Ivds
+    case 0x024:  // and al,Ib
+    case 0x025:  // and rax,Ivds
+    case 0x02C:  // sub al,Ib
+    case 0x02D:  // sub rax,Ivds
+    case 0x034:  // xor al,Ib
+    case 0x035:  // xor rax,Ivds
+    case 0x03C:  // cmp al,Ib
+    case 0x03D:  // cmp rax,Ivds
+    case 0x090:            // nop
+    case 0x091 ... 0x097:  // xchg rax,rN
+    case 0x098:            // sax
+    case 0x099:            // convert
+    case 0x09E:            // sahf
+    case 0x09F:            // lahf
+    case 0x0B0 ... 0x0BF:  // mov imm,reg
+    case 0x0D6:            // salc
+    case 0x0F5:            // cmc
+    case 0x0F8:            // clc
+    case 0x0F9:            // stc
+    case 0x1C8 ... 0x1CF:  // bswap
+      return true;
+    case 0x000:
+    case 0x001:
+    case 0x002:
+    case 0x003:
+    case 0x008:
+    case 0x009:
+    case 0x00A:
+    case 0x00B:
+    case 0x010:
+    case 0x011:
+    case 0x012:
+    case 0x013:
+    case 0x018:
+    case 0x019:
+    case 0x01A:
+    case 0x01B:
+    case 0x020:
+    case 0x021:
+    case 0x022:
+    case 0x023:
+    case 0x028:
+    case 0x029:
+    case 0x02A:
+    case 0x02B:
+    case 0x030:
+    case 0x031:
+    case 0x032:
+    case 0x033:
+    case 0x038:
+    case 0x039:
+    case 0x03A:
+    case 0x03B:
+    case 0x080:
+    case 0x081:
+    case 0x082:
+    case 0x083:
+    case 0x084:
+    case 0x085:
+    case 0x086:
+    case 0x087:
+    case 0x088:
+    case 0x089:
+    case 0x08A:
+    case 0x08B:
+    case 0x0C0:
+    case 0x0C1:
+    case 0x0D0:
+    case 0x0D1:
+    case 0x0D2:
+    case 0x0D3:
+    case 0x0FF:
+    case 0x140 ... 0x14F:
+    case 0x190 ... 0x19F:
+      return IsModrmRegister(rde);
+    default:
+      return false;
+  }
+}
+
+void OwcJitMarkPathOp(struct JitBlock *jb, u64 rde) {
+  if (!OwcJitCanVerifyOp(rde)) {
+    jb->owc_verify_safe = false;
+  }
+  ++jb->owc_steps;
+}
+
+static struct JitBlock *NewJitBlock(void) {
+  struct JitBlock *jb;
+  if ((jb = (struct JitBlock *)calloc(1, sizeof(struct JitBlock)))) {
+    dll_init(&jb->elem);
+    dll_init(&jb->aged);
+    jb->owc_verify_safe = true;
+    jb->index = 8;
+    jb->start = 8;
+    if (!GrowJitBuf(jb, 64)) {
+      free(jb);
+      return 0;
+    }
+    InitJitHeader(jb);
+    STATISTIC(++jit_NewJitBlock);
+  }
+  return jb;
+}
+
+static void FreeJitBlock(struct JitBlock *jb) {
+  if (jb) {
+    free(jb->addr);
+    free(jb);
+    STATISTIC(++jit_frees);
+  }
+}
+
+static int GetHookSlot(struct Jit *jit, u64 virt) {
+  unsigned hash, spot, step;
+  unassert(virt);
+  hash = virt;
+  for (spot = step = 0;; ++step) {
+    spot = (hash + step * ((step + 1) >> 1)) & (jit->hooks.n - 1);
+    if (!jit->hooks.p[spot].virt || jit->hooks.p[spot].virt == virt) {
+      return spot;
+    }
+  }
+}
+
+static bool GrowHooks(struct Jit *jit) {
+  unsigned i, n1, n2;
+  struct OwcJitHook *p1, *p2;
+  n1 = jit->hooks.n;
+  n2 = n1 << 1;
+  p1 = jit->hooks.p;
+  if (!(p2 = (struct OwcJitHook *)calloc(n2, sizeof(*p2)))) return false;
+  jit->hooks.n = n2;
+  jit->hooks.p = p2;
+  jit->hooks.i = 0;
+  for (i = 0; i < n1; ++i) {
+    if (p1[i].virt) {
+      p2[GetHookSlot(jit, p1[i].virt)] = p1[i];
+      ++jit->hooks.i;
+    }
+  }
+  free(p1);
+  return true;
+}
+
+static intptr_t OwcJitHostCompile(const void *desc, int len) {
+#ifdef OWC_JIT_MOCK
+  return owc_jit_compile(desc, len);
+#else
+  return OwcImportJitCompile(desc, len);
+#endif
+}
+
+static int OwcJitHostFree(uintptr_t func) {
+#ifdef OWC_JIT_MOCK
+  return owc_jit_free(func);
+#else
+  return OwcImportJitFree(func);
+#endif
+}
+
+static void FreeCompiled(uintptr_t func) {
+  if (func && func != (uintptr_t)JitlessDispatch) {
+    OwcJitHostFree(func);
+    STATISTIC(++owc_jit_frees);
+  }
+}
+
+static struct JitPage *GetJitPage(struct Jit *jit, i64 addr) {
+  i64 page;
+  struct Dll *e;
+  struct JitPage *jp;
+  page = addr & -4096;
+  for (e = dll_first(jit->pages); e; e = dll_next(jit->pages, e)) {
+    jp = JITPAGE_CONTAINER(e);
+    if (jp->page == page) return jp;
+  }
+  return 0;
+}
+
+static struct JitPage *GetOrCreateJitPage(struct Jit *jit, i64 addr) {
+  i64 page;
+  struct JitPage *jp;
+  page = addr & -4096;
+  if (!(jp = GetJitPage(jit, page))) {
+    if ((jp = (struct JitPage *)calloc(1, sizeof(*jp)))) {
+      dll_init(&jp->elem);
+      jp->page = page;
+      dll_make_first(&jit->pages, &jp->elem);
+      STATISTIC(++jit_NewJitPage);
+    }
+  }
+  return jp;
+}
+
+static bool SetHookUnlocked(struct Jit *jit, u64 virt, uintptr_t func,
+                            bool blacklisted, bool verify_safe, unsigned steps) {
+  int slot;
+  struct JitPage *jp;
+  struct OwcJitHook *h;
+  if (!virt) return true;
+  if (jit->hooks.i == jit->hooks.n / 2 && !GrowHooks(jit)) {
+    DisableJit(jit);
+    return false;
+  }
+  slot = GetHookSlot(jit, virt);
+  h = jit->hooks.p + slot;
+  if (!h->virt) {
+    h->virt = virt;
+    ++jit->hooks.i;
+    STATISTIC(jit_hash_elements = MAX(jit_hash_elements, jit->hooks.i));
+  }
+  if (h->func && h->func != func) {
+    FreeCompiled(h->func);
+  }
+  h->func = func;
+  h->steps = steps;
+  h->blacklisted = blacklisted;
+  h->verify_safe = verify_safe;
+  h->verify = OWC_JIT_VERIFY && func && func != (uintptr_t)JitlessDispatch &&
+              !blacklisted;
+  if (func && func != (uintptr_t)JitlessDispatch &&
+      (jp = GetOrCreateJitPage(jit, virt))) {
+    jp->bitset |= (u64)1 << ((virt & 4095) >> 6);
+  }
+  return true;
+}
+
+static bool SetHook(struct Jit *jit, u64 virt, uintptr_t func, bool blacklisted,
+                    bool verify_safe, unsigned steps) {
+  bool ok;
+  LockJit(jit);
+  ok = SetHookUnlocked(jit, virt, func, blacklisted, verify_safe, steps);
+  UnlockJit(jit);
+  return ok;
+}
+
+static struct OwcJitHook *FindHook(struct Jit *jit, u64 virt) {
+  int slot;
+  if (!virt || !jit->hooks.p) return 0;
+  slot = GetHookSlot(jit, virt);
+  if (jit->hooks.p[slot].virt == virt) return jit->hooks.p + slot;
+  return 0;
+}
+
+static void DeleteHookUnlocked(struct Jit *jit, u64 virt) {
+  struct OwcJitHook *h;
+  if ((h = FindHook(jit, virt))) {
+    FreeCompiled(h->func);
+    h->func = 0;
+    h->steps = 0;
+    h->verify = false;
+    h->verify_safe = false;
+    h->blacklisted = false;
+    STATISTIC(++jit_hooks_deleted);
+  }
+}
+
+int InitJit(struct Jit *jit, uintptr_t opt_staging_function) {
+  unsigned n;
+  memset(jit, 0, sizeof(*jit));
+  jit->staging = (int)(uintptr_t)opt_staging_function;
+  jit->hooks.n = n = RoundupTwoPow(kJitInitialHooks);
+  unassert(jit->hooks.p = (struct OwcJitHook *)calloc(n, sizeof(*jit->hooks.p)));
+  unassert(!pthread_mutex_init(&jit->lock, 0));
+  JIT_LOGF("initialized owc jit %p", jit);
+  return 0;
+}
+
+int DestroyJit(struct Jit *jit) {
+  unsigned i;
+  struct Dll *e, *e2;
+  LockJit(jit);
+  for (i = 0; i < jit->hooks.n; ++i) {
+    FreeCompiled(jit->hooks.p[i].func);
+  }
+  for (e = dll_first(jit->pages); e; e = e2) {
+    e2 = dll_next(jit->pages, e);
+    free(JITPAGE_CONTAINER(e));
+  }
+  UnlockJit(jit);
+  unassert(!pthread_mutex_destroy(&jit->lock));
+  free(jit->hooks.p);
+  return 0;
+}
+
+int ShutdownJit(void) {
+  return 0;
+}
+
+int DisableJit(struct Jit *jit) {
+  atomic_store_explicit(&jit->disabled, true, memory_order_release);
+  return 0;
+}
+
+int EnableJit(struct Jit *jit) {
+  atomic_store_explicit(&jit->disabled, false, memory_order_release);
+  return 0;
+}
+
+int FixJitProtection(struct Jit *jit) {
+  return 0;
+}
+
+bool CanJitForImmediateEffect(void) {
+  return true;
+}
+
+struct JitBlock *StartJit(struct Jit *jit, i64 opt_virt) {
+  struct JitBlock *jb;
+  struct OwcJitHook *h;
+  if (IsJitDisabled(jit)) return 0;
+  LockJit(jit);
+  h = FindHook(jit, opt_virt);
+  if (h && h->func) {
+    UnlockJit(jit);
+    return 0;
+  }
+  UnlockJit(jit);
+  if (!(jb = NewJitBlock())) return 0;
+  jb->virt = opt_virt;
+  jb->pagegen = atomic_load_explicit(&jit->pagegen, memory_order_acquire);
+  if (opt_virt) {
+    SetHook(jit, opt_virt, (uintptr_t)JitlessDispatch, false, false, 0);
+    STATISTIC(++jit_hooks_staged);
+  }
+  return jb;
+}
+
+bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
+  intptr_t func;
+  bool ok = false;
+  unassert(jb);
+  if (jb->virt && atomic_load_explicit(&jit->pagegen, memory_order_acquire) !=
+                      jb->pagegen) {
+    return AbandonJit(jit, jb);
+  }
+#if OWC_JIT_VERIFY
+  if (jb->virt && !jb->owc_failed && jb->owc_records && !jb->owc_verify_safe) {
+    STATISTIC(++owc_jit_verify_skipped);
+    STATISTIC(++owc_jit_blacklists);
+    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0);
+    FreeJitBlock(jb);
+    return false;
+  }
+#endif
+  if (!jb->owc_failed && jb->owc_records) {
+    STATISTIC(++owc_jit_compiles);
+    func = OwcJitHostCompile(jb->addr, jb->index);
+    if (func > 0) {
+      ok = SetHook(jit, jb->virt, (uintptr_t)func, false, jb->owc_verify_safe,
+                   jb->owc_steps);
+      if (ok) {
+        STATISTIC(++jit_hooks_installed);
+      } else {
+        FreeCompiled((uintptr_t)func);
+      }
+    } else {
+      STATISTIC(++owc_jit_compile_fails);
+      STATISTIC(++owc_jit_blacklists);
+      SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0);
+    }
+  } else if (jb->virt) {
+    STATISTIC(++owc_jit_blacklists);
+    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0);
+  }
+  FreeJitBlock(jb);
+  return ok;
+}
+
+bool AbandonJit(struct Jit *jit, struct JitBlock *jb) {
+  if (jb) {
+    if (jb->virt) {
+      LockJit(jit);
+      DeleteHookUnlocked(jit, jb->virt);
+      UnlockJit(jit);
+    }
+    FreeJitBlock(jb);
+  }
+  STATISTIC(++path_abandoned);
+  return false;
+}
+
+uintptr_t GetJitHook(struct Jit *jit, u64 virt) {
+  uintptr_t func = 0;
+  struct OwcJitHook *h;
+  COSTLY_STATISTIC(++jit_hash_lookups);
+  LockJit(jit);
+  if ((h = FindHook(jit, virt))) {
+    func = h->func;
+  }
+  UnlockJit(jit);
+  return func;
+}
+
+int ResetJitPage(struct Jit *jit, i64 virt) {
+  i64 page, v;
+  unsigned boff, i;
+  struct JitPage *jp;
+  if (IsJitDisabled(jit)) return einval();
+  page = virt & -4096;
+  STATISTIC(++jit_page_resets);
+  LockJit(jit);
+  if ((jp = GetJitPage(jit, page))) {
+    while (jp->bitset) {
+      boff = bsr(jp->bitset);
+      v = page + boff * (4096 / 64);
+      jp->bitset &= ~((u64)1 << boff);
+      for (i = 0; i < 64; ++i) {
+        DeleteHookUnlocked(jit, v + i);
+      }
+    }
+    dll_remove(&jit->pages, &jp->elem);
+    free(jp);
+  }
+  atomic_fetch_add_explicit(&jit->pagegen, 1, memory_order_release);
+  UnlockJit(jit);
+  return 0;
+}
+
+bool AppendJit(struct JitBlock *jb, const void *data, long size) {
+  return true;
+}
+
+bool AlignJit(struct JitBlock *jb, int align, int misalign) {
+  return true;
+}
+
+bool AppendJitRet(struct JitBlock *jb) {
+  return true;
+}
+
+bool AppendJitNop(struct JitBlock *jb) {
+  return true;
+}
+
+bool AppendJitPause(struct JitBlock *jb) {
+  return true;
+}
+
+bool AppendJitTrap(struct JitBlock *jb) {
+  return true;
+}
+
+bool AppendJitJump(struct JitBlock *jb, void *addr) {
+  return true;
+}
+
+bool AppendJitCall(struct JitBlock *jb, void *func) {
+  return true;
+}
+
+bool AppendJitSetReg(struct JitBlock *jb, int reg, u64 x) {
+  return true;
+}
+
+bool AppendJitMovReg(struct JitBlock *jb, int dst, int src) {
+  return true;
+}
+
+bool RecordJitJump(struct JitBlock *jb, u64 virt, int addend) {
+  return false;
+}
+
+bool RecordJitEdge(struct Jit *jit, i64 src, i64 dst) {
+  return false;
+}
+
+int CommitJit_(struct Jit *jit, struct JitBlock *jb) {
+  return 0;
+}
+
+void ReinsertJitBlock_(struct Jit *jit, struct JitBlock *jb) {
+}
+
+static void ClearVerify(struct Jit *jit, u64 virt, uintptr_t func) {
+  struct OwcJitHook *h;
+  LockJit(jit);
+  if ((h = FindHook(jit, virt)) && h->func == func) {
+    h->verify = false;
+  }
+  UnlockJit(jit);
+}
+
+static void BlacklistVerifiedPath(struct Jit *jit, u64 virt, uintptr_t func) {
+  struct OwcJitHook *h;
+  LockJit(jit);
+  if ((h = FindHook(jit, virt)) && h->func == func) {
+    FreeCompiled(h->func);
+    h->func = (uintptr_t)JitlessDispatch;
+    h->blacklisted = true;
+    h->verify = false;
+    h->verify_safe = false;
+    h->steps = 0;
+    STATISTIC(++owc_jit_blacklists);
+  }
+  UnlockJit(jit);
+}
+
+static bool GetVerifyInfo(struct Jit *jit, u64 virt, uintptr_t func,
+                          unsigned *steps, bool *verify_safe) {
+  bool verify = false;
+  struct OwcJitHook *h;
+  LockJit(jit);
+  if ((h = FindHook(jit, virt)) && h->func == func) {
+    verify = h->verify;
+    *steps = h->steps;
+    *verify_safe = h->verify_safe;
+  }
+  UnlockJit(jit);
+  return verify;
+}
+
+static void ClearPathState(struct Machine *m) {
+  memset(&m->path, 0, sizeof(m->path));
+  m->reserving = false;
+  m->stashaddr = 0;
+  m->oplen = 0;
+}
+
+void OwcJitEnter(struct Machine *m, uintptr_t func) {
+  u64 virt;
+  bool verify_safe;
+  unsigned i, steps;
+  struct Machine interp, compiled;
+  struct OwcJitMachineState si, sj;
+  void (*f)(struct Machine *);
+  virt = m->ip;
+  f = (void (*)(struct Machine *))func;
+  if (!GetVerifyInfo(&m->system->jit, virt, func, &steps, &verify_safe)) {
+    f(m);
+    return;
+  }
+  if (!steps || !verify_safe) {
+    STATISTIC(++owc_jit_verify_skipped);
+    ClearVerify(&m->system->jit, virt, func);
+    f(m);
+    return;
+  }
+  interp = *m;
+  compiled = *m;
+  ClearPathState(&interp);
+  ClearPathState(&compiled);
+  for (i = 0; i < steps; ++i) {
+    JitlessDispatch(&interp, 0, 0, 0);
+  }
+  f(&compiled);
+  SnapshotMachineState(&si, &interp);
+  SnapshotMachineState(&sj, &compiled);
+  if (EqualMachineState(&si, &sj)) {
+    STATISTIC(++owc_jit_verify_ok);
+    ClearVerify(&m->system->jit, virt, func);
+    RestoreMachineState(m, &sj);
+  } else {
+    STATISTIC(++owc_jit_verify_mismatch);
+    LOGF("OWC_JIT_VERIFY mismatch at %#" PRIx64 " after %u ops", virt, steps);
+    BlacklistVerifiedPath(&m->system->jit, virt, func);
+    JitlessDispatch(m, 0, 0, 0);
+  }
+}
+
+#endif /* HAVE_JIT && OWC_JIT */

@@ -33,6 +33,9 @@
  * mprotect() system call overhead.
  */
 int FlushJit(struct Jit *jit) {
+#ifdef OWC_JIT
+  return 0;
+#else
   int count = 0;
   struct Dll *e;
   struct JitBlock *jb;
@@ -58,4 +61,5 @@ int FlushJit(struct Jit *jit) {
     UNLOCK(&jit->lock);
   }
   return count;
+#endif
 }

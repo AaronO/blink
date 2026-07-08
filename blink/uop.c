@@ -2089,12 +2089,20 @@ static unsigned JitterImpl(P, const char *fmt, va_list va, unsigned k,
  * Generates JIT code that implements x86 instructions.
  */
 void Jitter(P, const char *fmt, ...) {
+#ifdef OWC_JIT
+  (void)m;
+  (void)rde;
+  (void)disp;
+  (void)uimm0;
+  (void)fmt;
+#else
   va_list va;
   if (!IsMakingPath(m)) return;
   va_start(va, fmt);
   JitterImpl(A, fmt, va, 0, 0);
   unassert(!i);
   va_end(va);
+#endif
 }
 
 #endif /* HAVE_JIT */

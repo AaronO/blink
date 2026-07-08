@@ -32,6 +32,9 @@
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/modrm.h"
+#ifdef OWC_JIT
+#include "blink/owcjit.h"
+#endif
 #include "blink/overlays.h"
 #include "blink/rde.h"
 #include "blink/stats.h"
@@ -142,7 +145,7 @@ static const u32 kLeave[] = {
 #endif /* HAVE_JIT */
 
 long GetPrologueSize(void) {
-#ifdef HAVE_JIT
+#if defined(HAVE_JIT) && !defined(OWC_JIT)
   return sizeof(kEnter);
 #else
   return 0;
@@ -526,6 +529,9 @@ static bool MustUpdateIp(P) {
 
 static void InitPaths(struct System *s) {
 #ifdef HAVE_JIT
+#ifdef OWC_JIT
+  s->ender = 0;
+#else
   struct JitBlock *jb;
   if (!s->ender) {
     unassert((jb = StartJit(&s->jit, 0)));
@@ -540,6 +546,7 @@ static void InitPaths(struct System *s) {
     FlushCod(jb);
     unassert(FinishJit(&s->jit, jb));
   }
+#endif
 #endif
 }
 
@@ -560,7 +567,9 @@ bool CreatePath(P) {
       FlushCod(m->path.jb);
       jpc = (uintptr_t)m->path.jb->addr + m->path.jb->index;
       (void)jpc;
+#ifndef OWC_JIT
       AppendJit(m->path.jb, kEnter, sizeof(kEnter));
+#endif
 #if LOG_JIX
       Jitter(A,
              "a1i"  // arg1 = ip
@@ -589,7 +598,9 @@ bool CreatePath(P) {
 void CompletePath(P) {
   unassert(IsMakingPath(m));
   FlushSkew(A);
+#ifndef OWC_JIT
   AppendJitJump(m->path.jb, (void *)m->system->ender);
+#endif
   FinishPath(m);
 }
 
@@ -625,16 +636,37 @@ void FlushSkew(P) {
   unassert(IsMakingPath(m));
   if (m->path.skew) {
     JIP_LOGF("adding %" PRId64 " to ip", m->path.skew);
+#ifdef OWC_JIT
+    OwcJitAppendRecord(m->path.jb, kOwcJitSigM1, (void *)OwcJitAdvanceIp,
+                       m->path.skew, 0, 0);
+#else
     Jitter(A,
            "a1i"  // arg1 = skew
            "q"    // arg0 = machine
            "m",   // arg0 = machine
            m->path.skew, AdvanceIp);
+#endif
     m->path.skew = 0;
   }
 }
 
 void AddPath_StartOp(P) {
+#ifdef OWC_JIT
+  OwcJitMarkPathOp(m->path.jb, rde);
+  if (MustUpdateIp(A)) {
+    if (!m->path.skew) {
+      OwcJitAppendRecord(m->path.jb, kOwcJitSigM1, (void *)OwcJitAddIp,
+                         Oplength(rde), 0, 0);
+    } else {
+      OwcJitAppendRecord(m->path.jb, kOwcJitSigM2, (void *)OwcJitSkewIp,
+                         Oplength(rde), m->path.skew + Oplength(rde), 0);
+      m->path.skew = 0;
+    }
+  } else {
+    m->path.skew += Oplength(rde);
+  }
+  m->reserving = false;
+#else
 #if LOG_CPU
   Jitter(A, "qmq", LogCpu);
 #endif
@@ -688,9 +720,14 @@ void AddPath_StartOp(P) {
   }
   AppendJitMovReg(m->path.jb, kJitArg0, kJitSav0);
   m->reserving = false;
+#endif
 }
 
 void AddPath_EndOp(P) {
+#ifdef OWC_JIT
+  OwcJitAppendRecord(m->path.jb, kOwcJitSigM,
+                     (void *)OwcJitCommitStashIfNeeded, 0, 0, 0);
+#else
   _Static_assert(offsetof(struct Machine, stashaddr) < 128, "");
   if (m->reserving) {
     WriteCod("/\tflush reserve\n");
@@ -732,10 +769,14 @@ void AddPath_EndOp(P) {
          m->ip, EndOp);
 #endif
   FlushCod(m->path.jb);
+#endif
 }
 
 bool AddPath(P) {
   unassert(IsMakingPath(m));
+#ifdef OWC_JIT
+  return OwcJitAppendOp(m->path.jb, GetOp(Mopcode(rde)), rde, disp, uimm0);
+#else
   Jitter(A,
          "a3i"  // arg2 = uimm0
          "a2i"  // arg2 = disp
@@ -743,6 +784,7 @@ bool AddPath(P) {
          "c",   // call function
          uimm0, disp, rde, GetOp(Mopcode(rde)));
   return true;
+#endif
 }
 
 #endif /* HAVE_JIT */
