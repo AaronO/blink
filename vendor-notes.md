@@ -55,9 +55,10 @@ JIT-off timing, while a hot loop still tiers up and runs at least as fast as eag
 
 ## Verification
 
-The final wasm imports only the `owc` namespace, exports
-`__indirect_function_table`, and the table is growable:
-`elem=112 min=828 max=none`.
+The current wasm imports only the `owc` namespace, exports
+`__indirect_function_table`, and the table is growable. The artifact at
+`o/owc-wasm/post/blink.wasm` had 37 imports, all in the `owc` namespace, and
+`__indirect_function_table.grow(1)` succeeded from 835 to 836.
 
 The final artifact passed the OWC node harness for:
 
@@ -65,3 +66,53 @@ The final artifact passed the OWC node harness for:
 - BusyBox static: `busybox true`
 - static Go hello: `go-hello-ok`
 - `@esbuild/linux-x64` binary: `--version` -> `0.28.1`
+
+## Guest epoll and eventfd
+
+OWC wasm now implements the epoll family and eventfd as guest-internal synthetic
+file descriptors in Blink. The implementation is under `OWC_WASM` and
+`OWC_COOP_TEST` and does not add any OWC host imports.
+
+Synthetic eventfd state is a refcounted counter with `EFD_CLOEXEC`,
+`EFD_NONBLOCK`, and `EFD_SEMAPHORE` support. Reads return an 8-byte counter
+value and clear or decrement it, writes add an 8-byte value, and poll readiness
+reports readable when the counter is nonzero and writable while the counter is
+below the Linux eventfd maximum.
+
+Synthetic epoll state is a refcounted set of registered guest fds with interest
+events and user data. `epoll_create`, `epoll_create1`, `epoll_ctl`,
+`epoll_wait`, `epoll_pwait`, and `epoll_pwait2` are routed independently of host
+epoll. Readiness is computed through each registered fd's existing Blink poll
+callback, so regular files, pipes, stdin, and synthetic eventfds follow the same
+readiness model as Blink poll. Unsupported host poll cases such as unwired
+sockets are treated as not-ready instead of aborting.
+
+Blocking `epoll_wait` parks the current OWC cooperative task in `owcsched`
+rather than spinning or importing host epoll. The scheduler rechecks registered
+fd readiness on each scheduling pass and wakes the same task when an event is
+ready or the timeout deadline expires. Blocking eventfd reads use the same
+scheduler mechanism and wake when a writer increments the counter.
+
+Native cooperative verification used a static x86_64-linux-musl test,
+`test/owc-threaded/epoll_eventfd.c`, run under `o/coop/blink/blink -m`. The test
+asserts eventfd readiness through epoll, `EEXIST`/`ENOENT` ctl validation,
+nonblocking `EAGAIN`, data replacement through `EPOLL_CTL_MOD`, and an epoll
+timeout while another cooperative guest thread runs.
+
+The same `epoll_eventfd` guest also passes under
+`node /Users/aaron/git/owc/scripts/blink-node-harness.mjs
+o/owc-wasm/post/blink.wasm o/coop/owc-threaded/epoll_eventfd`.
+
+The Go 1.26.5 linux/amd64 toolchain now gets past `runtime.netpollinit`:
+
+- `go version` prints `go version go1.26.5 linux/amd64`.
+- With the downloaded toolchain's local `go.env` adjusted to use sandbox-local
+  temp/cache paths, `go env` exits 0 and reports `GOROOT` inside
+  `/Users/aaron/git/blink/o/go-toolchain/go`.
+- A trivial `go build` advances into `cmd/go/internal/work` and no longer fails
+  with epoll `ENOSYS`. With `-p=1`, the deterministic next blocker is
+  `/dev/null` in the node harness:
+  `go: error obtaining buildID for go tool compile: open /dev/null: no such file
+  or directory`. Without `-p=1`, the build/list path can also panic inside Go's
+  parser/modindex while scanning standard library packages, so there is likely
+  deeper emulator or harness behavior after the `/dev/null` gap.
