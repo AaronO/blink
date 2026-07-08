@@ -74,11 +74,20 @@ static int IoctlTcgets(struct Machine *m, int fd, i64 addr,
   int rc;
   struct termios tio;
   struct termios_linux gtio;
+#ifdef OWC_WASM
+  (void)fn;
+  if ((rc = OwcTtyGetattr(fd, &tio)) != -1) {
+    XlatTermiosToLinux(&gtio, &tio);
+    if (CopyToUserWrite(m, addr, &gtio, sizeof(gtio)) == -1) rc = -1;
+  }
+  return rc;
+#else
   if ((rc = fn(fd, &tio)) != -1) {
     XlatTermiosToLinux(&gtio, &tio);
     if (CopyToUserWrite(m, addr, &gtio, sizeof(gtio)) == -1) rc = -1;
   }
   return rc;
+#endif
 }
 
 static int IoctlTcsets(struct Machine *m, int fd, int request, i64 addr,
@@ -87,7 +96,12 @@ static int IoctlTcsets(struct Machine *m, int fd, int request, i64 addr,
   struct termios_linux gtio;
   if (CopyFromUserRead(m, &gtio, addr, sizeof(gtio)) == -1) return -1;
   XlatLinuxToTermios(&tio, &gtio);
+#ifdef OWC_WASM
+  (void)fn;
+  return OwcTtySetattr(fd, request, &tio);
+#else
   return fn(fd, request, &tio);
+#endif
 }
 
 static int IoctlTiocgpgrp(struct Machine *m, int fd, i64 addr) {
@@ -239,6 +253,16 @@ static int IoctlTiocgsid(struct Machine *m, int fildes, i64 addr) {
   return rc;
 }
 
+#ifdef OWC_WASM
+static int IoctlTiocsctty(int fildes) {
+  return OwcTtyCtty(fildes);
+}
+
+static int IoctlTiocnotty(int fildes) {
+  return OwcTtyCtty(fildes);
+}
+#endif
+
 static int XlatFlushQueue(int queue) {
   switch (queue) {
     case TCIFLUSH_LINUX:
@@ -350,6 +374,12 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
       return IoctlTcxonc(m, fildes, addr);
     case TIOCGSID_LINUX:
       return IoctlTiocgsid(m, fildes, addr);
+#ifdef OWC_WASM
+    case TIOCSCTTY_LINUX:
+      return IoctlTiocsctty(fildes);
+    case TIOCNOTTY_LINUX:
+      return IoctlTiocnotty(fildes);
+#endif
     case TCFLSH_LINUX:
       return IoctlTcflsh(m, fildes, addr);
 #ifdef HAVE_SOCKATMARK

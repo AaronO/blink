@@ -14,8 +14,137 @@
 
 #define OWC_STAT_SIZE 128
 
+static pid_t g_owc_sid;
+static pid_t g_owc_pgrp;
+static pid_t g_owc_tty_pgrp;
+static bool g_owc_tty_termios_init;
+static struct termios g_owc_tty_termios;
+
 static int OwcLen(const char *s) {
   return s ? strlen(s) : 0;
+}
+
+static pid_t OwcPositivePid(void) {
+  pid_t pid;
+  pid = OwcImportGetpid();
+  return pid > 0 ? pid : 1;
+}
+
+static void OwcInitSession(void) {
+  pid_t pid;
+  pid = OwcPositivePid();
+  if (g_owc_sid <= 0) g_owc_sid = pid;
+  if (g_owc_pgrp <= 0) g_owc_pgrp = pid;
+  if (g_owc_tty_pgrp <= 0) g_owc_tty_pgrp = g_owc_pgrp;
+}
+
+static void OwcSetCc(int idx, unsigned char ch) {
+  if (0 <= idx && idx < (int)ARRAYLEN(g_owc_tty_termios.c_cc)) {
+    g_owc_tty_termios.c_cc[idx] = ch;
+  }
+}
+
+static void OwcInitTtyTermios(void) {
+  if (g_owc_tty_termios_init) return;
+  memset(&g_owc_tty_termios, 0, sizeof(g_owc_tty_termios));
+  g_owc_tty_termios.c_iflag = ICRNL | IXON;
+  g_owc_tty_termios.c_oflag = OPOST;
+#ifdef ONLCR
+  g_owc_tty_termios.c_oflag |= ONLCR;
+#endif
+  g_owc_tty_termios.c_cflag = CREAD | CS8;
+  g_owc_tty_termios.c_lflag = ICANON | ECHO | ISIG | IEXTEN;
+  OwcSetCc(VINTR, 3);
+  OwcSetCc(VQUIT, 28);
+  OwcSetCc(VERASE, 0x7f);
+  OwcSetCc(VKILL, 21);
+  OwcSetCc(VEOF, 4);
+  OwcSetCc(VTIME, 0);
+  OwcSetCc(VMIN, 1);
+  OwcSetCc(VSTART, 17);
+  OwcSetCc(VSTOP, 19);
+  OwcSetCc(VSUSP, 26);
+  OwcSetCc(VEOL, 0);
+#ifdef VREPRINT
+  OwcSetCc(VREPRINT, 18);
+#endif
+#ifdef VWERASE
+  OwcSetCc(VWERASE, 23);
+#endif
+#ifdef VLNEXT
+  OwcSetCc(VLNEXT, 22);
+#endif
+#ifdef VDISCARD
+  OwcSetCc(VDISCARD, 15);
+#endif
+#ifdef VEOL2
+  OwcSetCc(VEOL2, 0);
+#endif
+  g_owc_tty_termios_init = true;
+}
+
+int OwcTtyIsatty(int fd) {
+  int rc;
+  rc = OwcImportIsatty(fd);
+  if (rc < 0) return OwcErrno(rc);
+  if (rc) return 1;
+  errno = ENOTTY;
+  return 0;
+}
+
+int OwcTtyGetattr(int fd, struct termios *termios) {
+  int rc;
+  if (!termios) {
+    errno = EFAULT;
+    return -1;
+  }
+  if ((rc = OwcTtyIsatty(fd)) <= 0) return -1;
+  OwcInitTtyTermios();
+  *termios = g_owc_tty_termios;
+  return 0;
+}
+
+int OwcTtySetattr(int fd, int optional_actions,
+                  const struct termios *termios) {
+  int rc;
+  (void)optional_actions;
+  if (!termios) {
+    errno = EFAULT;
+    return -1;
+  }
+  if ((rc = OwcTtyIsatty(fd)) <= 0) return -1;
+  OwcInitTtyTermios();
+  g_owc_tty_termios = *termios;
+  return 0;
+}
+
+pid_t OwcTtyGetsid(int fd) {
+  int rc;
+  if ((rc = OwcTtyIsatty(fd)) <= 0) return -1;
+  OwcInitSession();
+  return g_owc_sid;
+}
+
+pid_t OwcTtyGetpgrp(int fd) {
+  int rc;
+  if ((rc = OwcTtyIsatty(fd)) <= 0) return -1;
+  OwcInitSession();
+  return g_owc_tty_pgrp > 0 ? g_owc_tty_pgrp : g_owc_pgrp;
+}
+
+int OwcTtySetpgrp(int fd, pid_t pgrp) {
+  int rc;
+  if ((rc = OwcTtyIsatty(fd)) <= 0) return -1;
+  OwcInitSession();
+  g_owc_tty_pgrp = pgrp > 0 ? pgrp : g_owc_pgrp;
+  return 0;
+}
+
+int OwcTtyCtty(int fd) {
+  int rc;
+  if ((rc = OwcTtyIsatty(fd)) <= 0) return -1;
+  OwcInitSession();
+  return 0;
 }
 
 int gethostname(char *name, size_t len) {
@@ -855,26 +984,36 @@ pid_t getppid(void) {
 
 pid_t getsid(pid_t pid) {
   (void)pid;
-  errno = ENOSYS;
-  return -1;
+  OwcInitSession();
+  return g_owc_sid;
 }
 
 pid_t setsid(void) {
-  errno = ENOSYS;
-  return -1;
+  g_owc_sid = OwcPositivePid();
+  g_owc_pgrp = g_owc_sid;
+  g_owc_tty_pgrp = g_owc_pgrp;
+  return g_owc_sid;
 }
 
 pid_t getpgid(pid_t pid) {
   (void)pid;
-  errno = ENOSYS;
-  return -1;
+  OwcInitSession();
+  return g_owc_pgrp;
 }
 
 int setpgid(pid_t pid, pid_t pgid) {
-  (void)pid;
-  (void)pgid;
-  errno = ENOSYS;
-  return -1;
+  pid_t self;
+  if (pid < 0 || pgid < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  OwcInitSession();
+  self = OwcPositivePid();
+  if (!pid) pid = self;
+  if (!pgid) pgid = pid;
+  if (pid == self) g_owc_pgrp = pgid;
+  if (g_owc_tty_pgrp <= 0) g_owc_tty_pgrp = g_owc_pgrp;
+  return 0;
 }
 
 int pause(void) {
