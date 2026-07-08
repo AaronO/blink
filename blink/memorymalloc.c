@@ -408,6 +408,15 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
     m->segvcode = 0;
     m->stashaddr = 0;
     m->signals = 0;
+#ifdef OWC_WASM
+    m->owc_spawn_probe_pending = false;
+    m->owc_spawn_probe_active = false;
+    m->owc_spawn_probe_pid = 0;
+    m->owc_spawn_probe_flags = 0;
+    m->owc_spawn_probe_stack = 0;
+    m->owc_spawn_probe_ptid = 0;
+    m->owc_spawn_probe_ctid = 0;
+#endif
   } else {
     memset(m, 0, sizeof(*m));
     ResetCpu(m);

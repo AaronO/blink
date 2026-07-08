@@ -390,6 +390,17 @@ __attribute__((import_module("owc"), import_name("jit_compile"))) int32_t
 OwcImportJitCompile(const void *, int32_t);
 __attribute__((import_module("owc"), import_name("jit_free"))) int32_t
 OwcImportJitFree(uintptr_t);
+__attribute__((import_module("owc"), import_name("spawn_sync"))) int32_t
+OwcImportSpawnSync(const char *, int32_t, const char *, int32_t, const char *,
+                   int32_t, const char *, int32_t, char *, int32_t);
+
+struct OwcSpawnResult {
+  int exit_code;
+  char *stdout_data;
+  size_t stdout_len;
+  char *stderr_data;
+  size_t stderr_len;
+};
 
 int OwcErrno(int64_t);
 int OwcReturn(int64_t);
@@ -426,6 +437,9 @@ int OwcPoll(struct pollfd *, nfds_t, int);
 int OwcTtyWinsize(int, struct winsize *);
 int OwcReadDirJson(const char *, char **);
 int OwcDirentNext(char *, size_t *, struct dirent *);
+int OwcSpawnSync(const char *, char *const *, char *const *, const char *,
+                 struct OwcSpawnResult *);
+void OwcSpawnResultFree(struct OwcSpawnResult *);
 
 void *__wasm_alloc(size_t);
 

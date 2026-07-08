@@ -63,6 +63,11 @@ static int FinishClose(struct Machine *m, int rc) {
 
 int SysClose(struct Machine *m, i32 fildes) {
   struct Fd *fd;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    return OwcSpawnProbeClose(m, fildes);
+  }
+#endif
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     dll_remove(&m->system->fds.list, &fd->elem);
@@ -113,6 +118,11 @@ int SysCloseRange(struct Machine *m, u32 first, u32 last, u32 flags) {
   struct Fd *fd;
   sigset_t block, oldmask;
   struct Dll *e, *e2, *fds;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    return OwcSpawnProbeCloseRange(m, first, last, flags);
+  }
+#endif
   if ((flags & ~CLOSE_RANGE_CLOEXEC_LINUX) || first > last) {
     return einval();
   }

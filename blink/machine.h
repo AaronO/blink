@@ -451,6 +451,15 @@ struct Machine {               //
   struct Dll elem;                       //
   struct SmcQueue smcqueue;              //
   struct OpCache opcache[1];             //
+#ifdef OWC_WASM
+  bool owc_spawn_probe_pending;          //
+  bool owc_spawn_probe_active;           //
+  int owc_spawn_probe_pid;               //
+  u64 owc_spawn_probe_flags;             //
+  u64 owc_spawn_probe_stack;             //
+  u64 owc_spawn_probe_ptid;              //
+  u64 owc_spawn_probe_ctid;              //
+#endif
 };  //
 
 extern struct HostPages g_hostpages;

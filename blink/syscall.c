@@ -141,6 +141,10 @@
 char *g_blink_path;
 bool FLAG_statistics;
 
+#ifdef OWC_WASM
+static void OwcSpawnProbeExit(struct Machine *, int);
+#endif
+
 // delegate to work around function pointer errors, b/c
 // old musl toolchains using `int ioctl(int, int, ...)`
 static int SystemIoctl(int fd, unsigned long request, ...) {
@@ -361,6 +365,9 @@ static void ClearChildTid(struct Machine *m) {
 
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) OwcSpawnProbeExit(m, rc);
+#endif
   ClearChildTid(m);
 #ifdef OWC_COOP_SCHED
   if (OwcSchedIsActive()) OwcSchedExitGroup(m, rc);
@@ -401,6 +408,9 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
 }
 
 _Noreturn void SysExit(struct Machine *m, int rc) {
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) OwcSpawnProbeExit(m, rc);
+#endif
 #ifdef OWC_COOP_SCHED
   if (OwcSchedIsActive()) {
     THR_LOGF("pid=%d tid=%d SysExit", m->system->pid, m->tid);
@@ -422,13 +432,583 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
 #endif
 }
 
-static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #ifdef OWC_WASM
-  (void)m;
-  (void)flags;
-  (void)stack;
-  (void)ctid;
-  return enosys();
+
+#define kOwcSpawnProbeExec        10001
+#define kOwcSpawnProbeUnsupported 10002
+
+struct OwcProbeFd {
+  int guest;
+  int host;
+  int oflags;
+  struct OwcProbeFd *next;
+};
+
+struct OwcSpawnChild {
+  int pid;
+  i32 status;
+  struct OwcSpawnChild *next;
+};
+
+struct OwcSpawnProbe {
+  struct Machine *machine;
+  struct OwcProbeFd *fds;
+  int pid;
+  int exit_code;
+  int spawn_errno;
+  u64 unsupported_sysno;
+  char cwd[VFS_PATH_MAX];
+};
+
+struct OwcMemSnapshotPage {
+  i64 virt;
+  u8 data[4096];
+  struct OwcMemSnapshotPage *next;
+};
+
+struct OwcMemSnapshot {
+  struct OwcMemSnapshotPage *pages;
+};
+
+static struct OwcSpawnProbe *g_owc_spawn_probe;
+static struct OwcSpawnChild *g_owc_spawn_children;
+static int g_owc_next_spawn_pid = 200000;
+
+bool OwcSpawnProbeIsActive(struct Machine *m) {
+  return m && m->owc_spawn_probe_active && g_owc_spawn_probe &&
+         g_owc_spawn_probe->machine == m;
+}
+
+static struct OwcProbeFd *OwcProbeFindFd(struct OwcSpawnProbe *p, int guest) {
+  struct OwcProbeFd *fd;
+  for (fd = p->fds; fd; fd = fd->next) {
+    if (fd->guest == guest) return fd;
+  }
+  return 0;
+}
+
+static void OwcProbeRemoveFd(struct OwcSpawnProbe *p, int guest) {
+  struct OwcProbeFd **pp, *fd;
+  for (pp = &p->fds; (fd = *pp); pp = &fd->next) {
+    if (fd->guest == guest) {
+      *pp = fd->next;
+      free(fd);
+      return;
+    }
+  }
+}
+
+static int OwcProbeSetFd(struct OwcSpawnProbe *p, int guest, int host,
+                         int oflags) {
+  struct OwcProbeFd *fd;
+  OwcProbeRemoveFd(p, guest);
+  if (!(fd = (struct OwcProbeFd *)calloc(1, sizeof(*fd)))) {
+    return enomem();
+  }
+  fd->guest = guest;
+  fd->host = host;
+  fd->oflags = oflags;
+  fd->next = p->fds;
+  p->fds = fd;
+  return guest;
+}
+
+static int OwcProbeInitFds(struct OwcSpawnProbe *p, struct Machine *m) {
+  struct Dll *e;
+  struct Fd *fd;
+  LOCK(&m->system->fds.lock);
+  for (e = dll_first(m->system->fds.list); e; e = dll_next(m->system->fds.list, e)) {
+    fd = FD_CONTAINER(e);
+    if (OwcProbeSetFd(p, fd->fildes, fd->fildes, fd->oflags) == -1) {
+      UNLOCK(&m->system->fds.lock);
+      return -1;
+    }
+  }
+  UNLOCK(&m->system->fds.lock);
+  return 0;
+}
+
+static void OwcProbeFreeFds(struct OwcSpawnProbe *p) {
+  struct OwcProbeFd *fd, *next;
+  for (fd = p->fds; fd; fd = next) {
+    next = fd->next;
+    free(fd);
+  }
+  p->fds = 0;
+}
+
+static void OwcFreeMemSnapshot(struct OwcMemSnapshot *snap) {
+  struct OwcMemSnapshotPage *page, *next;
+  for (page = snap->pages; page; page = next) {
+    next = page->next;
+    free(page);
+  }
+  snap->pages = 0;
+}
+
+static int OwcSnapshotMemPage(struct Machine *m, struct OwcMemSnapshot *snap,
+                              i64 virt, u64 entry) {
+  u8 *host;
+  struct OwcMemSnapshotPage *page;
+  if ((entry & (PAGE_RW | PAGE_RSRV)) != PAGE_RW) return 0;
+  if (!(host = GetPageAddress(m->system, entry, false))) return 0;
+  if (!(page = (struct OwcMemSnapshotPage *)malloc(sizeof(*page)))) {
+    return enomem();
+  }
+  page->virt = virt;
+  memcpy(page->data, host, sizeof(page->data));
+  page->next = snap->pages;
+  snap->pages = page;
+  return 0;
+}
+
+static int OwcSnapshotMemTable(struct Machine *m, struct OwcMemSnapshot *snap,
+                               i64 addr, unsigned level, u64 pt, i64 a,
+                               i64 b) {
+  u8 *table;
+  u64 entry;
+  i64 i, page;
+  if (!(table = GetPageAddress(m->system, pt, level == 39))) return 0;
+  for (i = a; i < b; ++i) {
+    entry = LoadPte(table + i * 8);
+    if (!(entry & PAGE_V)) continue;
+    page = (addr | i << level) << 16 >> 16;
+    if (level == 12) {
+      if (OwcSnapshotMemPage(m, snap, page, entry) == -1) return -1;
+    } else if (!(entry & PAGE_PS)) {
+      if (OwcSnapshotMemTable(m, snap, page, level - 9, entry, 0, 512) ==
+          -1) {
+        return -1;
+      }
+    }
+  }
+  return 0;
+}
+
+static int OwcSnapshotMemory(struct Machine *m, struct OwcMemSnapshot *snap) {
+  u64 cr3;
+  memset(snap, 0, sizeof(*snap));
+  if (m->mode.omode != XED_MODE_LONG) return 0;
+  cr3 = m->system->cr3;
+  if (OwcSnapshotMemTable(m, snap, 0, 39, cr3, 256, 512) == -1 ||
+      OwcSnapshotMemTable(m, snap, 0, 39, cr3, 0, 256) == -1) {
+    OwcFreeMemSnapshot(snap);
+    return -1;
+  }
+  return 0;
+}
+
+static void OwcRestoreMemory(struct Machine *m, struct OwcMemSnapshot *snap) {
+  u8 *host;
+  u64 entry;
+  struct OwcMemSnapshotPage *page;
+  for (page = snap->pages; page; page = page->next) {
+    if ((entry = FindPageTableEntry(m, page->virt)) &&
+        !(entry & PAGE_RSRV) &&
+        (host = GetPageAddress(m->system, entry, false))) {
+      memcpy(host, page->data, sizeof(page->data));
+    }
+  }
+}
+
+int OwcSpawnProbeClose(struct Machine *m, int fildes) {
+  struct OwcSpawnProbe *p = g_owc_spawn_probe;
+  if (!OwcSpawnProbeIsActive(m)) return enosys();
+  if (!OwcProbeFindFd(p, fildes)) return ebadf();
+  OwcProbeRemoveFd(p, fildes);
+  return 0;
+}
+
+int OwcSpawnProbeCloseRange(struct Machine *m, u32 first, u32 last, u32 flags) {
+  struct OwcProbeFd *fd, *next;
+  struct OwcSpawnProbe *p = g_owc_spawn_probe;
+  if (!OwcSpawnProbeIsActive(m)) return enosys();
+  if ((flags & ~CLOSE_RANGE_CLOEXEC_LINUX) || first > last) return einval();
+  for (fd = p->fds; fd; fd = next) {
+    next = fd->next;
+    if (first <= (u32)fd->guest && (u32)fd->guest <= last) {
+      if (flags & CLOSE_RANGE_CLOEXEC_LINUX) {
+        fd->oflags |= O_CLOEXEC;
+      } else {
+        OwcProbeRemoveFd(p, fd->guest);
+      }
+    }
+  }
+  return 0;
+}
+
+static int OwcProbeFindFreeFd(struct Machine *m, int minfildes) {
+  int fildes, lim;
+  if (minfildes < 0) return einval();
+  if (minfildes >= (lim = GetFileDescriptorLimit(m->system))) return emfile();
+  for (fildes = minfildes; fildes < lim; ++fildes) {
+    if (!OwcProbeFindFd(g_owc_spawn_probe, fildes)) return fildes;
+  }
+  return emfile();
+}
+
+static int OwcSpawnProbeDup(struct Machine *m, int fildes, int minfildes,
+                            bool exact, int exactfildes, bool cloexec) {
+  int oflags, newfildes;
+  struct OwcProbeFd *fd;
+  struct OwcSpawnProbe *p = g_owc_spawn_probe;
+  if (!OwcSpawnProbeIsActive(m)) return enosys();
+  if (!(fd = OwcProbeFindFd(p, fildes))) return ebadf();
+  if (exact) {
+    if (exactfildes < 0 || exactfildes >= GetFileDescriptorLimit(m->system)) {
+      return ebadf();
+    }
+    if (fildes == exactfildes) return exactfildes;
+    newfildes = exactfildes;
+  } else if ((newfildes = OwcProbeFindFreeFd(m, minfildes)) == -1) {
+    return -1;
+  }
+  oflags = fd->oflags & ~O_CLOEXEC;
+  if (cloexec) oflags |= O_CLOEXEC;
+  return OwcProbeSetFd(p, newfildes, fd->host, oflags);
+}
+
+static int OwcSpawnProbeFcntl(struct Machine *m, int fildes, int cmd, i64 arg) {
+  int fl;
+  struct OwcProbeFd *fd;
+  if (!OwcSpawnProbeIsActive(m)) return enosys();
+  if (cmd == F_DUPFD_LINUX) {
+    return OwcSpawnProbeDup(m, fildes, arg, false, 0, false);
+  } else if (cmd == F_DUPFD_CLOEXEC_LINUX) {
+    return OwcSpawnProbeDup(m, fildes, arg, false, 0, true);
+  }
+  if (!(fd = OwcProbeFindFd(g_owc_spawn_probe, fildes))) return ebadf();
+  if (cmd == F_GETFD_LINUX) {
+    return (fd->oflags & O_CLOEXEC) ? FD_CLOEXEC_LINUX : 0;
+  } else if (cmd == F_GETFL_LINUX) {
+    return UnXlatOpenFlags(fd->oflags);
+  } else if (cmd == F_SETFD_LINUX) {
+    if (arg & ~FD_CLOEXEC_LINUX) return einval();
+    fd->oflags &= ~O_CLOEXEC;
+    if (arg) fd->oflags |= O_CLOEXEC;
+    return 0;
+  } else if (cmd == F_SETFL_LINUX) {
+    fl = XlatOpenFlags(arg & (O_APPEND_LINUX | O_ASYNC_LINUX |
+                              O_DIRECT_LINUX | O_NOATIME_LINUX |
+                              O_NDELAY_LINUX));
+    if (fl == -1) return -1;
+    fd->oflags &= ~SETFL_FLAGS;
+    fd->oflags |= fl;
+    return 0;
+  } else {
+    return enosys();
+  }
+}
+
+static int OwcSpawnProbeChdir(struct Machine *m, const char *path) {
+  char oldcwd[VFS_PATH_MAX];
+  struct OwcSpawnProbe *p = g_owc_spawn_probe;
+  if (!OwcSpawnProbeIsActive(m)) return enosys();
+  if (!path) return -1;
+  if (!VfsGetcwd(oldcwd, sizeof(oldcwd))) return -1;
+  if (VfsChdir(p->cwd) == -1) return -1;
+  if (VfsChdir(path) == -1) {
+    int err = errno;
+    unassert(VfsChdir(oldcwd) != -1);
+    errno = err;
+    return -1;
+  }
+  if (!VfsGetcwd(p->cwd, sizeof(p->cwd))) {
+    int err = errno;
+    unassert(VfsChdir(oldcwd) != -1);
+    errno = err;
+    return -1;
+  }
+  unassert(VfsChdir(oldcwd) != -1);
+  return 0;
+}
+
+static int OwcSpawnProbeAbsPath(const char *cwd, const char *prog, char *buf,
+                                size_t size) {
+  int n;
+  if (!prog || !*prog) return enoent();
+  if (prog[0] == '/') {
+    n = snprintf(buf, size, "%s", prog);
+  } else if (!strcmp(cwd, "/")) {
+    n = snprintf(buf, size, "/%s", prog);
+  } else {
+    n = snprintf(buf, size, "%s/%s", cwd, prog);
+  }
+  if (n < 0 || (size_t)n >= size) return enametoolong();
+  return 0;
+}
+
+static void OwcSpawnProbeWriteFd(struct OwcSpawnProbe *p, int guestfd,
+                                 const char *data, size_t len) {
+  ssize_t rc;
+  size_t n;
+  struct OwcProbeFd *fd;
+  if (!len || !(fd = OwcProbeFindFd(p, guestfd)) ||
+      (fd->oflags & O_CLOEXEC)) {
+    return;
+  }
+  while (len) {
+    n = MIN(len, (size_t)SSIZE_MAX);
+    rc = VfsWrite(fd->host, data, n);
+    if (rc <= 0) break;
+    data += rc;
+    len -= rc;
+  }
+}
+
+static void OwcSpawnProbeWriteCaptured(struct OwcSpawnProbe *p,
+                                       const struct OwcSpawnResult *r) {
+  OwcSpawnProbeWriteFd(p, 1, r->stdout_data, r->stdout_len);
+  OwcSpawnProbeWriteFd(p, 2, r->stderr_data, r->stderr_len);
+}
+
+static void OwcSpawnProbeExecve(struct Machine *m, char *prog, char **argv,
+                                char **envp) {
+  int err = 0;
+  char *spawn_prog;
+  char **spawn_argv;
+  char oldcwd[VFS_PATH_MAX];
+  char cmd[VFS_PATH_MAX];
+  bool changed = false;
+  struct OwcSpawnResult result;
+  struct OwcSpawnProbe *p = g_owc_spawn_probe;
+  unassert(OwcSpawnProbeIsActive(m));
+  spawn_prog = prog;
+  spawn_argv = argv;
+  memset(&result, 0, sizeof(result));
+  if (!VfsGetcwd(oldcwd, sizeof(oldcwd))) {
+    err = errno;
+  } else if (strcmp(oldcwd, p->cwd)) {
+    if (VfsChdir(p->cwd) == -1) {
+      err = errno;
+    } else {
+      changed = true;
+    }
+  }
+  if (!err && !CanEmulateExecutable(m, &spawn_prog, &spawn_argv)) {
+    err = errno ? errno : ENOEXEC;
+  }
+  if (!err && OwcSpawnProbeAbsPath(p->cwd, spawn_prog, cmd, sizeof(cmd)) ==
+                  -1) {
+    err = errno;
+  }
+  if (!err && OwcSpawnSync(cmd, spawn_argv, envp, p->cwd, &result) == -1) {
+    err = errno;
+  }
+  if (!err) {
+    p->exit_code = result.exit_code;
+    OwcSpawnProbeWriteCaptured(p, &result);
+  }
+  OwcSpawnResultFree(&result);
+  if (changed) {
+    int err2 = errno;
+    unassert(VfsChdir(oldcwd) != -1);
+    errno = err2;
+  }
+  p->spawn_errno = err;
+  siglongjmp(m->onhalt, kOwcSpawnProbeExec);
+}
+
+static void OwcSpawnProbeUnsupported(struct Machine *m, u64 sysno) {
+  if (OwcSpawnProbeIsActive(m)) {
+    char msg[80];
+    snprintf(msg, sizeof(msg), "owc child unsupported syscall %#" PRIx64 "\n",
+             sysno);
+    WriteErrorString(msg);
+    g_owc_spawn_probe->unsupported_sysno = sysno;
+    siglongjmp(m->onhalt, kOwcSpawnProbeUnsupported);
+  }
+}
+
+static void OwcSpawnProbeExit(struct Machine *m, int rc) {
+  if (OwcSpawnProbeIsActive(m)) {
+    g_owc_spawn_probe->exit_code = rc & 255;
+    siglongjmp(m->onhalt, kOwcSpawnProbeUnsupported);
+  }
+}
+
+static int OwcAddSpawnChild(int pid, i32 status) {
+  struct OwcSpawnChild *child;
+  if (!(child = (struct OwcSpawnChild *)calloc(1, sizeof(*child)))) {
+    return enomem();
+  }
+  child->pid = pid;
+  child->status = status;
+  child->next = g_owc_spawn_children;
+  g_owc_spawn_children = child;
+  return 0;
+}
+
+static bool OwcWaitSpawnChild(int pid, int options, int *out_pid,
+                              i32 *out_status, struct rusage *ru) {
+  bool match;
+  struct OwcSpawnChild **pp, *child;
+  (void)options;
+  for (pp = &g_owc_spawn_children; (child = *pp); pp = &child->next) {
+    match = pid == -1 || pid == 0 || pid == child->pid || pid < -1;
+    if (match) {
+      *pp = child->next;
+      *out_pid = child->pid;
+      *out_status = child->status;
+      if (ru) memset(ru, 0, sizeof(*ru));
+      free(child);
+      return true;
+    }
+  }
+  errno = ECHILD;
+  *out_pid = -1;
+  return true;
+}
+
+static bool OwcCloneFlagsCanSpawn(u64 flags) {
+  u64 body, signal, supported;
+  signal = flags & 255;
+  if (signal && signal != SIGCHLD_LINUX) return false;
+  body = flags & ~255;
+  if (body & CLONE_THREAD_LINUX) return false;
+  if ((body & CLONE_VM_LINUX) && !(body & CLONE_VFORK_LINUX)) return false;
+  supported = CLONE_VM_LINUX | CLONE_VFORK_LINUX |
+              CLONE_PARENT_SETTID_LINUX | CLONE_CHILD_SETTID_LINUX |
+              CLONE_CHILD_CLEARTID_LINUX;
+  return !(body & ~supported);
+}
+
+static int OwcRequestSpawnProbe(struct Machine *m, u64 flags, u64 stack,
+                                u64 ptid, u64 ctid) {
+  int pid;
+  _Atomic(int) *ptid_ptr;
+  _Atomic(int) *ctid_ptr;
+  if (m->owc_spawn_probe_pending || m->owc_spawn_probe_active) return eagain();
+  if (flags && !OwcCloneFlagsCanSpawn(flags)) return enosys();
+  if ((flags & CLONE_CHILD_SETTID_LINUX) &&
+      ((ctid & (sizeof(int) - 1)) ||
+       !IsValidMemory(m, ctid, 4, PROT_READ | PROT_WRITE) ||
+       !(ctid_ptr = (_Atomic(int) *)LookupAddress(m, ctid)))) {
+    return efault();
+  }
+  pid = g_owc_next_spawn_pid++;
+  if ((flags & CLONE_PARENT_SETTID_LINUX)) {
+    if ((ptid & (sizeof(int) - 1)) ||
+        !IsValidMemory(m, ptid, 4, PROT_READ | PROT_WRITE) ||
+        !(ptid_ptr = (_Atomic(int) *)LookupAddress(m, ptid))) {
+      return efault();
+    }
+    atomic_store_explicit(ptid_ptr, Little32(pid), memory_order_release);
+  }
+  m->owc_spawn_probe_pending = true;
+  m->owc_spawn_probe_pid = pid;
+  m->owc_spawn_probe_flags = flags;
+  m->owc_spawn_probe_stack = stack;
+  m->owc_spawn_probe_ptid = ptid;
+  m->owc_spawn_probe_ctid = ctid;
+  return pid;
+}
+
+static bool OwcSpawnProbeAllowedSyscall(u64 sysno) {
+  switch (sysno) {
+    case 0x003:  // close
+    case 0x00D:  // rt_sigaction
+    case 0x00E:  // rt_sigprocmask
+    case 0x020:  // dup
+    case 0x021:  // dup2
+    case 0x027:  // getpid
+    case 0x03B:  // execve
+    case 0x03C:  // exit
+    case 0x048:  // fcntl
+    case 0x050:  // chdir
+    case 0x051:  // fchdir
+    case 0x06D:  // setpgid
+    case 0x070:  // setsid
+    case 0x0DA:  // set_tid_address
+    case 0x0BA:  // gettid
+    case 0x0E7:  // exit_group
+    case 0x124:  // dup3
+    case 0x1B4:  // close_range
+      return true;
+    default:
+      return false;
+  }
+}
+
+static void OwcRunSpawnProbe(struct Machine *m) {
+  int rc;
+  int pid;
+  u64 stack;
+  u64 flags;
+  u64 ctid;
+  _Atomic(int) *ctid_ptr;
+  struct Machine parent;
+  struct OwcSpawnProbe probe;
+  struct OwcMemSnapshot memsnap;
+  if (!m->owc_spawn_probe_pending) return;
+  pid = m->owc_spawn_probe_pid;
+  flags = m->owc_spawn_probe_flags;
+  stack = m->owc_spawn_probe_stack;
+  ctid = m->owc_spawn_probe_ctid;
+  m->owc_spawn_probe_pending = false;
+  parent = *m;
+  memset(&probe, 0, sizeof(probe));
+  probe.machine = m;
+  probe.pid = pid;
+  if (!VfsGetcwd(probe.cwd, sizeof(probe.cwd))) {
+    strcpy(probe.cwd, "/");
+  }
+  if (OwcSnapshotMemory(m, &memsnap) == -1) {
+    *m = parent;
+    Put64(m->ax, -ENOMEM);
+    return;
+  }
+  if (OwcProbeInitFds(&probe, m) == -1) {
+    OwcProbeFreeFds(&probe);
+    OwcFreeMemSnapshot(&memsnap);
+    *m = parent;
+    Put64(m->ax, -ENOMEM);
+    return;
+  }
+  g_owc_spawn_probe = &probe;
+  m->owc_spawn_probe_active = true;
+  if ((flags & CLONE_CHILD_SETTID_LINUX) &&
+      (ctid_ptr = (_Atomic(int) *)LookupAddress(m, ctid))) {
+    atomic_store_explicit(ctid_ptr, Little32(pid), memory_order_release);
+  }
+  Put64(m->ax, 0);
+  if (stack) Put64(m->sp, stack);
+  if (!(rc = sigsetjmp(m->onhalt, 1))) {
+    m->canhalt = true;
+    Actor(m);
+  }
+  m->sysdepth = 0;
+  m->sigdepth = 0;
+  m->canhalt = false;
+  m->nofault = false;
+  m->insyscall = false;
+  CollectPageLocks(m);
+  CollectGarbage(m, 0);
+  if (IsMakingPath(m)) AbandonPath(m);
+  OwcRestoreMemory(m, &memsnap);
+  g_owc_spawn_probe = 0;
+  OwcProbeFreeFds(&probe);
+  OwcFreeMemSnapshot(&memsnap);
+  *m = parent;
+  g_machine = m;
+  if (rc == kOwcSpawnProbeExec && !probe.spawn_errno) {
+    if (OwcAddSpawnChild(pid, (probe.exit_code & 255) << 8) == -1) {
+      Put64(m->ax, -ENOMEM);
+    }
+  } else {
+    if (rc == kOwcSpawnProbeUnsupported && probe.unsupported_sysno) {
+      LOGF("unsupported child syscall before execve: %#" PRIx64,
+           probe.unsupported_sysno);
+    }
+    Put64(m->ax, -ENOSYS);
+  }
+}
+
+#endif /* OWC_WASM */
+
+static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid) {
+#ifdef OWC_WASM
+  return OwcRequestSpawnProbe(m, flags, stack, ptid, ctid);
 #else
   int pid, newpid = 0;
   _Atomic(int) *ctid_ptr;
@@ -507,12 +1087,11 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 }
 
 static int SysFork(struct Machine *m) {
-  return Fork(m, 0, 0, 0);
+  return Fork(m, 0, 0, 0, 0);
 }
 
 static int SysVfork(struct Machine *m) {
-  // TODO: Parent should be stopped while child is running.
-  return SysFork(m);
+  return Fork(m, CLONE_VM_LINUX | CLONE_VFORK_LINUX | SIGCHLD_LINUX, 0, 0, 0);
 }
 
 static void *OnSpawn(void *arg) {
@@ -701,9 +1280,14 @@ static bool IsForkOrVfork(u64 flags) {
 
 static int SysClone(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
                     u64 tls, u64 func) {
+#ifdef OWC_WASM
+  if (OwcCloneFlagsCanSpawn(flags)) {
+    return Fork(m, flags, stack, ptid, ctid);
+  }
+#endif
   if (IsForkOrVfork(flags)) {
 #ifdef HAVE_FORK
-    return Fork(m, flags, stack, ctid);
+    return Fork(m, flags, stack, ptid, ctid);
 #else
     LOGF("forking support disabled");
     return enosys();
@@ -2198,6 +2782,11 @@ static int SysDup1(struct Machine *m, i32 fildes) {
   int oflags;
   int newfildes;
   struct Fd *fd;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    return OwcSpawnProbeDup(m, fildes, 0, false, 0, false);
+  }
+#endif
   if (fildes < 0) return ebadf();
 #ifdef OWC_SYNTH_FDS
   if (OwcFdIsSynthetic(fildes)) {
@@ -2240,6 +2829,12 @@ static int Dup3(struct Machine *m, int fildes, int newfildes, int flags) {
 static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
   int rc, oflags;
   struct Fd *fd;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    if (newfildes < 0) return ebadf();
+    return OwcSpawnProbeDup(m, fildes, 0, true, newfildes, false);
+  }
+#endif
   if (newfildes < 0) {
     LOGF("dup2() ebadf");
     return ebadf();
@@ -2280,6 +2875,15 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
   int rc;
   int oflags;
   struct Fd *fd;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    if (newfildes < 0) return ebadf();
+    if (fildes == newfildes) return einval();
+    if (flags & ~O_CLOEXEC_LINUX) return einval();
+    return OwcSpawnProbeDup(m, fildes, 0, true, newfildes,
+                            !!(flags & O_CLOEXEC_LINUX));
+  }
+#endif
   if (newfildes < 0) return ebadf();
   if (fildes == newfildes) return einval();
   if (flags & ~O_CLOEXEC_LINUX) return einval();
@@ -2320,6 +2924,12 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
 static int SysDupf(struct Machine *m, i32 fildes, i32 minfildes, int cmd) {
   struct Fd *fd;
   int lim, oflags, newfildes;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    return OwcSpawnProbeDup(m, fildes, minfildes, false, 0,
+                            cmd == F_DUPFD_CLOEXEC);
+  }
+#endif
   if (minfildes < 0) return einval();
   if (minfildes >= (lim = GetFileDescriptorLimit(m->system))) return emfile();
 #ifdef OWC_SYNTH_FDS
@@ -3964,10 +4574,20 @@ static int SysFdatasync(struct Machine *m, i32 fildes) {
 }
 
 static int SysChdir(struct Machine *m, i64 path) {
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    return OwcSpawnProbeChdir(m, LoadStr(m, path));
+  }
+#endif
   return VfsChdir(LoadStr(m, path));
 }
 
 static int SysFchdir(struct Machine *m, i32 fildes) {
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    return enosys();
+  }
+#endif
   return VfsFchdir(fildes);
 }
 
@@ -4169,6 +4789,11 @@ static int SysFcntlGetownEx(struct Machine *m, i32 fildes, i64 addr) {
 static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
   int rc, fl;
   struct Fd *fd;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    return OwcSpawnProbeFcntl(m, fildes, cmd, arg);
+  }
+#endif
   if (cmd == F_DUPFD_LINUX) {
     return SysDupf(m, fildes, arg, F_DUPFD);
   } else if (cmd == F_DUPFD_CLOEXEC_LINUX) {
@@ -4533,6 +5158,11 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
   if (!(prog = CopyStr(m, pa))) return -1;
   if (!(argv = CopyStrList(m, aa))) return -1;
   if (!(envp = CopyStrList(m, ea))) return -1;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    OwcSpawnProbeExecve(m, prog, argv, envp);
+  }
+#endif
   LOCK(&m->system->exec_lock);
   ExecveBlink(m, prog, argv, envp);
   SYS_LOGF("execve(%s)", prog);
@@ -4556,6 +5186,22 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
        !IsValidMemory(m, opt_out_rusage_addr, sizeof(grusage), PROT_WRITE))) {
     return -1;
   }
+#ifdef OWC_WASM
+  if (OwcWaitSpawnChild(pid, options, &rc, &gwstatus, &hrusage)) {
+    if (rc != -1 && rc != 0) {
+      if (opt_out_wstatus_addr) {
+        Write32(gwstatusb, gwstatus);
+        CopyToUserWrite(m, opt_out_wstatus_addr, gwstatusb,
+                        sizeof(gwstatusb));
+      }
+      if (opt_out_rusage_addr) {
+        XlatRusageToLinux(&grusage, &hrusage);
+        CopyToUserWrite(m, opt_out_rusage_addr, &grusage, sizeof(grusage));
+      }
+    }
+    return rc;
+  }
+#endif
 #ifdef HAVE_WAIT4
   RESTARTABLE(rc = wait4(pid, &wstatus, options, &hrusage));
 #else
@@ -4795,6 +5441,13 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
   if (!(1 <= sig && sig <= 64)) return einval();
   if (sig == SIGKILL_LINUX || sig == SIGSTOP_LINUX) return einval();
   if (old && !IsValidMemory(m, old, sizeof(hand), PROT_WRITE)) return -1;
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    if (act && CopyFromUserRead(m, &hand, act, sizeof(hand)) == -1) return -1;
+    if (old) CopyToUserWrite(m, old, &m->system->hands[sig - 1], sizeof(hand));
+    return 0;
+  }
+#endif
   memset(&hand, 0, sizeof(hand));
   if (act) {
     if (CopyFromUserRead(m, &hand, act, sizeof(hand)) == -1) return -1;
@@ -6038,6 +6691,9 @@ static int SysPause(struct Machine *m) {
 }
 
 static int SysSetsid(struct Machine *m) {
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) return m->owc_spawn_probe_pid;
+#endif
   return setsid();
 }
 
@@ -6046,10 +6702,16 @@ static i32 SysGetsid(struct Machine *m, i32 pid) {
 }
 
 static int SysGetpid(struct Machine *m) {
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) return m->owc_spawn_probe_pid;
+#endif
   return m->system->pid;
 }
 
 static int SysGettid(struct Machine *m) {
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) return m->owc_spawn_probe_pid;
+#endif
   return m->tid;
 }
 
@@ -6278,6 +6940,13 @@ static int SysAlarm(struct Machine *m, unsigned seconds) {
 }
 
 static int SysSetpgid(struct Machine *m, int pid, int gid) {
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m)) {
+    (void)pid;
+    (void)gid;
+    return 0;
+  }
+#endif
   return setpgid(pid, gid);
 }
 
@@ -6554,6 +7223,12 @@ void OpSyscall(P) {
   r0 = Get64(m->r10);
   r8 = Get64(m->r8);
   r9 = Get64(m->r9);
+#ifdef OWC_WASM
+  if (OwcSpawnProbeIsActive(m) &&
+      !OwcSpawnProbeAllowedSyscall(ax & 0xfff)) {
+    OwcSpawnProbeUnsupported(m, ax & 0xfff);
+  }
+#endif
   switch (ax & 0xfff) {
     SYSCALL(3, 0x000, "read", SysRead, STRACE_READ);
     SYSCALL(3, 0x001, "write", SysWrite, STRACE_WRITE);
@@ -6687,18 +7362,19 @@ void OpSyscall(P) {
     SYSCALL(5, 0x036, "setsockopt", SysSetsockopt, STRACE_5);
     SYSCALL(5, 0x037, "getsockopt", SysGetsockopt, STRACE_5);
 #endif /* DISABLE_SOCKETS */
-#ifdef HAVE_FORK
+#if defined(HAVE_FORK) || defined(OWC_WASM)
     SYSCALL(0, 0x039, "fork", SysFork, STRACE_FORK);
 #ifndef DISABLE_NONPOSIX
     SYSCALL(0, 0x03A, "vfork", SysVfork, STRACE_VFORK);
 #endif
     SYSCALL(4, 0x03D, "wait4", SysWait4, STRACE_WAIT4);
     SYSCALL(2, 0x03E, "kill", SysKill, STRACE_KILL);
-#endif /* HAVE_FORK */
+#endif /* HAVE_FORK || OWC_WASM */
 #if defined(HAVE_THREADS) || defined(OWC_COOP_SCHED)
     SYSCALL(6, 0x0CA, "futex", SysFutex, STRACE_FUTEX);
 #endif
-#if defined(HAVE_FORK) || defined(HAVE_THREADS) || defined(OWC_COOP_SCHED)
+#if defined(HAVE_FORK) || defined(HAVE_THREADS) || defined(OWC_COOP_SCHED) || \
+    defined(OWC_WASM)
     SYSCALL(1, 0x016, "pipe", SysPipe, STRACE_PIPE);
 #ifndef DISABLE_NONPOSIX
     SYSCALL(2, 0x125, "pipe2", SysPipe2, STRACE_PIPE2);
@@ -6724,7 +7400,7 @@ void OpSyscall(P) {
 #ifndef DISABLE_NONPOSIX
     SYSCALL(3, 0x0CB, "sched_set_affinity", SysSchedSetaffinity, STRACE_3);
 #endif
-#endif /* defined(HAVE_FORK) || defined(HAVE_THREADS) */
+#endif /* HAVE_FORK || HAVE_THREADS || OWC_COOP_SCHED || OWC_WASM */
 #ifndef DISABLE_NONPOSIX
     SYSCALL(4, 0x028, "sendfile", SysSendfile, STRACE_4);
     SYSCALL(3, 0x0CC, "sched_get_affinity", SysSchedGetaffinity, STRACE_3);
@@ -6803,6 +7479,9 @@ void OpSyscall(P) {
   unassert(!m->pagelocks.i || m->sysdepth);
   CollectGarbage(m, mark);
   m->insyscall = false;
+#ifdef OWC_WASM
+  OwcRunSpawnProbe(m);
+#endif
 #ifdef OWC_COOP_SCHED
   OwcSchedAfterSyscall(m);
 #endif

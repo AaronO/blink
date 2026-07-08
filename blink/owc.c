@@ -1,6 +1,7 @@
 #include "blink/owc.h"
 
 #ifdef OWC_WASM
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -381,6 +382,333 @@ int OwcDirentNext(char *json, size_t *pos, struct dirent *ent) {
   strncpy(ent->d_name, name, OWC_DIRENT_NAME_MAX);
   ent->d_name[OWC_DIRENT_NAME_MAX] = 0;
   return 1;
+}
+
+struct OwcJsonBuf {
+  char *p;
+  size_t n;
+  size_t c;
+};
+
+static int OwcJsonReserve(struct OwcJsonBuf *b, size_t need) {
+  char *p;
+  size_t c;
+  if (need <= b->c) return 0;
+  c = b->c ? b->c : 64;
+  while (c < need) c *= 2;
+  if (!(p = realloc(b->p, c))) {
+    errno = ENOMEM;
+    return -1;
+  }
+  b->p = p;
+  b->c = c;
+  return 0;
+}
+
+static int OwcJsonPut(struct OwcJsonBuf *b, const char *s, size_t n) {
+  if (OwcJsonReserve(b, b->n + n + 1) == -1) return -1;
+  memcpy(b->p + b->n, s, n);
+  b->n += n;
+  b->p[b->n] = 0;
+  return 0;
+}
+
+static int OwcJsonPutc(struct OwcJsonBuf *b, char c) {
+  return OwcJsonPut(b, &c, 1);
+}
+
+static int OwcJsonEmitStringN(struct OwcJsonBuf *b, const char *s, size_t n) {
+  size_t i;
+  char hex[7];
+  static const char kHex[] = "0123456789abcdef";
+  if (OwcJsonPutc(b, '"') == -1) return -1;
+  for (i = 0; i < n; ++i) {
+    unsigned char c = s[i];
+    switch (c) {
+      case '"':
+        if (OwcJsonPut(b, "\\\"", 2) == -1) return -1;
+        break;
+      case '\\':
+        if (OwcJsonPut(b, "\\\\", 2) == -1) return -1;
+        break;
+      case '\b':
+        if (OwcJsonPut(b, "\\b", 2) == -1) return -1;
+        break;
+      case '\f':
+        if (OwcJsonPut(b, "\\f", 2) == -1) return -1;
+        break;
+      case '\n':
+        if (OwcJsonPut(b, "\\n", 2) == -1) return -1;
+        break;
+      case '\r':
+        if (OwcJsonPut(b, "\\r", 2) == -1) return -1;
+        break;
+      case '\t':
+        if (OwcJsonPut(b, "\\t", 2) == -1) return -1;
+        break;
+      default:
+        if (c < 0x20) {
+          hex[0] = '\\';
+          hex[1] = 'u';
+          hex[2] = '0';
+          hex[3] = '0';
+          hex[4] = kHex[c >> 4];
+          hex[5] = kHex[c & 15];
+          hex[6] = 0;
+          if (OwcJsonPut(b, hex, 6) == -1) return -1;
+        } else if (OwcJsonPutc(b, c) == -1) {
+          return -1;
+        }
+        break;
+    }
+  }
+  return OwcJsonPutc(b, '"');
+}
+
+static int OwcJsonEmitString(struct OwcJsonBuf *b, const char *s) {
+  return OwcJsonEmitStringN(b, s ? s : "", s ? strlen(s) : 0);
+}
+
+static int OwcBuildArgvJson(char *const *argv, char **out) {
+  int first = 1;
+  struct OwcJsonBuf b = {0};
+  if (OwcJsonPutc(&b, '[') == -1) goto Failed;
+  if (argv) {
+    while (*argv) {
+      if (!first && OwcJsonPutc(&b, ',') == -1) goto Failed;
+      if (OwcJsonEmitString(&b, *argv++) == -1) goto Failed;
+      first = 0;
+    }
+  }
+  if (OwcJsonPutc(&b, ']') == -1) goto Failed;
+  *out = b.p;
+  return 0;
+Failed:
+  free(b.p);
+  return -1;
+}
+
+static int OwcBuildEnvJson(char *const *envp, char **out) {
+  int first = 1;
+  const char *eq;
+  struct OwcJsonBuf b = {0};
+  if (OwcJsonPutc(&b, '{') == -1) goto Failed;
+  if (envp) {
+    while (*envp) {
+      eq = strchr(*envp, '=');
+      if (!first && OwcJsonPutc(&b, ',') == -1) goto Failed;
+      if (eq) {
+        if (OwcJsonEmitStringN(&b, *envp, eq - *envp) == -1) goto Failed;
+        if (OwcJsonPutc(&b, ':') == -1) goto Failed;
+        if (OwcJsonEmitString(&b, eq + 1) == -1) goto Failed;
+      } else {
+        if (OwcJsonEmitString(&b, *envp) == -1) goto Failed;
+        if (OwcJsonPut(&b, ":\"\"", 3) == -1) goto Failed;
+      }
+      ++envp;
+      first = 0;
+    }
+  }
+  if (OwcJsonPutc(&b, '}') == -1) goto Failed;
+  *out = b.p;
+  return 0;
+Failed:
+  free(b.p);
+  return -1;
+}
+
+static int OwcBase64Value(int c) {
+  if ('A' <= c && c <= 'Z') return c - 'A';
+  if ('a' <= c && c <= 'z') return c - 'a' + 26;
+  if ('0' <= c && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static int OwcBase64Decode(const char *s, char **out, size_t *outlen) {
+  int a, b, c, d;
+  char *p;
+  size_t i, j, n;
+  n = strlen(s);
+  if (n % 4) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (!(p = malloc(n / 4 * 3 + 1))) {
+    errno = ENOMEM;
+    return -1;
+  }
+  for (i = j = 0; i < n;) {
+    a = OwcBase64Value(s[i++]);
+    b = OwcBase64Value(s[i++]);
+    c = s[i] == '=' ? -2 : OwcBase64Value(s[i]);
+    ++i;
+    d = s[i] == '=' ? -2 : OwcBase64Value(s[i]);
+    ++i;
+    if (a < 0 || b < 0 || c == -1 || d == -1 ||
+        (c == -2 && d != -2) || (c == -2 && i != n) ||
+        (d == -2 && i != n)) {
+      free(p);
+      errno = EINVAL;
+      return -1;
+    }
+    p[j++] = a << 2 | b >> 4;
+    if (c != -2) {
+      p[j++] = (b & 15) << 4 | c >> 2;
+      if (d != -2) p[j++] = (c & 3) << 6 | d;
+    }
+  }
+  *out = p;
+  *outlen = j;
+  return 0;
+}
+
+static const char *OwcJsonKey(const char *json, const char *key) {
+  size_t n;
+  const char *p;
+  n = strlen(key);
+  for (p = json; (p = strstr(p, key)); ++p) {
+    if (p > json && p[-1] == '"' && p[n] == '"' && (p = strchr(p + n, ':'))) {
+      return p + 1;
+    }
+  }
+  return 0;
+}
+
+static int OwcJsonInt(const char *json, const char *key, int *out) {
+  long x;
+  char *end;
+  const char *p;
+  if (!(p = OwcJsonKey(json, key))) {
+    errno = EINVAL;
+    return -1;
+  }
+  errno = 0;
+  x = strtol(p, &end, 10);
+  if (errno || end == p || x < INT_MIN || x > INT_MAX) {
+    errno = EINVAL;
+    return -1;
+  }
+  *out = x;
+  return 0;
+}
+
+static int OwcJsonBase64(const char *json, const char *key, char **out,
+                         size_t *outlen) {
+  char *b64, *q;
+  size_t n, cap;
+  const char *p;
+  if (!(p = OwcJsonKey(json, key))) {
+    errno = EINVAL;
+    return -1;
+  }
+  while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
+  if (*p++ != '"') {
+    errno = EINVAL;
+    return -1;
+  }
+  cap = 64;
+  n = 0;
+  if (!(b64 = malloc(cap))) {
+    errno = ENOMEM;
+    return -1;
+  }
+  while (*p && *p != '"') {
+    if (*p == '\\') {
+      free(b64);
+      errno = EINVAL;
+      return -1;
+    }
+    if (n + 1 >= cap) {
+      cap *= 2;
+      if (!(q = realloc(b64, cap))) {
+        free(b64);
+        errno = ENOMEM;
+        return -1;
+      }
+      b64 = q;
+    }
+    b64[n++] = *p++;
+  }
+  if (*p != '"') {
+    free(b64);
+    errno = EINVAL;
+    return -1;
+  }
+  b64[n] = 0;
+  if (OwcBase64Decode(b64, out, outlen) == -1) {
+    free(b64);
+    return -1;
+  }
+  free(b64);
+  return 0;
+}
+
+static int OwcParseSpawnResult(const char *json, struct OwcSpawnResult *out) {
+  memset(out, 0, sizeof(*out));
+  if (OwcJsonInt(json, "exitCode", &out->exit_code) == -1 ||
+      OwcJsonBase64(json, "stdout", &out->stdout_data, &out->stdout_len) ==
+          -1 ||
+      OwcJsonBase64(json, "stderr", &out->stderr_data, &out->stderr_len) ==
+          -1) {
+    OwcSpawnResultFree(out);
+    return -1;
+  }
+  return 0;
+}
+
+void OwcSpawnResultFree(struct OwcSpawnResult *r) {
+  if (r) {
+    free(r->stdout_data);
+    free(r->stderr_data);
+    memset(r, 0, sizeof(*r));
+  }
+}
+
+int OwcSpawnSync(const char *cmd, char *const *argv, char *const *envp,
+                 const char *cwd, struct OwcSpawnResult *out) {
+  int rc;
+  char *buf = 0;
+  int cap = 4096;
+  char *argv_json = 0;
+  char *env_json = 0;
+  if (!cmd || !cwd || !out) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (OwcBuildArgvJson(argv, &argv_json) == -1 ||
+      OwcBuildEnvJson(envp, &env_json) == -1) {
+    goto Failed;
+  }
+  for (;;) {
+    if (!(buf = malloc(cap + 1))) goto NoMemory;
+    rc = OwcImportSpawnSync(cmd, OwcLen(cmd), argv_json, strlen(argv_json),
+                            env_json, strlen(env_json), cwd, OwcLen(cwd), buf,
+                            cap);
+    if (rc >= 0) {
+      buf[rc] = 0;
+      rc = OwcParseSpawnResult(buf, out);
+      free(buf);
+      free(argv_json);
+      free(env_json);
+      return rc;
+    }
+    free(buf);
+    buf = 0;
+    if (-rc != ERANGE) {
+      OwcErrno(rc);
+      goto Failed;
+    }
+    if (cap >= 64 * 1024 * 1024) goto NoMemory;
+    cap *= 2;
+  }
+NoMemory:
+  errno = ENOMEM;
+Failed:
+  free(argv_json);
+  free(env_json);
+  return -1;
 }
 
 int sigemptyset(sigset_t *set) {

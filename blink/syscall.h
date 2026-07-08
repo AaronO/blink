@@ -78,6 +78,12 @@ int SysFstatfs(struct Machine *, i32, i64);
 int mkfifoat_(int, const char *, mode_t);
 int mkfifo_(const char *, mode_t);
 
+#ifdef OWC_WASM
+bool OwcSpawnProbeIsActive(struct Machine *);
+int OwcSpawnProbeClose(struct Machine *, int);
+int OwcSpawnProbeCloseRange(struct Machine *, u32, u32, u32);
+#endif
+
 void Strace(struct Machine *, const char *, bool, const char *, ...);
 
 #ifndef HAVE_MKFIFOAT
