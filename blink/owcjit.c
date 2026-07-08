@@ -32,6 +32,8 @@ struct OwcJitMachineState {
   u32 mxcsr;
 };
 
+static unsigned g_owc_jit_hot_threshold;
+
 static inline u64 RoundupTwoPow(u64 x) {
   return x > 1 ? (u64)2 << bsr(x - 1) : x ? 1 : 0;
 }
@@ -474,11 +476,11 @@ int InitJit(struct Jit *jit, uintptr_t opt_staging_function) {
   unsigned n;
   memset(jit, 0, sizeof(*jit));
   jit->staging = (int)(uintptr_t)opt_staging_function;
-  jit->owc_hot_threshold = GetOwcJitHotThreshold();
+  g_owc_jit_hot_threshold = GetOwcJitHotThreshold();
   jit->hooks.n = n = RoundupTwoPow(kJitInitialHooks);
   unassert(jit->hooks.p = (struct OwcJitHook *)calloc(n, sizeof(*jit->hooks.p)));
   unassert(!pthread_mutex_init(&jit->lock, 0));
-  if (jit->owc_hot_threshold == UINT_MAX) DisableJit(jit);
+  if (g_owc_jit_hot_threshold == UINT_MAX) DisableJit(jit);
   JIT_LOGF("initialized owc jit %p", jit);
   return 0;
 }
@@ -524,19 +526,21 @@ bool CanJitForImmediateEffect(void) {
 
 bool OwcJitShouldStartPath(struct Jit *jit, u64 virt) {
   bool hot;
+  unsigned threshold;
   struct OwcJitHook *h;
-  if (jit->owc_hot_threshold <= 1) {
+  threshold = g_owc_jit_hot_threshold;
+  if (threshold <= 1) {
     STATISTIC(++owc_jit_hot_path_hits);
     return true;
   }
-  if (jit->owc_hot_threshold == UINT_MAX) {
+  if (threshold == UINT_MAX) {
     STATISTIC(++owc_jit_cold_path_hits);
     return false;
   }
   LockJit(jit);
   if ((h = GetOrCreateHookUnlocked(jit, virt))) {
-    if (h->hits < jit->owc_hot_threshold) ++h->hits;
-    hot = h->hits >= jit->owc_hot_threshold;
+    if (h->hits < threshold) ++h->hits;
+    hot = h->hits >= threshold;
   } else {
     hot = false;
   }

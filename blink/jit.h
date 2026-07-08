@@ -232,9 +232,6 @@ struct Jit {
   int staging;
   bool threaded;
   _Atomic(bool) disabled;
-#ifdef OWC_JIT
-  unsigned owc_hot_threshold;
-#endif
   struct JitHooks hooks;
   struct JitEdges edges;
   struct JitEdges redges;
