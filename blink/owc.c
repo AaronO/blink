@@ -711,6 +711,48 @@ Failed:
   return -1;
 }
 
+int OwcSocketOpen(int domain, int type, int protocol) {
+  return OwcReturn(OwcImportSocketOpen(domain, type, protocol));
+}
+
+int OwcSocketConnect(int fd, const void *addr, int addrlen) {
+  return OwcReturn(OwcImportSocketConnect(fd, addr, addrlen));
+}
+
+int OwcSocketBind(int fd, const void *addr, int addrlen) {
+  return OwcReturn(OwcImportSocketBind(fd, addr, addrlen));
+}
+
+int OwcSocketListen(int fd, int backlog) {
+  return OwcReturn(OwcImportSocketListen(fd, backlog));
+}
+
+int OwcSocketAccept(int fd, void *addr, void *addrlen) {
+  return OwcReturn(OwcImportSocketAccept(fd, addr, addrlen));
+}
+
+ssize_t OwcSocketSend(int fd, const void *buf, size_t len, int flags) {
+  if (len > INT_MAX) len = INT_MAX;
+  return OwcReturnSsize(OwcImportSocketSend(fd, buf, len, flags));
+}
+
+ssize_t OwcSocketRecv(int fd, void *buf, size_t len, int flags) {
+  if (len > INT_MAX) len = INT_MAX;
+  return OwcReturnSsize(OwcImportSocketRecv(fd, buf, len, flags));
+}
+
+int OwcSocketClose(int fd) {
+  return OwcReturn(OwcImportSocketClose(fd));
+}
+
+int OwcDnsResolve(const char *name, size_t len, void *out, size_t cap) {
+  if (len > INT_MAX || cap > INT_MAX) {
+    errno = EINVAL;
+    return -1;
+  }
+  return OwcReturn(OwcImportDnsResolve(name, len, out, cap));
+}
+
 int sigemptyset(sigset_t *set) {
   if (set) memset(set, 0, sizeof(*set));
   return 0;

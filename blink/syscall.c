@@ -3382,7 +3382,8 @@ static void EnsureSockAddrHasDestination(struct Machine *m, int fildes,
       }
     } else if (ss->ss_family == AF_INET) {
       // if we do socket() followed by connect(0.0.0.0) assume 127.0.0.1
-      ((struct sockaddr_in *)ss)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      ((struct sockaddr_in *)ss)->sin_addr.s_addr =
+          Read32((const u8 *)"\177\0\0\1");
     }
   }
   UNLOCK(&m->system->fds.lock);

@@ -6,6 +6,10 @@
 
 #include "blink/vfs.h"
 
+#ifdef OWC_WASM
+struct OwcDnsResponse;
+#endif
+
 struct HostfsInfo {
   int mode;
   int filefd;
@@ -18,6 +22,13 @@ struct HostfsInfo {
   char *dirjson;
   size_t dirpos;
   struct dirent *dirent;
+  int sockettype;
+  int socketprotocol;
+  int owc_flags;
+  int socket_error;
+  bool owc_dns;
+  struct OwcDnsResponse *dns_response_head;
+  struct OwcDnsResponse *dns_response_tail;
 #endif
   socklen_t socketaddrlen;
   struct sockaddr *socketpeeraddr;

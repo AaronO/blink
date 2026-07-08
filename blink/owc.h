@@ -393,6 +393,24 @@ OwcImportJitFree(uintptr_t);
 __attribute__((import_module("owc"), import_name("spawn_sync"))) int32_t
 OwcImportSpawnSync(const char *, int32_t, const char *, int32_t, const char *,
                    int32_t, const char *, int32_t, char *, int32_t);
+__attribute__((import_module("owc"), import_name("socket_open"))) int32_t
+OwcImportSocketOpen(int32_t, int32_t, int32_t);
+__attribute__((import_module("owc"), import_name("socket_connect"))) int32_t
+OwcImportSocketConnect(int32_t, const void *, int32_t);
+__attribute__((import_module("owc"), import_name("socket_bind"))) int32_t
+OwcImportSocketBind(int32_t, const void *, int32_t);
+__attribute__((import_module("owc"), import_name("socket_listen"))) int32_t
+OwcImportSocketListen(int32_t, int32_t);
+__attribute__((import_module("owc"), import_name("socket_accept"))) int32_t
+OwcImportSocketAccept(int32_t, void *, void *);
+__attribute__((import_module("owc"), import_name("socket_send"))) int32_t
+OwcImportSocketSend(int32_t, const void *, int32_t, int32_t);
+__attribute__((import_module("owc"), import_name("socket_recv"))) int32_t
+OwcImportSocketRecv(int32_t, void *, int32_t, int32_t);
+__attribute__((import_module("owc"), import_name("socket_close"))) int32_t
+OwcImportSocketClose(int32_t);
+__attribute__((import_module("owc"), import_name("dns_resolve"))) int32_t
+OwcImportDnsResolve(const char *, int32_t, void *, int32_t);
 
 struct OwcSpawnResult {
   int exit_code;
@@ -440,6 +458,15 @@ int OwcDirentNext(char *, size_t *, struct dirent *);
 int OwcSpawnSync(const char *, char *const *, char *const *, const char *,
                  struct OwcSpawnResult *);
 void OwcSpawnResultFree(struct OwcSpawnResult *);
+int OwcSocketOpen(int, int, int);
+int OwcSocketConnect(int, const void *, int);
+int OwcSocketBind(int, const void *, int);
+int OwcSocketListen(int, int);
+int OwcSocketAccept(int, void *, void *);
+ssize_t OwcSocketSend(int, const void *, size_t, int);
+ssize_t OwcSocketRecv(int, void *, size_t, int);
+int OwcSocketClose(int);
+int OwcDnsResolve(const char *, size_t, void *, size_t);
 
 void *__wasm_alloc(size_t);
 

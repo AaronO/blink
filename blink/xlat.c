@@ -1053,11 +1053,52 @@ int UnXlatItimer(int x) {
 int XlatSockaddrToHost(struct sockaddr_storage *dst,
                        const struct sockaddr_linux *src, u32 srclen) {
 #ifdef OWC_WASM
-  (void)dst;
-  (void)src;
-  (void)srclen;
-  errno = EAFNOSUPPORT;
-  return -1;
+  if (srclen < 2) {
+    LOGF("sockaddr size %d too small for %s", (int)srclen, "family");
+    return einval();
+  }
+  switch (Read16(src->family)) {
+    case AF_UNSPEC_LINUX:
+      memset(dst, 0, sizeof(*dst));
+      dst->ss_family = AF_UNSPEC;
+      return sizeof(*dst);
+    case AF_INET_LINUX: {
+      struct sockaddr_in *dst_in;
+      const struct sockaddr_in_linux *src_in;
+      if (srclen < sizeof(struct sockaddr_in_linux)) {
+        LOGF("sockaddr size too small for %s", "sockaddr_in_linux");
+        return einval();
+      }
+      dst_in = (struct sockaddr_in *)dst;
+      src_in = (const struct sockaddr_in_linux *)src;
+      memset(dst_in, 0, sizeof(*dst_in));
+      dst_in->sin_family = AF_INET;
+      dst_in->sin_port = src_in->port;
+      dst_in->sin_addr.s_addr = src_in->addr;
+      return sizeof(struct sockaddr_in);
+    }
+    case AF_INET6_LINUX: {
+      struct sockaddr_in6 *dst_in;
+      const struct sockaddr_in6_linux *src_in;
+      _Static_assert(sizeof(dst_in->sin6_addr) == 16, "");
+      _Static_assert(sizeof(src_in->addr) == 16, "");
+      if (srclen < sizeof(struct sockaddr_in6_linux)) {
+        LOGF("sockaddr size too small for %s", "sockaddr_in6_linux");
+        return einval();
+      }
+      dst_in = (struct sockaddr_in6 *)dst;
+      src_in = (const struct sockaddr_in6_linux *)src;
+      memset(dst_in, 0, sizeof(*dst_in));
+      dst_in->sin6_family = AF_INET6;
+      dst_in->sin6_port = src_in->port;
+      memcpy(&dst_in->sin6_addr, src_in->addr, 16);
+      return sizeof(struct sockaddr_in6);
+    }
+    default:
+      LOGF("%s %d not supported yet", "socket family", Read16(src->family));
+      errno = EAFNOSUPPORT;
+      return -1;
+  }
 #else
   if (srclen < 2) {
     LOGF("sockaddr size %d too small for %s", (int)srclen, "family");
@@ -1134,11 +1175,43 @@ int XlatSockaddrToHost(struct sockaddr_storage *dst,
 int XlatSockaddrToLinux(struct sockaddr_storage_linux *dst,
                         const struct sockaddr *src, socklen_t srclen) {
 #ifdef OWC_WASM
-  (void)dst;
-  (void)src;
-  (void)srclen;
-  errno = EAFNOSUPPORT;
-  return -1;
+  if (srclen < 2) {
+    LOGF("sockaddr size %d too small for %s", (int)srclen, "family");
+    return einval();
+  }
+  if (src->sa_family == AF_INET) {
+    struct sockaddr_in_linux *dst_in;
+    const struct sockaddr_in *src_in;
+    if (srclen < sizeof(struct sockaddr_in)) {
+      LOGF("sockaddr size %d too small for %s", (int)srclen, "sockaddr_in");
+      return einval();
+    }
+    dst_in = (struct sockaddr_in_linux *)dst;
+    src_in = (const struct sockaddr_in *)src;
+    memset(dst_in, 0, sizeof(*dst_in));
+    Write16(dst_in->family, AF_INET_LINUX);
+    dst_in->port = src_in->sin_port;
+    dst_in->addr = src_in->sin_addr.s_addr;
+    return sizeof(struct sockaddr_in_linux);
+  } else if (src->sa_family == AF_INET6) {
+    struct sockaddr_in6_linux *dst_in;
+    const struct sockaddr_in6 *src_in;
+    if (srclen < sizeof(struct sockaddr_in6)) {
+      LOGF("sockaddr size %d too small for %s", (int)srclen, "sockaddr_in6");
+      return einval();
+    }
+    dst_in = (struct sockaddr_in6_linux *)dst;
+    src_in = (const struct sockaddr_in6 *)src;
+    memset(dst_in, 0, sizeof(*dst_in));
+    Write16(dst_in->family, AF_INET6_LINUX);
+    dst_in->port = src_in->sin6_port;
+    memcpy(dst_in->addr, &src_in->sin6_addr, 16);
+    return sizeof(struct sockaddr_in6_linux);
+  } else {
+    LOGF("%s %d not supported yet", "socket family", src->sa_family);
+    errno = EAFNOSUPPORT;
+    return -1;
+  }
 #else
   if (srclen < 2) {
     LOGF("sockaddr size %d too small for %s", (int)srclen, "family");

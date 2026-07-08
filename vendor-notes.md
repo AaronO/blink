@@ -116,3 +116,47 @@ The Go 1.26.5 linux/amd64 toolchain now gets past `runtime.netpollinit`:
   or directory`. Without `-p=1`, the build/list path can also panic inside Go's
   parser/modindex while scanning standard library packages, so there is likely
   deeper emulator or harness behavior after the `/dev/null` gap.
+
+## Guest TCP and DNS networking
+
+OWC wasm now enables Blink's guest socket syscall table and routes guest
+`AF_INET`/`AF_INET6` `SOCK_STREAM` sockets through the existing single-namespace
+`owc.socket_*` host ABI. The C side normalizes WASI socket constants to the
+documented Linux ABI constants before calling the host. The supported client
+surface covers `socket`, `connect`, `send`/`sendto`/`write`,
+`recv`/`recvfrom`/`read`, `setsockopt`, `getsockopt`, `getsockname`,
+`getpeername`, `shutdown`, `close`, and existing Blink `poll`/`select`/`epoll`
+readiness through the host `poll` import. `SO_REUSEADDR`, `TCP_NODELAY`,
+`SO_RCVTIMEO`, `SO_SNDTIMEO`, and `SO_ERROR` are accepted for common libc/tool
+compatibility. `bind`, `listen`, and `accept` are also wired for basic guest
+server sockets.
+
+DNS is implemented without guest libc patches. OWC wasm creates internal UDP
+DNS sockets for `SOCK_DGRAM`; datagrams sent to port 53 are parsed as DNS
+queries, resolved through one new import, and queued back as minimal DNS
+responses. The harness seeds `/etc/resolv.conf` with `nameserver 127.0.0.11`.
+Only one new import was added:
+
+`owc.dns_resolve(name_ptr, name_len, out_ptr, out_cap) -> naddrs | -errno`
+
+The output buffer is an array of 17-byte records: byte 0 is the Linux address
+family (`AF_INET=2`, `AF_INET6=10`), and bytes 1..16 contain the address bytes
+(`AF_INET` uses the first 4 bytes). Blink synthesizes A/AAAA DNS answers matching
+the guest's query type. DNS UDP replies are queued per socket, so resolvers that
+pipeline A and AAAA queries receive both datagrams in order.
+
+Harness verification, using
+`node /Users/aaron/git/owc/scripts/blink-node-harness.mjs o/owc-wasm/post/blink.wasm`:
+
+- Static musl DNS/TCP HTTP: `o/owc-network/tcp_dns_http` ->
+  `tcp_dns_http ok bytes=828`
+- Nonblocking TCP: `o/owc-network/tcp_nonblock` -> `tcp_nonblock ok`
+- BusyBox fetch: `o/coop/owc-threaded/busybox wget -q -O - http://example.com`
+  printed the Example Domain page.
+- Server sockets: `o/owc-network/tcp_listen_once` accepted a host localhost
+  client and replied `pong`, then printed `tcp_listen_once ok`.
+
+Browser egress is a follow-up in OWC: the production `SocketBackend` must route
+`owc.socket_*` to the kernel `VirtualTCPStack` for in-VM destinations and to the
+TCP relay for external destinations, and `owc.dns_resolve` should use the
+browser/kernel DoH resolver.

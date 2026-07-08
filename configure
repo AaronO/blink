@@ -321,11 +321,12 @@ if [ "$1" = "OWC_WASM" ]; then
   WASM_LDFLAGS="--no-entry --export-memory --export-table --growable-table --stack-first -z stack-size=1048576 --build-id=none --export=_start --export=__heap_base --export=__data_end --export=__wasm_alloc --export=malloc --export=free --gc-sections --initial-memory=67108864 --max-memory=2147483648"
   LDLIBS=
   ZLIB=
-  BLINK_UNAME_V="OWC_WASM OWC_JIT NOSOCK"
+  BLINK_UNAME_V="OWC_WASM OWC_JIT"
 
   comment "#define DISABLE_JIT"
   uncomment "#define DISABLE_THREADS"
-  uncomment "#define DISABLE_SOCKETS"
+  comment "#define DISABLE_SOCKETS"
+  uncomment "#define DISABLE_ANCILLARY"
   uncomment "#define DISABLE_OVERLAYS"
   comment "#define DISABLE_VFS"
   uncomment "#define DISABLE_DISASSEMBLER"
