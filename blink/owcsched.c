@@ -20,6 +20,7 @@
 #include "blink/stats.h"
 #include "blink/timespec.h"
 #include "blink/x86.h"
+#include "blink/xlat.h"
 
 #ifdef HAVE_SCHED_H
 #include <sched.h>
@@ -29,10 +30,13 @@
 #define kOwcSchedBlock     10002
 #define kOwcSchedExit      10003
 #define kOwcSchedExitGroup 10004
+#define kOwcSchedExec      10005
 
 #ifndef OWC_SCHED_QUANTUM
 #define OWC_SCHED_QUANTUM 4096
 #endif
+
+#define OWC_WAIT_NOHANG 1
 
 enum OwcTaskState {
   kOwcTaskRunnable,
@@ -41,6 +45,7 @@ enum OwcTaskState {
   kOwcTaskEpoll,
   kOwcTaskEventfdRead,
   kOwcTaskSleep,
+  kOwcTaskWait,
   kOwcTaskExited,
 };
 
@@ -53,10 +58,15 @@ struct OwcTask {
   i64 epoll_eventsaddr;
   i32 epoll_maxevents;
   bool restore_sigmask;
+  bool yield_after_syscall;
   u64 old_sigmask;
   int eventfd;
   i64 eventfd_readaddr;
   u64 eventfd_readsize;
+  int wait_pid;
+  i64 wait_wstatus_addr;
+  i64 wait_rusage_addr;
+  struct Machine *exec_machine;
   bool has_deadline;
   int clock;
   int wake_rc;
@@ -76,7 +86,23 @@ struct OwcScheduler {
   struct OwcTask *cursor;
 };
 
+struct OwcZombie {
+  int pid;
+  int ppid;
+  i32 status;
+  struct rusage rusage;
+  struct OwcZombie *next;
+};
+
+struct OwcProcess {
+  struct System *system;
+  int ppid;
+  struct OwcProcess *next;
+};
+
 static struct OwcScheduler g_owc_sched;
+static struct OwcZombie *g_owc_zombies;
+static struct OwcProcess *g_owc_processes;
 
 static struct timespec OwcSchedNow(int clock) {
   if (clock == CLOCK_MONOTONIC_LINUX) return GetMonotonic();
@@ -91,12 +117,63 @@ static struct OwcTask *OwcSchedFind(struct Machine *m) {
   return 0;
 }
 
+static struct OwcProcess *OwcSchedFindProcess(struct System *s) {
+  struct OwcProcess *p;
+  for (p = g_owc_processes; p; p = p->next) {
+    if (p->system == s) return p;
+  }
+  return 0;
+}
+
+int OwcSchedGetPpid(struct System *s) {
+  struct OwcProcess *p;
+  return s && (p = OwcSchedFindProcess(s)) ? p->ppid : 1;
+}
+
+int OwcSchedSetPpid(struct System *s, int ppid) {
+  struct OwcProcess *p;
+  if (!s) return einval();
+  if ((p = OwcSchedFindProcess(s))) {
+    p->ppid = ppid ? ppid : 1;
+    return 0;
+  }
+  if (!(p = (struct OwcProcess *)calloc(1, sizeof(*p)))) return enomem();
+  p->system = s;
+  p->ppid = ppid ? ppid : 1;
+  p->next = g_owc_processes;
+  g_owc_processes = p;
+  return 0;
+}
+
+void OwcSchedForgetSystem(struct System *s) {
+  struct OwcProcess **p, *q;
+  for (p = &g_owc_processes; (q = *p); p = &q->next) {
+    if (q->system == s) {
+      *p = q->next;
+      free(q);
+      return;
+    }
+  }
+}
+
 static void OwcSchedResetTasks(void) {
   struct OwcTask *t, *next;
+  struct OwcZombie *z, *znext;
+  struct OwcProcess *p, *pnext;
   for (t = g_owc_sched.tasks; t; t = next) {
     next = t->next;
     free(t);
   }
+  for (z = g_owc_zombies; z; z = znext) {
+    znext = z->next;
+    free(z);
+  }
+  g_owc_zombies = 0;
+  for (p = g_owc_processes; p; p = pnext) {
+    pnext = p->next;
+    free(p);
+  }
+  g_owc_processes = 0;
   memset(&g_owc_sched, 0, sizeof(g_owc_sched));
 }
 
@@ -106,7 +183,7 @@ bool OwcSchedIsActive(void) {
 
 int OwcSchedAddMachine(struct Machine *m) {
   struct OwcTask *t;
-  if (!g_owc_sched.active || m->system != g_owc_sched.system) return einval();
+  if (!g_owc_sched.active) return einval();
   if (OwcSchedFind(m)) return 0;
   if (!(t = (struct OwcTask *)calloc(1, sizeof(*t)))) return enomem();
   t->machine = m;
@@ -114,6 +191,11 @@ int OwcSchedAddMachine(struct Machine *m) {
   t->futex_bitset = FUTEX_BITSET_MATCH_ANY_LINUX;
   t->next = g_owc_sched.tasks;
   g_owc_sched.tasks = t;
+  g_owc_sched.cursor = t;
+  if (g_owc_sched.current &&
+      g_owc_sched.current->state == kOwcTaskRunning) {
+    g_owc_sched.current->yield_after_syscall = true;
+  }
   ++g_owc_sched.live;
   return 0;
 }
@@ -134,7 +216,112 @@ static void OwcSchedMakeRunnable(struct OwcTask *t, int rc) {
   t->eventfd = -1;
   t->eventfd_readaddr = 0;
   t->eventfd_readsize = 0;
+  t->wait_pid = 0;
+  t->wait_wstatus_addr = 0;
+  t->wait_rusage_addr = 0;
+  t->exec_machine = 0;
   Put64(t->machine->ax, rc);
+}
+
+static bool OwcSchedWaitPidMatches(int want, int got) {
+  return want == -1 || want == 0 || want == got || want < -1;
+}
+
+static bool OwcSchedIsProcessAlive(int pid) {
+  struct OwcTask *t;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->machine->system->pid == pid) return true;
+  }
+  return false;
+}
+
+static bool OwcSchedHasChild(int ppid, int pid) {
+  struct OwcTask *t;
+  struct OwcZombie *z;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (OwcSchedGetPpid(t->machine->system) == ppid &&
+        OwcSchedWaitPidMatches(pid, t->machine->system->pid)) {
+      return true;
+    }
+  }
+  for (z = g_owc_zombies; z; z = z->next) {
+    if (z->ppid == ppid && OwcSchedWaitPidMatches(pid, z->pid)) return true;
+  }
+  return false;
+}
+
+static int OwcSchedWriteWaitResult(struct Machine *m, i64 wstatus_addr,
+                                   i64 rusage_addr, const struct OwcZombie *z) {
+  u8 gwstatusb[4];
+  struct rusage_linux grusage;
+  if (wstatus_addr) {
+    Write32(gwstatusb, z->status);
+    if (CopyToUserWrite(m, wstatus_addr, gwstatusb, sizeof(gwstatusb)) == -1) {
+      return -(XlatErrno(errno) & 0xfff);
+    }
+  }
+  if (rusage_addr) {
+    XlatRusageToLinux(&grusage, &z->rusage);
+    if (CopyToUserWrite(m, rusage_addr, &grusage, sizeof(grusage)) == -1) {
+      return -(XlatErrno(errno) & 0xfff);
+    }
+  }
+  return z->pid;
+}
+
+static struct OwcZombie *OwcSchedTakeZombie(int ppid, int pid) {
+  struct OwcZombie **p, *z;
+  for (p = &g_owc_zombies; (z = *p); p = &z->next) {
+    if (z->ppid == ppid && OwcSchedWaitPidMatches(pid, z->pid)) {
+      *p = z->next;
+      z->next = 0;
+      return z;
+    }
+  }
+  return 0;
+}
+
+static void OwcSchedWakeWaiters(void) {
+  int rc;
+  struct OwcTask *t;
+  struct OwcZombie *z;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->state != kOwcTaskWait) continue;
+    if ((z = OwcSchedTakeZombie(t->machine->system->pid, t->wait_pid))) {
+      rc = OwcSchedWriteWaitResult(t->machine, t->wait_wstatus_addr,
+                                   t->wait_rusage_addr, z);
+      free(z);
+      OwcSchedMakeRunnable(t, rc);
+    }
+  }
+}
+
+static void OwcSchedReparentChildren(int oldppid) {
+  struct OwcTask *t;
+  struct OwcZombie *z;
+  int newppid = g_owc_sched.system ? g_owc_sched.system->pid : 1;
+  if (oldppid == newppid) newppid = 1;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (OwcSchedGetPpid(t->machine->system) == oldppid) {
+      OwcSchedSetPpid(t->machine->system, newppid);
+    }
+  }
+  for (z = g_owc_zombies; z; z = z->next) {
+    if (z->ppid == oldppid) z->ppid = newppid;
+  }
+}
+
+static void OwcSchedRecordProcessExit(struct System *s, int rc) {
+  struct OwcZombie *z;
+  if (!s || s == g_owc_sched.system) return;
+  if (!(z = (struct OwcZombie *)calloc(1, sizeof(*z)))) return;
+  z->pid = s->pid;
+  z->ppid = OwcSchedGetPpid(s);
+  z->status = (rc & 255) << 8;
+  z->next = g_owc_zombies;
+  g_owc_zombies = z;
+  OwcSchedReparentChildren(s->pid);
+  OwcSchedWakeWaiters();
 }
 
 static void OwcSchedWakeExpired(void) {
@@ -223,10 +410,23 @@ static void OwcSchedCleanupJump(struct Machine *m, int rc) {
   }
 }
 
-static void OwcSchedRemoveCurrent(void) {
+static int OwcSchedCountTasksInSystem(struct System *s) {
+  int n = 0;
+  struct OwcTask *t;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->machine->system == s) ++n;
+  }
+  return n;
+}
+
+static void OwcSchedRemoveCurrent(bool exited_process) {
   struct OwcTask **p;
   struct OwcTask *t = g_owc_sched.current;
   if (!t) return;
+  if (exited_process) {
+    OwcSchedRecordProcessExit(t->machine->system, t->exitcode);
+    OwcSchedForgetSystem(t->machine->system);
+  }
   for (p = &g_owc_sched.tasks; *p; p = &(*p)->next) {
     if (*p == t) {
       *p = t->next;
@@ -242,6 +442,26 @@ static void OwcSchedRemoveCurrent(void) {
   g_owc_sched.current = 0;
 }
 
+static void OwcSchedRemoveSystem(struct System *s, int rc) {
+  struct OwcTask **p, *t;
+  OwcSchedRecordProcessExit(s, rc);
+  OwcSchedForgetSystem(s);
+  for (p = &g_owc_sched.tasks; (t = *p);) {
+    if (t->machine->system == s) {
+      *p = t->next;
+      if (g_owc_sched.cursor == t) {
+        g_owc_sched.cursor = t->next ? t->next : g_owc_sched.tasks;
+      }
+      if (g_owc_sched.live > 0) --g_owc_sched.live;
+      FreeMachine(t->machine);
+      free(t);
+    } else {
+      p = &t->next;
+    }
+  }
+  g_owc_sched.current = 0;
+}
+
 static _Noreturn void OwcSchedFinish(int rc) {
   OwcSchedResetTasks();
   exit(rc);
@@ -253,9 +473,49 @@ void OwcSchedAfterSyscall(struct Machine *m) {
       t->machine != m || t->state != kOwcTaskRunning) {
     return;
   }
+  if (!t->yield_after_syscall) return;
+  t->yield_after_syscall = false;
   if (!OwcSchedHasOtherRunnable(t)) return;
   t->state = kOwcTaskRunnable;
   siglongjmp(m->onhalt, kOwcSchedYield);
+}
+
+int OwcSchedWaitChild(struct Machine *m, int pid, int options,
+                      i64 wstatus_addr, i64 rusage_addr) {
+  int rc;
+  struct OwcTask *t;
+  struct OwcZombie *z;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  if ((z = OwcSchedTakeZombie(m->system->pid, pid))) {
+    rc = OwcSchedWriteWaitResult(m, wstatus_addr, rusage_addr, z);
+    free(z);
+    return rc;
+  }
+  if (!OwcSchedHasChild(m->system->pid, pid)) {
+    errno = ECHILD;
+    return -1;
+  }
+  if (options & OWC_WAIT_NOHANG) return 0;
+  t->state = kOwcTaskWait;
+  t->wait_pid = pid;
+  t->wait_wstatus_addr = wstatus_addr;
+  t->wait_rusage_addr = rusage_addr;
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+
+_Noreturn void OwcSchedReplaceCurrent(struct Machine *old,
+                                      struct Machine *replacement) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != old || !replacement) {
+    exit(127);
+  }
+  t->exec_machine = replacement;
+  siglongjmp(old->onhalt, kOwcSchedExec);
 }
 
 int OwcSchedFutexWait(struct Machine *m, i64 uaddr, u32 expect,
@@ -412,9 +672,18 @@ _Noreturn void OwcSchedThreadExit(struct Machine *m, int rc) {
 }
 
 _Noreturn void OwcSchedExitGroup(struct Machine *m, int rc) {
-  (void)m;
   if (!g_owc_sched.active) exit(rc);
-  g_owc_sched.exiting_group = true;
+  if (m && m->system != g_owc_sched.system) {
+    struct OwcTask *t;
+    for (t = g_owc_sched.tasks; t; t = t->next) {
+      if (t->machine->system == m->system) {
+        t->state = kOwcTaskExited;
+        t->exitcode = rc;
+      }
+    }
+  } else {
+    g_owc_sched.exiting_group = true;
+  }
   g_owc_sched.exitcode = rc;
   siglongjmp(g_owc_sched.current->machine->onhalt, kOwcSchedExitGroup);
 }
@@ -469,11 +738,28 @@ _Noreturn void OwcSchedStart(struct Machine *m) {
         break;
       case kOwcSchedExit:
         g_owc_sched.exitcode = t->exitcode;
-        OwcSchedRemoveCurrent();
+        if (t->machine->system == g_owc_sched.system) {
+          OwcSchedFinish(t->exitcode);
+        }
+        OwcSchedRemoveCurrent(OwcSchedCountTasksInSystem(t->machine->system) <= 1);
         if (!g_owc_sched.live) OwcSchedFinish(g_owc_sched.exitcode);
         break;
       case kOwcSchedExitGroup:
-        OwcSchedFinish(g_owc_sched.exitcode);
+        if (g_owc_sched.exiting_group || t->machine->system == g_owc_sched.system) {
+          OwcSchedFinish(g_owc_sched.exitcode);
+        }
+        OwcSchedRemoveSystem(t->machine->system, g_owc_sched.exitcode);
+        if (!g_owc_sched.live) OwcSchedFinish(g_owc_sched.exitcode);
+        break;
+      case kOwcSchedExec: {
+        struct Machine *old = t->machine;
+        t->machine = t->exec_machine;
+        t->exec_machine = 0;
+        t->state = kOwcTaskRunnable;
+        OwcSchedForgetSystem(old->system);
+        FreeMachine(old);
+        break;
+      }
       default:
         if (t->state == kOwcTaskRunning) t->state = kOwcTaskRunnable;
         break;

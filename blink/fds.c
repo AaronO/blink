@@ -49,6 +49,9 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
       fd->cb = &kFdCbHost;
       fd->fildes = fildes;
       fd->oflags = oflags;
+#ifdef OWC_WASM
+      fd->owc_guestfd = fildes;
+#endif
       unassert(!pthread_mutex_init(&fd->lock, 0));
       dll_make_first(&fds->list, &fd->elem);
     }
@@ -72,13 +75,39 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
   return fd2;
 }
 
+struct Fd *ShareFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
+  struct Fd *fd2;
+  if (!(fd2 = ForkFd(fds, fd, fildes, oflags))) return 0;
+  if (fd) {
+    fd2->fildes = fd->fildes;
+#ifdef OWC_WASM
+    fd2->owc_guestfd = fildes;
+#endif
+    fd2->cb = fd->cb;
+    fd2->dirstream = fd->dirstream;
+#ifdef OWC_WASM
+    if (!fd->owc_refcount) {
+      if (!(fd->owc_refcount = (int *)malloc(sizeof(*fd->owc_refcount)))) {
+        dll_remove(&fds->list, &fd2->elem);
+        FreeFd(fd2);
+        return 0;
+      }
+      *fd->owc_refcount = 1;
+    }
+    fd2->owc_refcount = fd->owc_refcount;
+    ++*fd->owc_refcount;
+#endif
+  }
+  return fd2;
+}
+
 struct Fd *GetFd(struct Fds *fds, int fildes) {
   bool lru;
   struct Dll *e;
   if (fildes >= 0) {
     lru = false;
     for (e = dll_first(fds->list); e; e = dll_next(fds->list, e)) {
-      if (FD_CONTAINER(e)->fildes == fildes) {
+      if (FdGuestFd(FD_CONTAINER(e)) == fildes) {
         if (lru) {
           dll_remove(&fds->list, e);
           dll_make_first(&fds->list, e);
@@ -117,12 +146,38 @@ void FreeFd(struct Fd *fd) {
   }
 }
 
+int CloseFd(struct Fd *fd) {
+  int rc = 0;
+  if (!fd) return 0;
+#ifdef OWC_WASM
+  if (fd->owc_refcount && --*fd->owc_refcount) {
+    FreeFd(fd);
+    return 0;
+  }
+#endif
+  unassert(fd->cb);
+  if (fd->dirstream) {
+    rc = VfsClosedir(fd->dirstream);
+  } else {
+    rc = fd->cb->close(fd->fildes);
+  }
+#ifdef OWC_WASM
+  if (fd->owc_refcount) free(fd->owc_refcount);
+#endif
+  FreeFd(fd);
+  return rc;
+}
+
 void DestroyFds(struct Fds *fds) {
   struct Dll *e, *e2;
   for (e = dll_first(fds->list); e; e = e2) {
     e2 = dll_next(fds->list, e);
     dll_remove(&fds->list, e);
+#ifdef OWC_WASM
+    CloseFd(FD_CONTAINER(e));
+#else
     FreeFd(FD_CONTAINER(e));
+#endif
   }
   unassert(!fds->list);
   unassert(!pthread_mutex_destroy(&fds->lock));

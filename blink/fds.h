@@ -38,6 +38,10 @@ struct Fd {
   pthread_mutex_t_ lock;
   const struct FdCb *cb;
   char *path;
+#ifdef OWC_WASM
+  int owc_guestfd;
+  int *owc_refcount;
+#endif
   union {
     struct sockaddr sa;
     struct sockaddr_in sin;
@@ -52,9 +56,20 @@ struct Fds {
 
 extern const struct FdCb kFdCbHost;
 
+#ifdef OWC_WASM
+static inline int FdGuestFd(const struct Fd *fd) {
+  return fd->owc_guestfd;
+}
+#else
+static inline int FdGuestFd(const struct Fd *fd) {
+  return fd->fildes;
+}
+#endif
+
 void InitFds(struct Fds *);
 struct Fd *AddFd(struct Fds *, int, int);
 struct Fd *ForkFd(struct Fds *, struct Fd *, int, int);
+struct Fd *ShareFd(struct Fds *, struct Fd *, int, int);
 struct Fd *GetFd(struct Fds *, int);
 void LockFd(struct Fd *);
 void UnlockFd(struct Fd *);
@@ -62,5 +77,6 @@ int CountFds(struct Fds *);
 void FreeFd(struct Fd *);
 void DestroyFds(struct Fds *);
 void InheritFd(struct Fd *);
+int CloseFd(struct Fd *);
 
 #endif /* BLINK_FDS_H_ */

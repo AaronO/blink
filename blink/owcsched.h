@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
+#include <sys/resource.h>
 
 #include "blink/builtin.h"
 #include "blink/types.h"
@@ -11,11 +12,17 @@
 #define OWC_COOP_SCHED 1
 
 struct Machine;
+struct System;
 
 _Noreturn void OwcSchedStart(struct Machine *);
 bool OwcSchedIsActive(void);
 int OwcSchedAddMachine(struct Machine *);
 void OwcSchedAfterSyscall(struct Machine *);
+int OwcSchedGetPpid(struct System *);
+int OwcSchedSetPpid(struct System *, int);
+void OwcSchedForgetSystem(struct System *);
+int OwcSchedWaitChild(struct Machine *, int, int, i64, i64);
+_Noreturn void OwcSchedReplaceCurrent(struct Machine *, struct Machine *);
 int OwcSchedFutexWait(struct Machine *, i64, u32, const struct timespec *, int,
                       u32);
 int OwcSchedFutexWake(struct Machine *, i64, u32, u32);
