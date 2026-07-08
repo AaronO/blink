@@ -70,6 +70,7 @@
 #include "blink/map.h"
 #include "blink/ndelay.h"
 #include "blink/overlays.h"
+#include "blink/owcsched.h"
 #include "blink/pml4t.h"
 #include "blink/preadv.h"
 #include "blink/random.h"
@@ -309,6 +310,11 @@ static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count) {
   int rc;
   struct Futex *f;
   if (!count) return 0;
+#ifdef OWC_COOP_SCHED
+  if (OwcSchedIsActive()) {
+    return OwcSchedFutexWake(m, uaddr, count, FUTEX_BITSET_MATCH_ANY_LINUX);
+  }
+#endif
   LOCK(&g_bus->futexes.lock);
   if ((f = FindFutex(m, uaddr))) {
     LOCK(&f->lock);
@@ -335,7 +341,7 @@ static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count) {
 }
 
 static void ClearChildTid(struct Machine *m) {
-#if defined(HAVE_FORK) || defined(HAVE_THREADS)
+#if defined(HAVE_FORK) || defined(HAVE_THREADS) || defined(OWC_COOP_SCHED)
   _Atomic(int) *ctid;
   if (m->ctid) {
     THR_LOGF("ClearChildTid(%#" PRIx64 ")", m->ctid);
@@ -352,6 +358,9 @@ static void ClearChildTid(struct Machine *m) {
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
   ClearChildTid(m);
+#ifdef OWC_COOP_SCHED
+  if (OwcSchedIsActive()) OwcSchedExitGroup(m, rc);
+#endif
 #ifdef OWC_WASM
   _Exit(rc);
 #endif
@@ -388,6 +397,13 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
 }
 
 _Noreturn void SysExit(struct Machine *m, int rc) {
+#ifdef OWC_COOP_SCHED
+  if (OwcSchedIsActive()) {
+    THR_LOGF("pid=%d tid=%d SysExit", m->system->pid, m->tid);
+    ClearChildTid(m);
+    OwcSchedThreadExit(m, rc);
+  }
+#endif
 #ifdef HAVE_THREADS
   THR_LOGF("pid=%d tid=%d SysExit", m->system->pid, m->tid);
   if (IsOrphan(m)) {
@@ -509,6 +525,83 @@ static void *OnSpawn(void *arg) {
   Blink(m);
 }
 
+#ifdef OWC_COOP_SCHED
+static int SysSpawnCoop(struct Machine *m, u64 flags, u64 stack, u64 ptid,
+                        u64 ctid, u64 tls, u64 func) {
+  int tid;
+  int ignored;
+  unsigned supported;
+  unsigned mandatory;
+  _Atomic(int) *ptid_ptr = 0;
+  _Atomic(int) *ctid_ptr = 0;
+  struct Machine *m2 = 0;
+  (void)func;
+  THR_LOGF("pid=%d tid=%d SysSpawnCoop", m->system->pid, m->tid);
+  if (!OwcSchedIsActive()) return enosys();
+  if ((flags & 255) != 0 && (flags & 255) != SIGCHLD_LINUX) {
+    LOGF("unsupported clone() signal: %" PRId64, flags & 255);
+    return enosys();
+  }
+  flags &= ~255;
+  supported = CLONE_THREAD_LINUX | CLONE_VM_LINUX | CLONE_FS_LINUX |
+              CLONE_FILES_LINUX | CLONE_SIGHAND_LINUX | CLONE_SETTLS_LINUX |
+              CLONE_PARENT_SETTID_LINUX | CLONE_CHILD_CLEARTID_LINUX |
+              CLONE_CHILD_SETTID_LINUX | CLONE_SYSVSEM_LINUX;
+  mandatory = CLONE_THREAD_LINUX | CLONE_VM_LINUX | CLONE_FS_LINUX |
+              CLONE_FILES_LINUX | CLONE_SIGHAND_LINUX;
+  ignored = CLONE_DETACHED_LINUX | CLONE_IO_LINUX;
+  flags &= ~ignored;
+  if (flags & ~supported) {
+    LOGF("unsupported clone() flags: %#" PRIx64, flags & ~supported);
+    return enosys();
+  }
+  if ((flags & mandatory) != mandatory) {
+    LOGF("missing mandatory clone() thread flags: %#" PRIx64
+         " out of %#" PRIx64,
+         (flags & mandatory) ^ mandatory, flags);
+    return enosys();
+  }
+  if (((flags & CLONE_PARENT_SETTID_LINUX) &&
+       ((ptid & (sizeof(int) - 1)) ||
+        !IsValidMemory(m, ptid, 4, PROT_READ | PROT_WRITE) ||
+        !(ptid_ptr = (_Atomic(int) *)LookupAddress(m, ptid)))) ||
+      ((flags & CLONE_CHILD_SETTID_LINUX) &&
+       ((ctid & (sizeof(int) - 1)) ||
+        !IsValidMemory(m, ctid, 4, PROT_READ | PROT_WRITE) ||
+        !(ctid_ptr = (_Atomic(int) *)LookupAddress(m, ctid))))) {
+    LOGF("bad clone() ptid / ctid pointers: %#" PRIx64, flags);
+    return efault();
+  }
+  m->threaded = true;
+#ifdef HAVE_JIT
+  m->system->jit.threaded = true;
+#endif
+  if (!(m2 = NewMachine(m->system, m))) {
+    return eagain();
+  }
+  tid = m2->tid;
+  if (flags & CLONE_SETTLS_LINUX) {
+    m2->fs.base = tls;
+  }
+  if (flags & CLONE_CHILD_CLEARTID_LINUX) {
+    m2->ctid = ctid;
+  }
+  if (flags & CLONE_CHILD_SETTID_LINUX) {
+    atomic_store_explicit(ctid_ptr, Little32(tid), memory_order_release);
+  }
+  Put64(m2->ax, 0);
+  Put64(m2->sp, stack);
+  if (OwcSchedAddMachine(m2) == -1) {
+    FreeMachine(m2);
+    return eagain();
+  }
+  if (flags & CLONE_PARENT_SETTID_LINUX) {
+    atomic_store_explicit(ptid_ptr, Little32(tid), memory_order_release);
+  }
+  return tid;
+}
+#endif
+
 #ifdef HAVE_THREADS
 static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
                     u64 tls, u64 func) {
@@ -614,10 +707,32 @@ static int SysClone(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
   }
 #ifdef HAVE_THREADS
   return SysSpawn(m, flags, stack, ptid, ctid, tls, func);
+#elif defined(OWC_COOP_SCHED)
+  return SysSpawnCoop(m, flags, stack, ptid, ctid, tls, func);
 #else
   LOGF("threading support disabled");
   return enosys();
 #endif
+}
+
+static int SysClone3(struct Machine *m, i64 argsaddr, u64 size) {
+  u8 args[88];
+  u64 flags, stack, stack_size, ptid, ctid, tls, exit_signal;
+  if (size < 64) return einval();
+  memset(args, 0, sizeof(args));
+  size = MIN(size, sizeof(args));
+  if (CopyFromUserRead(m, args, argsaddr, size) == -1) return -1;
+  flags = Read64(args + 0);
+  ptid = Read64(args + 24);
+  ctid = Read64(args + 16);
+  exit_signal = Read64(args + 32);
+  stack = Read64(args + 40);
+  stack_size = Read64(args + 48);
+  tls = Read64(args + 56);
+  if (exit_signal > 255) return einval();
+  flags |= exit_signal;
+  if (stack_size) stack += stack_size;
+  return SysClone(m, flags, stack, ptid, ctid, tls, 0);
 }
 
 static struct Futex *NewFutex(i64 addr) {
@@ -664,6 +779,31 @@ static int LoadTimespecRW(struct Machine *m, i64 addr, struct timespec *ts) {
   return LoadTimespec(m, addr, ts, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW);
 }
 
+#ifdef OWC_COOP_SCHED
+static int SysFutexWaitCoop(struct Machine *m, i64 uaddr, i32 op, u32 expect,
+                            i64 timeout_addr, u32 bitset) {
+  int clock = CLOCK_MONOTONIC_LINUX;
+  struct timespec ts, deadline, *deadlinep = 0;
+  if (op == FUTEX_WAIT_LINUX) {
+    if (timeout_addr) {
+      if (LoadTimespecR(m, timeout_addr, &ts) == -1) return -1;
+      deadline = AddTime(GetMonotonic(), ts);
+      deadlinep = &deadline;
+    }
+  } else {
+    if (!bitset) return einval();
+    if (op & FUTEX_CLOCK_REALTIME_LINUX) {
+      clock = CLOCK_REALTIME_LINUX;
+    }
+    if (timeout_addr) {
+      if (LoadTimespecR(m, timeout_addr, &deadline) == -1) return -1;
+      deadlinep = &deadline;
+    }
+  }
+  return OwcSchedFutexWait(m, uaddr, expect, deadlinep, clock, bitset);
+}
+#endif
+
 static int SysFutexWait(struct Machine *m,  //
                         i64 uaddr,          //
                         i32 op,             //
@@ -674,6 +814,12 @@ static int SysFutexWait(struct Machine *m,  //
   struct Futex *f;
   const struct timespec_linux *gtimeout;
   struct timespec now, tick, timeout, deadline;
+#ifdef OWC_COOP_SCHED
+  if (OwcSchedIsActive()) {
+    return SysFutexWaitCoop(m, uaddr, op, expect, timeout_addr,
+                            FUTEX_BITSET_MATCH_ANY_LINUX);
+  }
+#endif
   now = tick = GetTime();
   if (timeout_addr) {
     if (!(gtimeout = (const struct timespec_linux *)SchlepR(
@@ -771,8 +917,31 @@ static int SysFutex(struct Machine *m,  //
       return SysFutexWait(m, uaddr, op, val, timeout_addr);
     case FUTEX_WAKE_LINUX:
       return SysFutexWake(m, uaddr, val);
+#ifdef OWC_COOP_SCHED
+    case FUTEX_WAKE_BITSET_LINUX:
+      if (!val3) return einval();
+      if (OwcSchedIsActive()) return OwcSchedFutexWake(m, uaddr, val, val3);
+      goto DefaultCase;
+    case FUTEX_REQUEUE_LINUX:
+      if (OwcSchedIsActive()) {
+        return OwcSchedFutexRequeue(m, uaddr, val, (u32)timeout_addr, uaddr2,
+                                    0, false);
+      }
+      goto DefaultCase;
+    case FUTEX_CMP_REQUEUE_LINUX:
+      if (OwcSchedIsActive()) {
+        return OwcSchedFutexRequeue(m, uaddr, val, (u32)timeout_addr, uaddr2,
+                                    val3, true);
+      }
+      goto DefaultCase;
+#endif
     case FUTEX_WAIT_BITSET_LINUX:
     case FUTEX_WAIT_BITSET_LINUX | FUTEX_CLOCK_REALTIME_LINUX:
+#ifdef OWC_COOP_SCHED
+      if (OwcSchedIsActive()) {
+        return SysFutexWaitCoop(m, uaddr, op, val, timeout_addr, val3);
+      }
+#endif
       // will be supported soon
       // avoid logging when cosmo feature checks this
       if (!m->system->iscosmo) goto DefaultCase;
@@ -3998,6 +4167,12 @@ static int SysNanosleep(struct Machine *m, i64 req, i64 rem) {
   ts.tv_nsec = Read64(gtp->nsec);
   if (ts.tv_sec < 0) return einval();
   if (!(0 <= ts.tv_nsec && ts.tv_nsec < 1000000000)) return einval();
+#ifdef OWC_COOP_SCHED
+  if (OwcSchedIsActive()) {
+    deadline = AddTime(GetMonotonic(), ts);
+    OwcSchedSleep(m, &deadline, CLOCK_MONOTONIC_LINUX);
+  }
+#endif
   deadline = AddTime(now, ts);
   for (;;) {
     if (CompareTime(now, deadline) >= 0) return 0;
@@ -4041,6 +4216,24 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
   }
   req.tv_sec = Read64(gtimespec.sec);
   req.tv_nsec = Read64(gtimespec.nsec);
+#ifdef OWC_COOP_SCHED
+  if (OwcSchedIsActive()) {
+    struct timespec deadline;
+    if (req.tv_sec < 0) return einval();
+    if (!(0 <= req.tv_nsec && req.tv_nsec < 1000000000)) return einval();
+    if (clock != CLOCK_REALTIME_LINUX && clock != CLOCK_MONOTONIC_LINUX) {
+      return einval();
+    }
+    if (flags & TIMER_ABSTIME_LINUX) {
+      deadline = req;
+    } else {
+      deadline = AddTime(clock == CLOCK_MONOTONIC_LINUX ? GetMonotonic()
+                                                         : GetTime(),
+                         req);
+    }
+    OwcSchedSleep(m, &deadline, clock);
+  }
+#endif
 TryAgain:
 #ifdef OWC_WASM
   if (flags & TIMER_ABSTIME_LINUX) {
@@ -5285,6 +5478,9 @@ static i32 SysGetresgid(struct Machine *m,  //
 }
 
 static int SysSchedYield(struct Machine *m) {
+#ifdef OWC_COOP_SCHED
+  if (OwcSchedIsActive()) return 0;
+#endif
 #ifdef HAVE_SCHED_YIELD
   return sched_yield();
 #else
@@ -5734,15 +5930,16 @@ void OpSyscall(P) {
     SYSCALL(4, 0x03D, "wait4", SysWait4, STRACE_WAIT4);
     SYSCALL(2, 0x03E, "kill", SysKill, STRACE_KILL);
 #endif /* HAVE_FORK */
-#ifdef HAVE_THREADS
+#if defined(HAVE_THREADS) || defined(OWC_COOP_SCHED)
     SYSCALL(6, 0x0CA, "futex", SysFutex, STRACE_FUTEX);
 #endif
-#if defined(HAVE_FORK) || defined(HAVE_THREADS)
+#if defined(HAVE_FORK) || defined(HAVE_THREADS) || defined(OWC_COOP_SCHED)
     SYSCALL(1, 0x016, "pipe", SysPipe, STRACE_PIPE);
 #ifndef DISABLE_NONPOSIX
     SYSCALL(2, 0x125, "pipe2", SysPipe2, STRACE_PIPE2);
 #endif
     SYSCALL(6, 0x038, "clone", SysClone, STRACE_CLONE);
+    SYSCALL(2, 0x1B3, "clone3", SysClone3, STRACE_2);
     SYSCALL(2, 0x0C8, "tkill", SysTkill, STRACE_TKILL);
     SYSCALL(3, 0x0EA, "tgkill", SysTgkill, STRACE_3);
     SYSCALL(3, 0x03B, "execve", SysExecve, STRACE_3);
@@ -5837,4 +6034,7 @@ void OpSyscall(P) {
   unassert(!m->pagelocks.i || m->sysdepth);
   CollectGarbage(m, mark);
   m->insyscall = false;
+#ifdef OWC_COOP_SCHED
+  OwcSchedAfterSyscall(m);
+#endif
 }

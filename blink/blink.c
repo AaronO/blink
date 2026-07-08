@@ -39,6 +39,7 @@
 #include "blink/macros.h"
 #include "blink/map.h"
 #include "blink/overlays.h"
+#include "blink/owcsched.h"
 #include "blink/pml4t.h"
 #include "blink/signal.h"
 #include "blink/sigwinch.h"
@@ -258,7 +259,11 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
     // restore the signal mask we had before execve() was called
     unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
   }
+#ifdef OWC_COOP_SCHED
+  OwcSchedStart(m);
+#else
   Blink(m);
+#endif
 }
 
 static void Print(int fd, const char *s) {
