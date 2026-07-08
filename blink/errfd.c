@@ -24,6 +24,7 @@
 
 #include "blink/assert.h"
 #include "blink/log.h"
+#include "blink/owc.h"
 #include "blink/thread.h"
 #include "blink/tunables.h"
 

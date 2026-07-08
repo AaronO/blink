@@ -553,9 +553,9 @@ static int ProcfsClose(struct VfsInfo *info) {
   struct ProcfsInfo *procinfo = (struct ProcfsInfo *)info->data;
   void *opendata;
   if (S_ISDIR(procinfo->mode)) {
-    opendata = atomic_exchange(&procinfo->opendir, NULL);
+    opendata = (void *)(uintptr_t)atomic_exchange(&procinfo->opendir, 0);
   } else if (S_ISREG(procinfo->mode)) {
-    opendata = atomic_exchange(&procinfo->openfile, NULL);
+    opendata = (void *)(uintptr_t)atomic_exchange(&procinfo->openfile, 0);
   } else {
     return 0;
   }

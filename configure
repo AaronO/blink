@@ -303,6 +303,72 @@ uncomment() {
   replace "// $1" "$1"
 }
 
+if [ "$1" = "OWC_WASM" ]; then
+  MODE=owc-wasm
+  ZIG="${ZIG:-/opt/homebrew/bin/zig}"
+  ZIG_LIB="${ZIG_LIB:-/opt/homebrew/Cellar/zig/0.14.1/lib/zig}"
+  WASM_MC="${WASM_MC:-/opt/homebrew/opt/llvm/bin/llvm-mc}"
+  CC="${ZIG} cc -target wasm32-freestanding"
+  AR="${ZIG} ar"
+  HOST_ARCH=wasm32
+  HOST_SYSTEM=OWC_WASM
+  HOST_OS=OWC_WASM
+  CFLAGS="-Oz -g0 -fno-common -fno-builtin -fno-omit-frame-pointer -fno-stack-protector -ffunction-sections -fdata-sections -mexception-handling -mllvm -wasm-enable-sjlj -mbulk-memory"
+  UOPFLAGS="-Oz -g0 -fno-common -fno-builtin -fno-omit-frame-pointer -fno-stack-protector -ffunction-sections -fdata-sections -mexception-handling -mllvm -wasm-enable-sjlj -mbulk-memory"
+  CPPFLAGS="-include blink/owc_errno.h -iquote. -isystem \$(ZIG_LIB)/include -isystem \$(ZIG_LIB)/libc/include/wasm-wasi-musl -isystem \$(ZIG_LIB)/libc/include/generic-musl -D__wasi__ -D__wasm_exception_handling__ -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS -D_FILE_OFFSET_BITS=64 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DOWC_WASM -DNDEBUG -DPATH_MAX=4096 -DPAGE_SIZE=65536 -DSSIZE_MAX=2147483647"
+  LDFLAGS="-nostdlib -Wl,--no-entry -Wl,--export-memory -Wl,--export=_start -Wl,--export=__heap_base -Wl,--export=__data_end -Wl,--export=__wasm_alloc -Wl,--export=malloc -Wl,--export=free -Wl,--gc-sections -Wl,--initial-memory=67108864 -Wl,--max-memory=2147483648"
+  LDLIBS=
+  ZLIB=
+  BLINK_UNAME_V="OWC_WASM NOJIT NOSOCK"
+
+  uncomment "#define DISABLE_JIT"
+  uncomment "#define DISABLE_THREADS"
+  uncomment "#define DISABLE_SOCKETS"
+  uncomment "#define DISABLE_OVERLAYS"
+  comment "#define DISABLE_VFS"
+  uncomment "#define DISABLE_DISASSEMBLER"
+  uncomment "#define DISABLE_BACKTRACE"
+  uncomment "#define DISABLE_STRACE"
+  uncomment "#define HAVE_GETENTROPY"
+  uncomment "#define HAVE_SCHED_YIELD"
+  uncomment "#define HAVE_SCHED_H"
+  uncomment "#define HAVE_STRCHRNUL"
+  uncomment "#define HAVE_VASPRINTF"
+  uncomment "#define HAVE_FDATASYNC"
+  rm -f "${LOCK}"
+
+  cat >>"${BUILD}" <<EOF || exit
+ZIG = ${ZIG}
+ZIG_LIB = ${ZIG_LIB}
+WASM_MC = ${WASM_MC}
+CC = ${CC}
+AR = ${AR}
+MODE ?= ${MODE}
+TMPDIR = ${TMPDIR}
+PREFIX = ${PREFIX}
+CFLAGS = ${CFLAGS}
+CPPFLAGS = ${CPPFLAGS}
+UOPFLAGS = ${UOPFLAGS}
+TARGET_ARCH =
+LDFLAGS = ${LDFLAGS}
+LDLIBS = ${LDLIBS}
+HOST_OS = ${HOST_OS}
+HOST_ARCH = ${HOST_ARCH}
+HOST_SYSTEM = ${HOST_SYSTEM}
+CONFIG_HOSTNAME = $(hostname)
+CONFIG_COMMAND = ${CONFIG_COMMAND}
+CONFIG_ARGUMENTS = -DCONFIG_ARGUMENTS="\"OWC_WASM\""
+BLINK_UNAME_V = -DBLINK_UNAME_V="\"${BLINK_UNAME_V}\""
+ZLIB = ${ZLIB}
+EOF
+
+  echo "creating config.mk" >&2
+  mv "${BUILD}" config.mk || exit
+  echo "creating config.h" >&2
+  mv "${CONFIG}" config.h || exit
+  exit 0
+fi
+
 for x; do
   if [ x"${x%=*}" != x"$x" ] && [ x"${x#--}" = x"$x" ]; then
     continue

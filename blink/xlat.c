@@ -18,6 +18,10 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/xlat.h"
 
+#ifdef OWC_WASM
+#include "blink/owc.h"
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -46,6 +50,7 @@
 #include "blink/macros.h"
 #include "blink/map.h"
 #include "blink/ndelay.h"
+#include "blink/owc.h"
 #include "blink/sigwinch.h"
 #include "blink/util.h"
 
@@ -258,6 +263,17 @@ int XlatSignal(int x) {
 }
 
 int XlatResource(int x) {
+#ifdef OWC_WASM
+  switch (x) {
+    case RLIMIT_AS_LINUX:
+    case RLIMIT_DATA_LINUX:
+    case RLIMIT_NOFILE_LINUX:
+      return x;
+    default:
+      LOGF("rlimit %d not supported yet", x);
+      return einval();
+  }
+#else
   switch (x) {
     XLAT(RLIMIT_CPU_LINUX, RLIMIT_CPU);
     XLAT(RLIMIT_FSIZE_LINUX, RLIMIT_FSIZE);
@@ -301,6 +317,7 @@ int XlatResource(int x) {
       LOGF("rlimit %d not supported yet", x);
       return einval();
   }
+#endif
 }
 
 int UnXlatSignal(int x) {
@@ -754,6 +771,17 @@ int XlatWait(int x) {
 }
 
 int XlatClock(int x, clock_t *clock) {
+#ifdef OWC_WASM
+  switch (x) {
+    case CLOCK_REALTIME_LINUX:
+    case CLOCK_MONOTONIC_LINUX:
+      *clock = x;
+      return 0;
+    default:
+      LOGF("%s %d not supported yet", "clock", x);
+      return einval();
+  }
+#else
   // Haiku defines CLOCK_REALTIME as -1
   clock_t res;
   switch (x) {
@@ -788,6 +816,7 @@ int XlatClock(int x, clock_t *clock) {
   }
   *clock = res;
   return 0;
+#endif
 }
 
 int XlatAccMode(int x) {
@@ -996,6 +1025,17 @@ int UnXlatOpenFlags(int x) {
 }
 
 int UnXlatItimer(int x) {
+#ifdef OWC_WASM
+  switch (x) {
+    case ITIMER_REAL_LINUX:
+    case ITIMER_VIRTUAL_LINUX:
+    case ITIMER_PROF_LINUX:
+      return x;
+    default:
+      LOGF("%s %#x not supported", "itimer", x);
+      return einval();
+  }
+#else
   switch (x) {
     case ITIMER_REAL_LINUX:
       return ITIMER_REAL;
@@ -1007,10 +1047,18 @@ int UnXlatItimer(int x) {
       LOGF("%s %#x not supported", "itimer", x);
       return einval();
   }
+#endif
 }
 
 int XlatSockaddrToHost(struct sockaddr_storage *dst,
                        const struct sockaddr_linux *src, u32 srclen) {
+#ifdef OWC_WASM
+  (void)dst;
+  (void)src;
+  (void)srclen;
+  errno = EAFNOSUPPORT;
+  return -1;
+#else
   if (srclen < 2) {
     LOGF("sockaddr size %d too small for %s", (int)srclen, "family");
     return einval();
@@ -1080,10 +1128,18 @@ int XlatSockaddrToHost(struct sockaddr_storage *dst,
       errno = EAFNOSUPPORT;
       return -1;
   }
+#endif
 }
 
 int XlatSockaddrToLinux(struct sockaddr_storage_linux *dst,
                         const struct sockaddr *src, socklen_t srclen) {
+#ifdef OWC_WASM
+  (void)dst;
+  (void)src;
+  (void)srclen;
+  errno = EAFNOSUPPORT;
+  return -1;
+#else
   if (srclen < 2) {
     LOGF("sockaddr size %d too small for %s", (int)srclen, "family");
     return einval();
@@ -1143,6 +1199,7 @@ int XlatSockaddrToLinux(struct sockaddr_storage_linux *dst,
     errno = EAFNOSUPPORT;
     return -1;
   }
+#endif
 }
 
 void XlatStatToLinux(struct stat_linux *dst, const struct stat *src) {
@@ -1167,6 +1224,10 @@ void XlatStatToLinux(struct stat_linux *dst, const struct stat *src) {
 }
 
 void XlatRusageToLinux(struct rusage_linux *dst, const struct rusage *src) {
+#ifdef OWC_WASM
+  (void)src;
+  memset(dst, 0, sizeof(*dst));
+#else
   Write64(dst->utime.sec, src->ru_utime.tv_sec);
   Write64(dst->utime.usec, src->ru_utime.tv_usec);
   Write64(dst->stime.sec, src->ru_stime.tv_sec);
@@ -1185,19 +1246,34 @@ void XlatRusageToLinux(struct rusage_linux *dst, const struct rusage *src) {
   Write64(dst->nsignals, src->ru_nsignals);
   Write64(dst->nvcsw, src->ru_nvcsw);
   Write64(dst->nivcsw, src->ru_nivcsw);
+#endif
 }
 
 static u64 XlatRlimitToLinuxScalar(u64 x) {
+#ifdef OWC_WASM
+  return x;
+#else
   if (x == RLIM_INFINITY) x = RLIM_INFINITY_LINUX;
   return x;
+#endif
 }
 
 void XlatRlimitToLinux(struct rlimit_linux *dst, const struct rlimit *src) {
+#ifdef OWC_WASM
+  (void)src;
+  Write64(dst->cur, RLIM_INFINITY_LINUX);
+  Write64(dst->max, RLIM_INFINITY_LINUX);
+#else
   Write64(dst->cur, XlatRlimitToLinuxScalar(src->rlim_cur));
   Write64(dst->max, XlatRlimitToLinuxScalar(src->rlim_max));
+#endif
 }
 
 static u64 XlatLinuxToRlimitScalar(int r, u64 x) {
+#ifdef OWC_WASM
+  (void)r;
+  return x;
+#else
   if (x == RLIM_INFINITY_LINUX) {
     x = RLIM_INFINITY;
   } else if (r == RLIMIT_NOFILE) {
@@ -1214,28 +1290,45 @@ static u64 XlatLinuxToRlimitScalar(int r, u64 x) {
     x *= 10;
   }
   return x;
+#endif
 }
 
 void XlatLinuxToRlimit(int sysresource, struct rlimit *dst,
                        const struct rlimit_linux *src) {
+#ifdef OWC_WASM
+  (void)sysresource;
+  (void)dst;
+  (void)src;
+#else
   dst->rlim_cur = XlatLinuxToRlimitScalar(sysresource, Read64(src->cur));
   dst->rlim_max = XlatLinuxToRlimitScalar(sysresource, Read64(src->max));
+#endif
 }
 
 void XlatItimervalToLinux(struct itimerval_linux *dst,
                           const struct itimerval *src) {
+#ifdef OWC_WASM
+  (void)src;
+  memset(dst, 0, sizeof(*dst));
+#else
   Write64(dst->interval.sec, src->it_interval.tv_sec);
   Write64(dst->interval.usec, src->it_interval.tv_usec);
   Write64(dst->value.sec, src->it_value.tv_sec);
   Write64(dst->value.usec, src->it_value.tv_usec);
+#endif
 }
 
 void XlatLinuxToItimerval(struct itimerval *dst,
                           const struct itimerval_linux *src) {
+#ifdef OWC_WASM
+  (void)dst;
+  (void)src;
+#else
   dst->it_interval.tv_sec = Read64(src->interval.sec);
   dst->it_interval.tv_usec = Read64(src->interval.usec);
   dst->it_value.tv_sec = Read64(src->value.sec);
   dst->it_value.tv_usec = Read64(src->value.usec);
+#endif
 }
 
 void XlatWinsizeToLinux(struct winsize_linux *dst, const struct winsize *src) {

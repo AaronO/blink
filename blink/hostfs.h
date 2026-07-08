@@ -14,6 +14,11 @@ struct HostfsInfo {
     DIR *dirstream;
     struct sockaddr *socketaddr;
   };
+#ifdef OWC_WASM
+  char *dirjson;
+  size_t dirpos;
+  struct dirent *dirent;
+#endif
   socklen_t socketaddrlen;
   struct sockaddr *socketpeeraddr;
   socklen_t socketpeeraddrlen;

@@ -352,6 +352,9 @@ static void ClearChildTid(struct Machine *m) {
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
   ClearChildTid(m);
+#ifdef OWC_WASM
+  _Exit(rc);
+#endif
   if (m->system->isfork) {
 #ifndef NDEBUG
     if (FLAG_statistics) {
@@ -400,6 +403,13 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
 }
 
 static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)flags;
+  (void)stack;
+  (void)ctid;
+  return enosys();
+#else
   int pid, newpid = 0;
   _Atomic(int) *ctid_ptr;
   unassert(!m->path.jb);
@@ -473,6 +483,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     }
   }
   return pid;
+#endif
 }
 
 static int SysFork(struct Machine *m) {
@@ -3374,6 +3385,16 @@ static int SysMknod(struct Machine *m, i64 path, i32 mode, u64 dev) {
 }
 
 static int XlatPrio(int x) {
+#ifdef OWC_WASM
+  switch (x) {
+    case 0:
+    case 1:
+    case 2:
+      return x;
+    default:
+      return -1;
+  }
+#else
   switch (x) {
     XLAT(0, PRIO_PROCESS);
     XLAT(1, PRIO_PGRP);
@@ -3381,18 +3402,34 @@ static int XlatPrio(int x) {
     default:
       return -1;
   }
+#endif
 }
 
 static int SysGetpriority(struct Machine *m, i32 which, u32 who) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)who;
+  if (XlatPrio(which) == -1) return einval();
+  return 20;
+#else
   int rc;
   errno = 0;
   rc = getpriority(XlatPrio(which), who);
   if (rc == -1 && errno) return -1;
   return MAX(-20, MIN(19, rc)) + 20;
+#endif
 }
 
 static int SysSetpriority(struct Machine *m, i32 which, u32 who, int prio) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)who;
+  (void)prio;
+  if (XlatPrio(which) == -1) return einval();
+  return enosys();
+#else
   return setpriority(XlatPrio(which), who, prio);
+#endif
 }
 
 static int XlatUnlinkatFlags(int x) {
@@ -3415,7 +3452,7 @@ static int SysUnlinkat(struct Machine *m, i32 dirfd, i64 pathaddr, i32 flags) {
   if ((flags = XlatUnlinkatFlags(flags)) == -1) return -1;
   if (!(path = LoadStr(m, pathaddr))) return -1;
   rc = VfsUnlink(dirfd, path, flags);
-#ifndef __linux
+#if !defined(__linux) && !defined(OWC_WASM)
   // POSIX.1 says unlink(directory) raises EPERM but on Linux
   // it always raises EISDIR, which is so much less ambiguous
   if (rc == -1 && !flags && errno == EPERM) {
@@ -3505,9 +3542,13 @@ static bool IsBlinkSig(struct System *s, int sig) {
 }
 
 static void ResetTimerDispositions(struct System *s) {
+#ifdef OWC_WASM
+  (void)s;
+#else
   struct itimerval it;
   memset(&it, 0, sizeof(it));
   setitimer(ITIMER_REAL, &it, 0);
+#endif
 }
 
 static void ResetSignalDispositions(struct System *s) {
@@ -3670,6 +3711,14 @@ static int SetResourceLimit(struct Machine *m, int resource,
 }
 
 static int SysGetrlimit(struct Machine *m, i32 resource, i64 rlimitaddr) {
+#ifdef OWC_WASM
+  struct rlimit_linux lux;
+  if (IsSupportedResourceLimit(resource)) {
+    GetResourceLimit_(m, resource, &lux);
+    return CopyToUserWrite(m, rlimitaddr, &lux, sizeof(lux));
+  }
+  return enosys();
+#else
   int rc;
   struct rlimit rlim;
   struct rlimit_linux lux;
@@ -3682,9 +3731,21 @@ static int SysGetrlimit(struct Machine *m, i32 resource, i64 rlimitaddr) {
     if (CopyToUserWrite(m, rlimitaddr, &lux, sizeof(lux)) == -1) rc = -1;
   }
   return rc;
+#endif
 }
 
 static int SysSetrlimit(struct Machine *m, i32 resource, i64 rlimitaddr) {
+#ifdef OWC_WASM
+  const struct rlimit_linux *lux;
+  if (!(lux = (const struct rlimit_linux *)SchlepR(m, rlimitaddr,
+                                                   sizeof(*lux)))) {
+    return -1;
+  }
+  if (IsSupportedResourceLimit(resource)) {
+    return SetResourceLimit(m, resource, lux);
+  }
+  return enosys();
+#else
   int sysresource;
   struct rlimit rlim;
   const struct rlimit_linux *lux;
@@ -3698,6 +3759,7 @@ static int SysSetrlimit(struct Machine *m, i32 resource, i64 rlimitaddr) {
   if ((sysresource = XlatResource(resource)) == -1) return -1;
   XlatLinuxToRlimit(sysresource, &rlim, lux);
   return setrlimit(sysresource, &rlim);
+#endif
 }
 
 static int SysPrlimit(struct Machine *m, i32 pid, i32 resource,
@@ -3869,6 +3931,12 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
 }
 
 static int SysGetitimer(struct Machine *m, int which, i64 curvaladdr) {
+#ifdef OWC_WASM
+  struct itimerval_linux git;
+  if (UnXlatItimer(which) == -1) return -1;
+  memset(&git, 0, sizeof(git));
+  return CopyToUserWrite(m, curvaladdr, &git, sizeof(git));
+#else
   int rc;
   struct itimerval it;
   struct itimerval_linux git;
@@ -3877,10 +3945,21 @@ static int SysGetitimer(struct Machine *m, int which, i64 curvaladdr) {
     CopyToUserWrite(m, curvaladdr, &git, sizeof(git));
   }
   return rc;
+#endif
 }
 
 static int SysSetitimer(struct Machine *m, int which, i64 neuaddr,
                         i64 oldaddr) {
+#ifdef OWC_WASM
+  struct itimerval_linux gold;
+  if (UnXlatItimer(which) == -1) return -1;
+  if (neuaddr && !SchlepR(m, neuaddr, sizeof(gold))) return -1;
+  if (oldaddr) {
+    memset(&gold, 0, sizeof(gold));
+    return CopyToUserWrite(m, oldaddr, &gold, sizeof(gold));
+  }
+  return 0;
+#else
   int rc;
   struct itimerval_linux gold;
   struct itimerval neu, *neup, old;
@@ -3903,6 +3982,7 @@ static int SysSetitimer(struct Machine *m, int which, i64 neuaddr,
     }
   }
   return rc;
+#endif
 }
 
 static int SysNanosleep(struct Machine *m, i64 req, i64 rem) {
@@ -3962,6 +4042,16 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
   req.tv_sec = Read64(gtimespec.sec);
   req.tv_nsec = Read64(gtimespec.nsec);
 TryAgain:
+#ifdef OWC_WASM
+  if (flags & TIMER_ABSTIME_LINUX) {
+    rc = enosys();
+  } else if (sysclock == CLOCK_REALTIME_LINUX ||
+             sysclock == CLOCK_MONOTONIC_LINUX) {
+    rc = nanosleep(&req, &rem);
+  } else {
+    rc = einval();
+  }
+#else
 #if defined(TIMER_ABSTIME) && !defined(__OpenBSD__)
   flags = flags & TIMER_ABSTIME_LINUX ? TIMER_ABSTIME : 0;
   if ((rc = clock_nanosleep(sysclock, flags, &req, &rem))) {
@@ -3986,6 +4076,7 @@ TryAgain:
       }
     }
   }
+#endif
 #endif
   if (rc == -1 && errno == EINTR) {
     if (CheckInterrupt(m, false)) {
@@ -4118,14 +4209,22 @@ static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
 static int SysClockGettime(struct Machine *m, int clock, i64 ts) {
   int rc;
   clock_t sysclock;
+  clockid_t hostclock;
   struct timespec htimespec;
   struct timespec_linux gtimespec;
+#ifdef OWC_WASM
+  if (XlatClock(clock, &sysclock) == -1) return -1;
+  hostclock =
+      sysclock == CLOCK_MONOTONIC_LINUX ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+#else
   if (clock == CLOCK_REALTIME_LINUX) {
     sysclock = CLOCK_REALTIME;
   } else if (XlatClock(clock, &sysclock) == -1) {
     return -1;
   }
-  if ((rc = clock_gettime(sysclock, &htimespec)) != -1) {
+  hostclock = sysclock;
+#endif
+  if ((rc = clock_gettime(hostclock, &htimespec)) != -1) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
       Write64(gtimespec.nsec, htimespec.tv_nsec);
@@ -4152,10 +4251,17 @@ static int SysClockSettime(struct Machine *m, int clock, i64 ts) {
 static int SysClockGetres(struct Machine *m, int clock, i64 ts) {
   int rc;
   clock_t sysclock;
+  clockid_t hostclock;
   struct timespec htimespec;
   struct timespec_linux gtimespec;
   if (XlatClock(clock, &sysclock) == -1) return -1;
-  if ((rc = clock_getres(sysclock, &htimespec)) != -1) {
+#ifdef OWC_WASM
+  hostclock =
+      sysclock == CLOCK_MONOTONIC_LINUX ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+#else
+  hostclock = sysclock;
+#endif
+  if ((rc = clock_getres(hostclock, &htimespec)) != -1) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
       Write64(gtimespec.nsec, htimespec.tv_nsec);

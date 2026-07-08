@@ -32,6 +32,7 @@
 #include "blink/fspath.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
+#include "blink/owc.h"
 #include "blink/thread.h"
 #include "blink/tsan.h"
 #include "blink/types.h"

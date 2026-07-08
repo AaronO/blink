@@ -6,7 +6,22 @@ BLINK_FILES := $(wildcard blink/*)
 BLINK_SRCS = $(filter %.c,$(BLINK_FILES))
 BLINK_HDRS = $(filter %.h,$(BLINK_FILES))
 BLINK_SRCS = $(filter %.c,$(BLINK_FILES))
+ifeq ($(HOST_SYSTEM), OWC_WASM)
+BLINK_SRCS := $(filter-out blink/compress.c,$(BLINK_SRCS))
+endif
 BLINK_OBJS = $(BLINK_SRCS:%.c=o/$(MODE)/%.o)
+OWCRT_SRCS = $(filter %.c,$(wildcard blink/owcrt/*.c))
+OWCRT_ASMS = $(filter %.S,$(wildcard blink/owcrt/*.S))
+OWCRT_OBJS = $(OWCRT_SRCS:%.c=o/$(MODE)/%.o) \
+	     $(OWCRT_ASMS:%.S=o/$(MODE)/%.o)
+
+ifeq ($(HOST_SYSTEM), OWC_WASM)
+BLINK_OWCRT_OBJS = $(OWCRT_OBJS)
+BLINK_BINS = o/$(MODE)/post/blink.wasm
+else
+BLINK_BINS = o/$(MODE)/blink/blinkenlights \
+	     o/$(MODE)/blink/blink
+endif
 
 BLINK_NEED_BUILDINFO_SRCS =				\
 	blink/blink.c					\
@@ -83,7 +98,11 @@ o/$(MODE)/microblaze/blink/blink.a: $(filter-out %/blink.o,$(filter-out %/blinke
 o/$(MODE)/powerpc/blink/blink.a: $(filter-out %/blink.o,$(filter-out %/blinkenlights.o,$(BLINK_SRCS:%.c=o/$(MODE)/powerpc/%.o)))
 o/$(MODE)/powerpc64le/blink/blink.a: $(filter-out %/blink.o,$(filter-out %/blinkenlights.o,$(BLINK_SRCS:%.c=o/$(MODE)/powerpc64le/%.o)))
 
-o/$(MODE)/blink/blink: o/$(MODE)/blink/blink.o o/$(MODE)/blink/blink.a
+o/$(MODE)/post/blink.wasm: o/$(MODE)/blink/blink
+	@mkdir -p $(@D)
+	cp $< $@
+
+o/$(MODE)/blink/blink: o/$(MODE)/blink/blink.o o/$(MODE)/blink/blink.a $(BLINK_OWCRT_OBJS)
 	$(CC) $(LDFLAGS) $(TARGET_ARCH) $^ $(LOADLIBES) $(LDLIBS) -o $@
 o/$(MODE)/i486/blink/blink: o/$(MODE)/i486/blink/blink.o o/$(MODE)/i486/blink/blink.a
 	$(VM) o/third_party/gcc/i486/bin/i486-linux-musl-gcc $(LDFLAGS_STATIC) $^ -o $@
@@ -155,6 +174,5 @@ o/$(MODE)/blink/oneoff.com: o/$(MODE)/blink/oneoff.o o/$(MODE)/blink/blink.a
 	$(CC) $(LDFLAGS) $(TARGET_ARCH) $^ $(LOADLIBES) $(LDLIBS) -o $@
 
 o/$(MODE)/blink:				\
-		o/$(MODE)/blink/blinkenlights	\
-		o/$(MODE)/blink/blink		\
+		$(BLINK_BINS)			\
 		$(BLINK_HDRS:%=o/$(MODE)/%.ok)

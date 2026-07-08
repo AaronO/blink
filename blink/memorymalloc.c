@@ -35,6 +35,7 @@
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/map.h"
+#include "blink/owc.h"
 #include "blink/pml4t.h"
 #include "blink/random.h"
 #include "blink/thread.h"
@@ -257,7 +258,11 @@ struct System *NewSystem(struct XedMachineMode mode) {
     Write64(s->rlim[i].cur, RLIM_INFINITY_LINUX);
     Write64(s->rlim[i].max, RLIM_INFINITY_LINUX);
   }
+#ifdef OWC_WASM
+  s->pid = OwcImportGetpid();
+#else
   s->pid = getpid();
+#endif
   return s;
 }
 

@@ -32,10 +32,113 @@
 #include "blink/errno.h"
 #include "blink/log.h"
 #include "blink/macros.h"
+#include "blink/owc.h"
 #include "blink/syscall.h"
 #include "blink/vfs.h"
 
 #ifndef DISABLE_VFS
+
+#ifdef OWC_WASM
+static int OwcHostfsUnsupported(void) {
+  errno = ENOSYS;
+  return -1;
+}
+
+static int OwcHostfsFstatat(int dirfd, const char *path, struct stat *st,
+                            int flags) {
+  (void)dirfd;
+  return OwcStatPath(path, st, !(flags & AT_SYMLINK_NOFOLLOW));
+}
+
+static int OwcHostfsReadlinkat(int dirfd, const char *path, char *buf,
+                               size_t buflen) {
+  (void)dirfd;
+  return OwcReadlink(path, buf, buflen);
+}
+
+static int OwcHostfsUnlinkat(int dirfd, const char *path, int flags) {
+  (void)dirfd;
+  return (flags & AT_REMOVEDIR) ? OwcRmdir(path) : OwcUnlink(path);
+}
+
+static int OwcHostfsRenameat(int olddirfd, const char *oldpath, int newdirfd,
+                             const char *newpath) {
+  (void)olddirfd;
+  (void)newdirfd;
+  return OwcRename(oldpath, newpath);
+}
+
+static int OwcHostfsLinkat(int olddirfd, const char *oldpath, int newdirfd,
+                           const char *newpath, int flags) {
+  (void)olddirfd;
+  (void)newdirfd;
+  (void)flags;
+  return OwcLink(oldpath, newpath);
+}
+
+#define stat(path, st)                  OwcStatPath(path, st, true)
+#define fstat(fd, st)                   OwcFstat(fd, st)
+#define fstatat(fd, path, st, flags)    OwcHostfsFstatat(fd, path, st, flags)
+#define openat(fd, path, flags, mode)   OwcOpen(path, flags, mode)
+#define faccessat(fd, path, mode, flags) OwcAccess(path, mode)
+#define mkdirat(fd, path, mode)         OwcMkdir(path, mode)
+#define mkfifoat(fd, path, mode)        OwcHostfsUnsupported()
+#define fchmodat(fd, path, mode, flags) OwcChmod(path, mode)
+#define fchownat(fd, path, uid, gid, flags) OwcHostfsUnsupported()
+#define fchown(fd, uid, gid)            OwcHostfsUnsupported()
+#define ftruncate(fd, len)              OwcFtruncate(fd, len)
+#define close(fd)                       OwcClose(fd)
+#define linkat(ofd, oldp, nfd, newp, fl) OwcHostfsLinkat(ofd, oldp, nfd, newp, fl)
+#define unlinkat(fd, path, flags)       OwcHostfsUnlinkat(fd, path, flags)
+#define read(fd, buf, len)              OwcRead(fd, buf, len)
+#define write(fd, buf, len)             OwcWrite(fd, buf, len)
+#define pread(fd, buf, len, off)        OwcPread(fd, buf, len, off)
+#define pwrite(fd, buf, len, off)       OwcPwrite(fd, buf, len, off)
+#define lseek(fd, off, whence)          OwcSeek(fd, off, whence)
+#define fsync(fd)                       OwcFsync(fd)
+#define fdatasync(fd)                   OwcFsync(fd)
+#define flock(fd, op)                   (0)
+#define ioctl(fd, req, arg)             HostfsOwcIoctl(fd, req, arg)
+#define dup(fd)                         OwcDup(fd)
+#define poll(fds, nfds, timeout)        OwcPoll(fds, nfds, timeout)
+#define readlinkat(fd, path, buf, len)  OwcHostfsReadlinkat(fd, path, buf, len)
+#define renameat(ofd, oldp, nfd, newp)  OwcHostfsRenameat(ofd, oldp, nfd, newp)
+#define symlinkat(target, fd, path)      OwcSymlink(target, path)
+#define utimensat(fd, path, times, flags) OwcUtimens(path, times, flags)
+#define futimens(fd, times)             OwcHostfsUnsupported()
+#define pipe(fds)                       OwcPipe(fds)
+#define socket(domain, type, protocol)  OwcHostfsUnsupported()
+#define socketpair(domain, type, protocol, fds) OwcHostfsUnsupported()
+#define bind(fd, addr, len)             OwcHostfsUnsupported()
+#define connect(fd, addr, len)          OwcHostfsUnsupported()
+#define accept(fd, addr, len)           OwcHostfsUnsupported()
+#define listen(fd, backlog)             OwcHostfsUnsupported()
+#define shutdown(fd, how)               OwcHostfsUnsupported()
+#define recvmsg(fd, msg, flags)         OwcHostfsUnsupported()
+#define sendmsg(fd, msg, flags)         OwcHostfsUnsupported()
+#define getsockopt(fd, level, name, val, len) OwcHostfsUnsupported()
+#define setsockopt(fd, level, name, val, len) OwcHostfsUnsupported()
+#define getsockname(fd, addr, len)      OwcHostfsUnsupported()
+#define getpeername(fd, addr, len)      OwcHostfsUnsupported()
+#define tcgetattr(fd, termios)          OwcHostfsUnsupported()
+#define tcsetattr(fd, action, termios)  OwcHostfsUnsupported()
+#define tcflush(fd, qs)                 OwcHostfsUnsupported()
+#define tcdrain(fd)                     OwcHostfsUnsupported()
+#define tcsendbreak(fd, duration)       OwcHostfsUnsupported()
+#define tcflow(fd, action)              OwcHostfsUnsupported()
+#define tcgetsid(fd)                    OwcHostfsUnsupported()
+#define tcgetpgrp(fd)                   OwcHostfsUnsupported()
+#define tcsetpgrp(fd, pgrp)             OwcHostfsUnsupported()
+#define execve(path, argv, envp)        OwcHostfsUnsupported()
+
+static int HostfsOwcIoctl(int fd, unsigned long request, const void *arg) {
+  if (request == TIOCGWINSZ) {
+    return OwcTtyWinsize(fd, (struct winsize *)arg);
+  }
+  errno = ENOTTY;
+  return -1;
+}
+#endif
 
 struct HostfsDevice {
   const char *source;
@@ -77,7 +180,11 @@ int HostfsInit(const char *source, u64 flags, const void *data,
   if (hostdevice == NULL) {
     return enomem();
   }
+#ifdef OWC_WASM
+  hostdevice->source = strdup("");
+#else
   hostdevice->source = realpath(source, NULL);
+#endif
   if (hostdevice->source == NULL) {
     goto cleananddie;
   }
@@ -152,12 +259,24 @@ int HostfsFreeInfo(void *info) {
     return 0;
   }
   VFS_LOGF("HostfsFreeInfo(%p)", info);
+#ifdef OWC_WASM
+  free(hostfsinfo->dirjson);
+  hostfsinfo->dirjson = NULL;
+  free(hostfsinfo->dirent);
+  hostfsinfo->dirent = NULL;
+#endif
   if (S_ISDIR(hostfsinfo->mode)) {
+#ifdef OWC_WASM
+    if (hostfsinfo->filefd != -1) {
+      unassert(!close(hostfsinfo->filefd));
+    }
+#else
     if (hostfsinfo->dirstream) {
       unassert(!closedir(hostfsinfo->dirstream));
     } else if (hostfsinfo->filefd != -1) {
       unassert(!close(hostfsinfo->filefd));
     }
+#endif
   } else if (S_ISSOCK(hostfsinfo->mode)) {
     if (hostfsinfo->filefd != -1) {
       unassert(!close(hostfsinfo->filefd));
@@ -197,6 +316,17 @@ int HostfsCreateInfo(struct HostfsInfo **output) {
   (*output)->socketaddrlen = 0;
   (*output)->socketpeeraddr = NULL;
   (*output)->socketpeeraddrlen = 0;
+#ifdef OWC_WASM
+  (*output)->dirjson = NULL;
+  (*output)->dirpos = 0;
+  (*output)->dirent =
+      (struct dirent *)calloc(1, sizeof(struct dirent) + OWC_DIRENT_NAME_MAX + 1);
+  if (!(*output)->dirent) {
+    free(*output);
+    *output = NULL;
+    return enomem();
+  }
+#endif
   return 0;
 }
 
@@ -232,6 +362,36 @@ static ssize_t HostfsGetHostPath(struct VfsInfo *info,
 static ssize_t HostfsGetOptimalDirFdName(struct VfsInfo *dir, const char *name,
                                          int *hostfd,
                                          char hostpath[VFS_PATH_MAX]) {
+#ifdef OWC_WASM
+  ssize_t len1;
+  size_t len2;
+  if (!S_ISDIR(dir->mode)) {
+    enotdir();
+    return -1;
+  }
+  *hostfd = AT_FDCWD;
+  if ((len1 = VfsPathBuild(dir, dir->device->root, true, hostpath)) == -1) {
+    return -1;
+  }
+  len2 = strlen(name);
+  if (len2) {
+    if (len1 && hostpath[len1 - 1] != '/') {
+      if ((size_t)len1 + 1 + len2 >= VFS_PATH_MAX) return enametoolong();
+      hostpath[len1++] = '/';
+    } else if (!len1) {
+      if (1 + len2 >= VFS_PATH_MAX) return enametoolong();
+      hostpath[len1++] = '/';
+    }
+    if ((size_t)len1 + len2 >= VFS_PATH_MAX) return enametoolong();
+    memcpy(hostpath + len1, name, len2 + 1);
+    len1 += len2;
+  }
+  if (!len1) {
+    memcpy(hostpath, "/", 2);
+    len1 = 1;
+  }
+  return len1;
+#else
   struct VfsInfo *currentdir;
   struct HostfsDevice *hostdevice;
   int ret = -1;
@@ -308,6 +468,7 @@ static ssize_t HostfsGetOptimalDirFdName(struct VfsInfo *dir, const char *name,
   }
   VFS_LOGF("HostfsGetOptimalDirFdName: output=\"%s\"", hostpath);
   return ret;
+#endif
 }
 
 int HostfsFinddir(struct VfsInfo *parent, const char *name,
@@ -512,6 +673,12 @@ ssize_t HostfsReadlink(struct VfsInfo *info, char **output) {
     einval();
     return -1;
   }
+#ifdef OWC_WASM
+  fd = -1;
+  if (HostfsGetHostPath(info, name) == -1) {
+    return -1;
+  }
+#else
   hostinfo = (struct HostfsInfo *)info->data;
   if (hostinfo->filefd != -1) {
     fd = hostinfo->filefd;
@@ -522,6 +689,7 @@ ssize_t HostfsReadlink(struct VfsInfo *info, char **output) {
       return -1;
     }
   }
+#endif
   len = VFS_PATH_MAX;
   buf = (char *)malloc(len);
   if (buf == NULL) {
@@ -815,45 +983,93 @@ ssize_t HostfsPwrite(struct VfsInfo *info, const void *buf, size_t size,
 
 ssize_t HostfsReadv(struct VfsInfo *info, const struct iovec *iov, int iovcnt) {
   struct HostfsInfo *hostinfo;
+  ssize_t total = 0;
   VFS_LOGF("HostfsReadv(%p, %p, %d)", info, iov, iovcnt);
   if (info == NULL || iov == NULL) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  for (int i = 0; i < iovcnt; ++i) {
+    ssize_t got = read(hostinfo->filefd, iov[i].iov_base, iov[i].iov_len);
+    if (got == -1) return total ? total : -1;
+    total += got;
+    if ((size_t)got != iov[i].iov_len) break;
+  }
+  return total;
+#else
   return readv(hostinfo->filefd, iov, iovcnt);
+#endif
 }
 
 ssize_t HostfsWritev(struct VfsInfo *info, const struct iovec *iov,
                      int iovcnt) {
   struct HostfsInfo *hostinfo;
+  ssize_t total = 0;
   VFS_LOGF("HostfsWritev(%p, %p, %d)", info, iov, iovcnt);
   if (info == NULL || iov == NULL) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  for (int i = 0; i < iovcnt; ++i) {
+    ssize_t wrote = write(hostinfo->filefd, iov[i].iov_base, iov[i].iov_len);
+    if (wrote == -1) return total ? total : -1;
+    total += wrote;
+    if ((size_t)wrote != iov[i].iov_len) break;
+  }
+  return total;
+#else
   return writev(hostinfo->filefd, iov, iovcnt);
+#endif
 }
 
 ssize_t HostfsPreadv(struct VfsInfo *info, const struct iovec *iov, int iovcnt,
                      off_t offset) {
   struct HostfsInfo *hostinfo;
+  ssize_t total = 0;
   VFS_LOGF("HostfsPreadv(%p, %p, %d, %ld)", info, iov, iovcnt, offset);
   if (info == NULL || iov == NULL) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  for (int i = 0; i < iovcnt; ++i) {
+    ssize_t got =
+        pread(hostinfo->filefd, iov[i].iov_base, iov[i].iov_len, offset);
+    if (got == -1) return total ? total : -1;
+    total += got;
+    offset += got;
+    if ((size_t)got != iov[i].iov_len) break;
+  }
+  return total;
+#else
   return preadv(hostinfo->filefd, iov, iovcnt, offset);
+#endif
 }
 
 ssize_t HostfsPwritev(struct VfsInfo *info, const struct iovec *iov, int iovcnt,
                       off_t offset) {
   struct HostfsInfo *hostinfo;
+  ssize_t total = 0;
   VFS_LOGF("HostfsPwritev(%p, %p, %d, %ld)", info, iov, iovcnt, offset);
   if (info == NULL || iov == NULL) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  for (int i = 0; i < iovcnt; ++i) {
+    ssize_t wrote =
+        pwrite(hostinfo->filefd, iov[i].iov_base, iov[i].iov_len, offset);
+    if (wrote == -1) return total ? total : -1;
+    total += wrote;
+    offset += wrote;
+    if ((size_t)wrote != iov[i].iov_len) break;
+  }
+  return total;
+#else
   return pwritev(hostinfo->filefd, iov, iovcnt, offset);
+#endif
 }
 
 off_t HostfsSeek(struct VfsInfo *info, off_t offset, int whence) {
@@ -911,6 +1127,20 @@ int HostfsFcntl(struct VfsInfo *info, int cmd, va_list args) {
   if (hostinfo == NULL) {
     return enoent();
   }
+#ifdef OWC_WASM
+  if (cmd == F_GETFD) {
+    return 0;
+  } else if (cmd == F_SETFD) {
+    (void)va_arg(args, int);
+    return 0;
+  } else if (cmd == F_GETFL) {
+    return OwcFcntl(hostinfo->filefd, F_GETFL_LINUX, 0);
+  } else if (cmd == F_SETFL) {
+    return OwcFcntl(hostinfo->filefd, F_SETFL_LINUX, va_arg(args, int));
+  } else {
+    return einval();
+  }
+#else
   if (cmd == F_GETFD || cmd == F_GETFL || cmd == F_GETOWN
 #ifdef F_GETSIG
       || cmd == F_GETSIG
@@ -964,6 +1194,7 @@ int HostfsFcntl(struct VfsInfo *info, int cmd, va_list args) {
   }
 
   return rc;
+#endif
 }
 
 int HostfsIoctl(struct VfsInfo *info, unsigned long request, const void *arg) {
@@ -1005,10 +1236,14 @@ int HostfsDup(struct VfsInfo *info, struct VfsInfo **newinfo) {
       newhostinfo->socketaddrlen = hostinfo->socketaddrlen;
     }
   } else if (S_ISDIR(hostinfo->mode) && hostinfo->dirstream != NULL) {
+#ifdef OWC_WASM
+    newhostinfo->dirstream = NULL;
+#else
     newhostinfo->dirstream = fdopendir(newhostinfo->filefd);
     if (newhostinfo->dirstream == NULL) {
       goto cleananddie;
     }
+#endif
   }
   if (VfsCreateInfo(newinfo) == -1) {
     goto cleananddie;
@@ -1100,18 +1335,33 @@ int HostfsPoll(struct VfsInfo **infos, struct pollfd *fds, nfds_t nfds,
 
 int HostfsOpendir(struct VfsInfo *info, struct VfsInfo **output) {
   struct HostfsInfo *hostinfo;
+#ifndef OWC_WASM
   DIR *dirstream;
+#endif
   VFS_LOGF("HostfsOpendir(%p)", info);
   if (info == NULL || output == NULL) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
   unassert(hostinfo->filefd != -1);
+#ifdef OWC_WASM
+  free(hostinfo->dirjson);
+  hostinfo->dirjson = NULL;
+  hostinfo->dirpos = 0;
+  char path[VFS_PATH_MAX];
+  if (HostfsGetHostPath(info, path) == -1) {
+    return -1;
+  }
+  if (OwcReadDirJson(path, &hostinfo->dirjson) == -1) {
+    return -1;
+  }
+#else
   dirstream = fdopendir(hostinfo->filefd);
   if (dirstream == NULL) {
     return -1;
   }
   hostinfo->dirstream = dirstream;
+#endif
   unassert(!VfsAcquireInfo(info, output));
   return 0;
 }
@@ -1125,7 +1375,12 @@ void HostfsSeekdir(struct VfsInfo *info, long loc) {
     return;
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  hostinfo->dirpos = loc > 0 ? loc : 0;
+  return;
+#else
   return seekdir(hostinfo->dirstream, loc);
+#endif
 }
 
 long HostfsTelldir(struct VfsInfo *info) {
@@ -1136,7 +1391,11 @@ long HostfsTelldir(struct VfsInfo *info) {
     return -1;
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  return hostinfo->dirpos;
+#else
   return telldir(hostinfo->dirstream);
+#endif
 }
 #endif
 
@@ -1148,7 +1407,15 @@ struct dirent *HostfsReaddir(struct VfsInfo *info) {
     return NULL;
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  int rc = OwcDirentNext(hostinfo->dirjson, &hostinfo->dirpos,
+                         hostinfo->dirent);
+  if (rc == 1) return hostinfo->dirent;
+  if (rc == -1) errno = EINVAL;
+  return NULL;
+#else
   return readdir(hostinfo->dirstream);
+#endif
 }
 
 void HostfsRewinddir(struct VfsInfo *info) {
@@ -1159,7 +1426,12 @@ void HostfsRewinddir(struct VfsInfo *info) {
     return;
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  hostinfo->dirpos = 0;
+  return;
+#else
   return rewinddir(hostinfo->dirstream);
+#endif
 }
 
 int HostfsClosedir(struct VfsInfo *info) {
@@ -1169,14 +1441,142 @@ int HostfsClosedir(struct VfsInfo *info) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  free(hostinfo->dirjson);
+  hostinfo->dirjson = NULL;
+  hostinfo->dirpos = 0;
+  if (hostinfo->filefd != -1 && close(hostinfo->filefd) == -1) {
+    return -1;
+  }
+#else
   if (closedir(hostinfo->dirstream) == -1) {
     return -1;
   }
   hostinfo->dirstream = NULL;
+#endif
   hostinfo->filefd = -1;
   unassert(!VfsFreeInfo(info));
   return 0;
 }
+
+#ifdef OWC_WASM
+
+int HostfsBind(struct VfsInfo *info, const struct sockaddr *addr,
+               socklen_t addrlen) {
+  (void)info;
+  (void)addr;
+  (void)addrlen;
+  return enosys();
+}
+
+int HostfsConnect(struct VfsInfo *info, const struct sockaddr *addr,
+                  socklen_t addrlen) {
+  (void)info;
+  (void)addr;
+  (void)addrlen;
+  return enosys();
+}
+
+int HostfsConnectUnix(struct VfsInfo *sock, struct VfsInfo *info,
+                      const struct sockaddr_un *addr, socklen_t addrlen) {
+  (void)sock;
+  (void)info;
+  (void)addr;
+  (void)addrlen;
+  return enosys();
+}
+
+int HostfsAccept(struct VfsInfo *info, struct sockaddr *addr,
+                 socklen_t *addrlen, struct VfsInfo **output) {
+  (void)info;
+  (void)addr;
+  (void)addrlen;
+  if (output) *output = NULL;
+  return enosys();
+}
+
+int HostfsListen(struct VfsInfo *info, int backlog) {
+  (void)info;
+  (void)backlog;
+  return enosys();
+}
+
+int HostfsShutdown(struct VfsInfo *info, int how) {
+  (void)info;
+  (void)how;
+  return enosys();
+}
+
+ssize_t HostfsRecvmsg(struct VfsInfo *info, struct msghdr *msg, int flags) {
+  (void)info;
+  (void)msg;
+  (void)flags;
+  return enosys();
+}
+
+ssize_t HostfsSendmsg(struct VfsInfo *info, const struct msghdr *msg,
+                      int flags) {
+  (void)info;
+  (void)msg;
+  (void)flags;
+  return enosys();
+}
+
+ssize_t HostfsRecvmsgUnix(struct VfsInfo *sock, struct VfsInfo *info,
+                          struct msghdr *msg, int flags) {
+  (void)sock;
+  (void)info;
+  (void)msg;
+  (void)flags;
+  return enosys();
+}
+
+ssize_t HostfsSendmsgUnix(struct VfsInfo *sock, struct VfsInfo *info,
+                          const struct msghdr *msg, int flags) {
+  (void)sock;
+  (void)info;
+  (void)msg;
+  (void)flags;
+  return enosys();
+}
+
+int HostfsGetsockopt(struct VfsInfo *info, int level, int optname,
+                     void *optval, socklen_t *optlen) {
+  (void)info;
+  (void)level;
+  (void)optname;
+  (void)optval;
+  (void)optlen;
+  return enosys();
+}
+
+int HostfsSetsockopt(struct VfsInfo *info, int level, int optname,
+                     const void *optval, socklen_t optlen) {
+  (void)info;
+  (void)level;
+  (void)optname;
+  (void)optval;
+  (void)optlen;
+  return enosys();
+}
+
+int HostfsGetsockname(struct VfsInfo *info, struct sockaddr *addr,
+                      socklen_t *addrlen) {
+  (void)info;
+  (void)addr;
+  (void)addrlen;
+  return enosys();
+}
+
+int HostfsGetpeername(struct VfsInfo *info, struct sockaddr *addr,
+                      socklen_t *addrlen) {
+  (void)info;
+  (void)addr;
+  (void)addrlen;
+  return enosys();
+}
+
+#else
 
 int HostfsBind(struct VfsInfo *info, const struct sockaddr *addr,
                socklen_t addrlen) {
@@ -1542,6 +1942,8 @@ int HostfsGetpeername(struct VfsInfo *info, struct sockaddr *addr,
   }
 }
 
+#endif /* OWC_WASM */
+
 int HostfsRename(struct VfsInfo *oldinfo, const char *oldname,
                  struct VfsInfo *newinfo, const char *newname) {
   int oldhostfd, newhostfd;
@@ -1595,6 +1997,35 @@ int HostfsSymlink(const char *target, struct VfsInfo *info, const char *name) {
 
 void *HostfsMmap(struct VfsInfo *info, void *addr, size_t len, int prot,
                  int flags, off_t offset) {
+#ifdef OWC_WASM
+  void *ret;
+  size_t done = 0;
+  struct HostfsInfo *hostinfo;
+  (void)addr;
+  (void)prot;
+  (void)flags;
+  if (info == NULL) {
+    efault();
+    return MAP_FAILED;
+  }
+  if (posix_memalign(&ret, 16, len)) {
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
+  hostinfo = (struct HostfsInfo *)info->data;
+  while (done < len) {
+    ssize_t got = pread(hostinfo->filefd, (char *)ret + done, len - done,
+                        offset + done);
+    if (got == -1) {
+      free(ret);
+      return MAP_FAILED;
+    }
+    if (!got) break;
+    done += got;
+  }
+  if (done < len) memset((char *)ret + done, 0, len - done);
+  return ret;
+#else
 #ifdef __CYGWIN__
   struct stat st;
 #endif
@@ -1621,10 +2052,17 @@ void *HostfsMmap(struct VfsInfo *info, void *addr, size_t len, int prot,
   VFS_LOGF("mmap(%p, %zu, %d, %d, %d, %zd) -> %p", addr, len, prot, flags, fd,
            offset, ret);
   return ret;
+#endif
 }
 
 int HostfsMunmap(struct VfsInfo *info, void *addr, size_t len) {
   VFS_LOGF("HostfsMunmap(%p, %p, %zu)", info, addr, len);
+#ifdef OWC_WASM
+  (void)info;
+  (void)len;
+  free(addr);
+  return 0;
+#endif
   // Do nothing. The host should handle all the cleanup.
   return 0;
 }
@@ -1805,6 +2243,30 @@ cleananddie:
 }
 #endif
 
+#ifdef OWC_WASM
+
+int HostfsSocket(int domain, int type, int protocol, struct VfsInfo **output) {
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  if (output) *output = NULL;
+  return enosys();
+}
+
+int HostfsSocketpair(int domain, int type, int protocol,
+                     struct VfsInfo *infos[2]) {
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  if (infos) {
+    infos[0] = NULL;
+    infos[1] = NULL;
+  }
+  return enosys();
+}
+
+#else
+
 int HostfsSocket(int domain, int type, int protocol, struct VfsInfo **output) {
   int fd;
   VFS_LOGF("HostfsSocket(%d, %d, %d, %p)", domain, type, protocol, output);
@@ -1861,6 +2323,8 @@ cleananddie:
   }
   return -1;
 }
+
+#endif /* OWC_WASM */
 
 int HostfsFexecve(struct VfsInfo *info, char *const *argv, char *const *envp) {
 #ifndef HAVE_FEXECVE

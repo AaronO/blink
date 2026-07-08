@@ -173,8 +173,12 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
   if (syssig != SIGKILL && syssig != SIGSTOP) {
     unassert(!sigaction(syssig, &sa, 0));
   }
+#ifdef OWC_WASM
+  exit(EXIT_FAILURE_WITH_SIGNAL(sig));
+#else
   unassert(!kill(getpid(), syssig));
   Abort();
+#endif
 }
 
 static void OnFatalSystemSignal(int sig, siginfo_t *si, void *ptr) {
@@ -196,10 +200,16 @@ static void OnFatalSystemSignal(int sig, siginfo_t *si, void *ptr) {
 }
 
 static void ProgramLimit(struct System *s, int hresource, int gresource) {
+#ifdef OWC_WASM
+  (void)hresource;
+  Write64(s->rlim[gresource].cur, RLIM_INFINITY_LINUX);
+  Write64(s->rlim[gresource].max, RLIM_INFINITY_LINUX);
+#else
   struct rlimit rlim;
   if (!getrlimit(hresource, &rlim)) {
     XlatRlimitToLinux(s->rlim + gresource, &rlim);
   }
+#endif
 }
 
 static int Exec(char *execfn, char *prog, char **argv, char **envp) {
@@ -219,7 +229,11 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
     for (i = 0; i < 10; ++i) {
       AddStdFd(&m->system->fds, i);
     }
+#ifdef OWC_WASM
+    ProgramLimit(m->system, 0, RLIMIT_NOFILE_LINUX);
+#else
     ProgramLimit(m->system, RLIMIT_NOFILE, RLIMIT_NOFILE_LINUX);
+#endif
   } else {
 #ifdef HAVE_JIT
     DisableJit(&old->system->jit);  // unmapping exec pages is slow
@@ -374,10 +388,27 @@ int main(int argc, char *argv[]) {
   g_blink_path = argc > 0 ? argv[0] : 0;
   WriteErrorInit();
   InitMap();
+#ifdef OWC_WASM
+  FLAG_nolinear = true;
+  FLAG_nojit = true;
+#ifndef DISABLE_VFS
+  FLAG_prefix = getenv("BLINK_PREFIX");
+#endif
+#if LOG_ENABLED
+  FLAG_logpath = getenv("BLINK_LOG_FILENAME");
+  LogInit(FLAG_logpath);
+#endif
+  optind_ = 0;
+  if (argc < 1 || !argv[0]) {
+    WriteErrorString("error: missing guest ELF path\n");
+    exit(EXIT_FAILURE);
+  }
+#else
   GetOpts(argc, argv);
   if (optind_ == argc) {
     PrintUsage(argc, argv, 48, 2);
   }
+#endif
 #ifndef DISABLE_OVERLAYS
   if (SetOverlays(FLAG_overlays, true)) {
     WriteErrorString("bad blink overlays spec; see log for details\n");

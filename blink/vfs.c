@@ -94,11 +94,16 @@ struct Vfs g_vfs = {
 };
 
 int VfsInit(const char *prefix) {
+#ifdef OWC_WASM
+  struct VfsInfo *info;
+  (void)prefix;
+#else
   struct stat st;
   char *cwd, hostcwd[PATH_MAX], *bprefix = NULL;
   struct VfsInfo *info;
   size_t hostcwdlen, prefixlen;
   int fd;
+#endif
 
   // Register built-in filesystems
   unassert(!VfsRegister(&g_hostfs));
@@ -111,6 +116,14 @@ int VfsInit(const char *prefix) {
   // Initialize the root directory
   unassert(!VfsAcquireInfo(&g_initialrootinfo, &g_rootinfo));
   unassert(!VfsAcquireInfo(&g_initialrootinfo, &g_actualrootinfo));
+#ifdef OWC_WASM
+  unassert(!VfsMount("/", "/", "hostfs", 0, NULL));
+  unassert(!VfsFreeInfo(g_rootinfo));
+  unassert(!VfsTraverse("/", &g_rootinfo, false));
+  unassert(!VfsChdir("/"));
+  unassert(!VfsFreeInfo(g_actualrootinfo));
+  unassert(!VfsTraverse("/", &g_actualrootinfo, false));
+#else
   if (prefix) {
     bprefix = realpath(prefix, NULL);
   }
@@ -144,6 +157,7 @@ int VfsInit(const char *prefix) {
   }
   unassert(VfsMount("/", VFS_SYSTEM_ROOT_MOUNT, "hostfs", 0, NULL) != -1);
   unassert(!VfsTraverse("/", &g_actualrootinfo, false));
+#endif
 
   // devfs, procfs
   if (VfsMkdir(AT_FDCWD, "/dev", 0755) == -1 && errno != EEXIST) {
@@ -157,6 +171,7 @@ int VfsInit(const char *prefix) {
   }
   unassert(!VfsMount("proc", "/proc", "proc", 0, NULL));
 
+#ifndef OWC_WASM
   // Initialize the current working directory
   unassert(getcwd(hostcwd, sizeof(hostcwd)));
   if (bprefix && !strncmp(hostcwd, bprefix, (prefixlen = strlen(bprefix)))) {
@@ -184,6 +199,7 @@ int VfsInit(const char *prefix) {
   unassert(!VfsChdir(cwd));
   free(cwd);
   free(bprefix);
+#endif
 
   // stdin, stdout, stderr
   unassert(!HostfsWrapFd(0, false, &info));
@@ -197,16 +213,20 @@ int VfsInit(const char *prefix) {
   // the fd returned before it must be the maximum possible.
 
   // Force initialization of the logger fd.
+#ifndef OWC_WASM
   LogInfo(__FILE__, __LINE__, "Initializing VFS");
   for (fd = kMinBlinkFd; HostfsWrapFd(fd, false, &info) != -1; ++fd) {
     unassert(!VfsSetFd(fd, info));
   }
+#endif
 
   VFS_LOGF("Initialized VFS");
 
   return 0;
 cleananddie:
+#ifndef OWC_WASM
   free(bprefix);
+#endif
   return -1;
 }
 
@@ -2035,6 +2055,9 @@ int VfsConnect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
   if (VfsGetFd(fd, &info) == -1) {
     return -1;
   }
+#ifdef OWC_WASM
+  ret = HostfsConnect(info, addr, addrlen);
+#else
   // TODO: Handle abstract sockets (sa_data[0] == '\0') on non-Linux
   // platforms.
   if (addr->sa_family != AF_UNIX || addr->sa_data[0] == '\0') {
@@ -2053,6 +2076,7 @@ int VfsConnect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
       unassert(!VfsFreeInfo(sock));
     }
   }
+#endif
   unassert(!VfsFreeInfo(info));
   return ret;
 }
@@ -2123,6 +2147,13 @@ ssize_t VfsRecvmsg(int fd, struct msghdr *msg, int flags) {
   if (VfsGetFd(fd, &info) == -1) {
     return -1;
   }
+#ifdef OWC_WASM
+  if (info->device->ops->Recvmsg) {
+    ret = info->device->ops->Recvmsg(info, msg, flags);
+  } else {
+    ret = eperm();
+  }
+#else
   if (msg->msg_name &&
       ((struct sockaddr *)msg->msg_name)->sa_family == AF_UNIX) {
     name = ((struct sockaddr_un *)msg->msg_name)->sun_path;
@@ -2142,6 +2173,7 @@ ssize_t VfsRecvmsg(int fd, struct msghdr *msg, int flags) {
   } else {
     ret = eperm();
   }
+#endif
   unassert(!VfsFreeInfo(info));
   return ret;
 }
@@ -2154,6 +2186,13 @@ ssize_t VfsSendmsg(int fd, const struct msghdr *msg, int flags) {
   if (VfsGetFd(fd, &info) == -1) {
     return -1;
   }
+#ifdef OWC_WASM
+  if (info->device->ops->Sendmsg) {
+    ret = info->device->ops->Sendmsg(info, msg, flags);
+  } else {
+    ret = eperm();
+  }
+#else
   if (msg->msg_name &&
       ((struct sockaddr *)msg->msg_name)->sa_family == AF_UNIX) {
     name = ((struct sockaddr_un *)msg->msg_name)->sun_path;
@@ -2174,6 +2213,7 @@ ssize_t VfsSendmsg(int fd, const struct msghdr *msg, int flags) {
       ret = eperm();
     }
   }
+#endif
   unassert(!VfsFreeInfo(info));
   return ret;
 }
@@ -2405,6 +2445,38 @@ static void VfsMapListFree(struct Dll **tofree) {
 
 void *VfsMmap(void *addr, size_t len, int prot, int flags, int fd,
               off_t offset) {
+#ifdef OWC_WASM
+  void *ret;
+  size_t done;
+  ssize_t got;
+  (void)addr;
+  (void)prot;
+  (void)flags;
+  if (!len) {
+    errno = EINVAL;
+    return MAP_FAILED;
+  }
+  if (posix_memalign(&ret, 16, len)) {
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
+  if (fd != -1) {
+    done = 0;
+    while (done < len) {
+      got = VfsPread(fd, (char *)ret + done, len - done, offset + done);
+      if (got == -1) {
+        free(ret);
+        return MAP_FAILED;
+      }
+      if (!got) break;
+      done += got;
+    }
+    if (done < len) memset((char *)ret + done, 0, len - done);
+  } else {
+    memset(ret, 0, len);
+  }
+  return ret;
+#else
   struct VfsInfo *info;
   struct VfsMap *map, *newmap;
   void *ret;
@@ -2496,9 +2568,15 @@ cleananddie:
   UNLOCK(&g_vfs.mapslock);
   unassert(!VfsMapFree(newmap));
   return MAP_FAILED;
+#endif
 }
 
 int VfsMunmap(void *addr, size_t len) {
+#ifdef OWC_WASM
+  (void)len;
+  free(addr);
+  return 0;
+#else
   struct Dll *e;
   struct VfsMap *map;
   struct Dll *original, *modified, *before;
@@ -2535,9 +2613,16 @@ cleananddie:
   VfsMapListFree(&modified);
   UNLOCK(&g_vfs.mapslock);
   return -1;
+#endif
 }
 
 int VfsMprotect(void *addr, size_t len, int prot) {
+#ifdef OWC_WASM
+  (void)addr;
+  (void)len;
+  (void)prot;
+  return 0;
+#else
   struct Dll *e;
   struct VfsMap *map;
   struct Dll *original, *modified, *before;
@@ -2583,9 +2668,16 @@ cleananddie:
   VfsMapListFree(&modified);
   UNLOCK(&g_vfs.mapslock);
   return -1;
+#endif
 }
 
 int VfsMsync(void *addr, size_t len, int flags) {
+#ifdef OWC_WASM
+  (void)addr;
+  (void)len;
+  (void)flags;
+  return 0;
+#else
   struct Dll *e;
   struct VfsMap *map;
   void *currentaddr;
@@ -2622,6 +2714,7 @@ int VfsMsync(void *addr, size_t len, int flags) {
   }
   UNLOCK(&g_vfs.mapslock);
   return 0;
+#endif
 }
 
 int VfsTcgetattr(int fd, struct termios *termios_p) {

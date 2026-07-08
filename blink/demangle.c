@@ -22,7 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/uio.h>
+#ifndef OWC_WASM
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 #include "blink/assert.h"
@@ -33,6 +35,20 @@
 #include "blink/sigwinch.h"
 #include "blink/thread.h"
 #include "blink/util.h"
+
+#ifdef OWC_WASM
+
+char *Demangle(char *p, const char *symbol, size_t n) {
+  size_t sn;
+  if (!n) return p;
+  sn = strlen(symbol);
+  if (sn >= n) sn = n - 1;
+  memcpy(p, symbol, sn);
+  p[sn] = 0;
+  return p + sn;
+}
+
+#else
 
 struct CxxFilt {
   pthread_once_t_ once;
@@ -274,3 +290,5 @@ char *Demangle(char *p, const char *symbol, size_t n) {
   }
   return r;
 }
+
+#endif /* OWC_WASM */

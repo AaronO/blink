@@ -9,8 +9,20 @@
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <termios.h>
+#include <time.h>
 
 #include "blink/linux.h"
+
+#ifdef OWC_WASM
+struct rlimit {
+  unsigned long long rlim_cur;
+  unsigned long long rlim_max;
+};
+struct itimerval {
+  struct timeval it_interval;
+  struct timeval it_value;
+};
+#endif
 
 int UnXlatSiCode(int, int);
 int UnXlatOpenFlags(int);

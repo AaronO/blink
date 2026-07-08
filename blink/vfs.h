@@ -20,6 +20,7 @@
 #include "blink/thread.h"
 #include "blink/tsan.h"
 #include "blink/types.h"
+#include "blink/owc.h"
 
 #define VFS_SYSTEM_ROOT_MOUNT "/SystemRoot"
 #define VFS_PATH_MAX          MAX(PATH_MAX, 4096)

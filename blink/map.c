@@ -37,7 +37,7 @@
 #include "blink/vfs.h"
 
 static long GetSystemPageSize(void) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(OWC_WASM)
   // "pages" in Emscripten only refer to the granularity the memory
   // buffer can be grown at but does not affect functions like mmap
   return 4096;
@@ -60,6 +60,35 @@ static void *PortableMmap(void *addr,     //
                           int fd,         //
                           off_t offset) {
   void *res;
+#ifdef OWC_WASM
+  (void)addr;
+  (void)prot;
+  if (!length) {
+    errno = EINVAL;
+    return MAP_FAILED;
+  }
+  if (posix_memalign(&res, 16, length)) {
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
+  if (fd != -1 && (~flags & MAP_ANONYMOUS_)) {
+    size_t done = 0;
+    while (done < length) {
+      ssize_t got = VfsPread(fd, (char *)res + done, length - done,
+                             offset + done);
+      if (got == -1) {
+        free(res);
+        return MAP_FAILED;
+      }
+      if (!got) break;
+      done += got;
+    }
+    if (done < length) memset((char *)res + done, 0, length - done);
+  } else {
+    memset(res, 0, length);
+  }
+  return res;
+#else
 #ifdef HAVE_MAP_ANONYMOUS
   res = VfsMmap(addr, length, prot, flags, fd, offset);
 #else
@@ -96,10 +125,11 @@ static void *PortableMmap(void *addr,     //
   }
 #endif
   return res;
+#endif
 }
 
 static int GetBitsInAddressSpace(void) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(OWC_WASM)
   return 32;
 #else
   int i;
@@ -194,7 +224,13 @@ void *Mmap(void *addr,     //
 
 int Munmap(void *addr, size_t length) {
   int rc;
+#ifdef OWC_WASM
+  (void)length;
+  free(addr);
+  rc = 0;
+#else
   rc = VfsMunmap(addr, length);
+#endif
 #if LOG_MEM
   char szbuf[16];
   FormatSize(szbuf, length, 1024);
@@ -212,7 +248,14 @@ int Mprotect(void *addr,     //
              size_t length,  //
              int prot,       //
              const char *owner) {
+#ifdef OWC_WASM
+  int res = 0;
+  (void)addr;
+  (void)length;
+  (void)prot;
+#else
   int res = VfsMprotect(addr, length, prot);
+#endif
 #if LOG_MEM
   char szbuf[16];
   FormatSize(szbuf, length, 1024);
@@ -235,7 +278,14 @@ int Msync(void *addr,     //
 #if defined(__FILC__)
   if (1) return 0;
 #endif
+#ifdef OWC_WASM
+  int res = 0;
+  (void)addr;
+  (void)length;
+  (void)flags;
+#else
   int res = VfsMsync(addr, length, flags);
+#endif
 #if LOG_MEM
   char szbuf[16];
   FormatSize(szbuf, length, 1024);

@@ -37,6 +37,13 @@
    : sizeof(*(ptr)) == 4 ? FetchAdd32((u32 *)(ptr), delta) \
                          : FetchAddAbort())
 
+#define atomic_fetch_sub_explicit(ptr, delta, order) \
+  atomic_fetch_add_explicit(ptr, -(delta), order)
+
+#define atomic_fetch_add(ptr, delta) atomic_fetch_add_explicit(ptr, delta, 0)
+
+#define atomic_fetch_sub(ptr, delta) atomic_fetch_sub_explicit(ptr, delta, 0)
+
 static inline u64 Exchange64(u64 *ptr, u64 val) {
   u64 tmp = *ptr;
   *ptr = val;

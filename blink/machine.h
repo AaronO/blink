@@ -18,6 +18,7 @@
 #include "blink/jit.h"
 #include "blink/linux.h"
 #include "blink/log.h"
+#include "blink/owc.h"
 #include "blink/thread.h"
 #include "blink/tsan.h"
 #include "blink/tunables.h"

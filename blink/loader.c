@@ -64,6 +64,9 @@ static void LoaderCopy(struct Machine *m, i64 vaddr, size_t amt, void *image,
   ELF_LOGF("copy %" PRIx64 "-%" PRIx64 " from %" PRIx64 "-%" PRIx64, vaddr,
            vaddr + amt, offset, offset + amt);
   base = ROUNDDOWN(vaddr, 4096);
+#ifdef OWC_WASM
+  memory_might_be_write_protected = false;
+#else
   if ((memory_might_be_write_protected =
            (prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE) ||
            (!IsJitDisabled(&m->system->jit) &&
@@ -71,10 +74,13 @@ static void LoaderCopy(struct Machine *m, i64 vaddr, size_t amt, void *image,
     unassert(!ProtectVirtual(m->system, base, vaddr + amt - base,
                              PROT_READ | PROT_WRITE, false));
   }
+#endif
   unassert(!CopyToUser(m, vaddr, (u8 *)image + offset, amt));
+#ifndef OWC_WASM
   if (memory_might_be_write_protected) {
     unassert(!ProtectVirtual(m->system, base, vaddr + amt - base, prot, false));
   }
+#endif
 }
 
 static i64 LoadElfLoadSegment(struct Machine *m, const char *path, void *image,
