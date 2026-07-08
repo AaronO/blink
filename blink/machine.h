@@ -705,8 +705,12 @@ void OpPmovmskbGdqpNqUdq(P);
 
 void OpUnpcklpsd(P);
 void OpUnpckhpsd(P);
+void OpBlendv(P);
+void OpPinsrbVdqEbIb(P);
+void OpPinsrdqVdqEdqIb(P);
 void OpPextrwGdqpUdqIb(P);
 void OpPinsrwVdqEwIb(P);
+void OpRoundpsd(P);
 void OpShuffle(P);
 void OpShufpsd(P);
 void OpSqrtpsd(P);

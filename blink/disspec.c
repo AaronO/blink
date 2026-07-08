@@ -1209,8 +1209,8 @@ const char *DisSpecMap2(struct XedDecodedInst *x, char *p) {
     RCASE(0x0A, DisOpPqQqVdqWdq(x, p, "psignd"));
     RCASE(0x0B, DisOpPqQqVdqWdq(x, p, "pmulhrsw"));
     RCASE(0x10, "pblendvb %Vdq Wdq");
-    RCASE(0x14, "blendvps Vps Wps");
-    RCASE(0x15, "blendvpd Vpd Wpd");
+    RCASE(0x14, "blendvps %Vps Wps");
+    RCASE(0x15, "blendvpd %Vpd Wpd");
     RCASE(0x17, "ptest %Vdq Wdq");
     RCASE(0x1C, DisOpPqQqVdqWdq(x, p, "pabsb"));
     RCASE(0x1D, DisOpPqQqVdqWdq(x, p, "pabsw"));
@@ -1295,7 +1295,24 @@ const char *DisSpecMap2(struct XedDecodedInst *x, char *p) {
 
 const char *DisSpecMap3(struct XedDecodedInst *x, char *p) {
   switch (Opcode(x->op.rde)) {
+    case 0x08:
+      return Osz(x->op.rde) ? "roundps %Vps Wps Ib" : UNKNOWN;
+    case 0x09:
+      return Osz(x->op.rde) ? "roundpd %Vpd Wpd Ib" : UNKNOWN;
+    case 0x0A:
+      return Osz(x->op.rde) ? "roundss %Vss Wss Ib" : UNKNOWN;
+    case 0x0B:
+      return Osz(x->op.rde) ? "roundsd %Vsd Wsd Ib" : UNKNOWN;
     RCASE(0x0F, DisOpPqQqIbVdqWdqIb(x, p, "palignr"));
+    case 0x20:
+      return Osz(x->op.rde) ? "pinsrb %Vdq Eb Ib" : UNKNOWN;
+    case 0x22:
+      if (Osz(x->op.rde)) {
+        return Rexw(x->op.rde) ? "pinsrq %Vdq Eq Ib"
+                               : "pinsrd %Vdq Ed Ib";
+      } else {
+        return UNKNOWN;
+      }
     RCASE(0xF0, "rorx %Gdqp Edqp Ib");
     case 0x44:  // pclmulqdq
       if (Osz(x->op.rde)) {

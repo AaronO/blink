@@ -288,6 +288,15 @@ static bool OwcJitCanVerifyOp(u64 rde) {
     case 0x0FF:
     case 0x140 ... 0x14F:
     case 0x190 ... 0x19F:
+    case 0x210:
+    case 0x214:
+    case 0x215:
+    case 0x308:
+    case 0x309:
+    case 0x30A:
+    case 0x30B:
+    case 0x320:
+    case 0x322:
       return IsModrmRegister(rde);
     default:
       return false;

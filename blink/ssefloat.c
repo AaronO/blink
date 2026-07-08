@@ -135,6 +135,177 @@ void OpPinsrwVdqEwIb(P) {
   IGNORE_RACES_END();
 }
 
+void OpPinsrbVdqEbIb(P) {
+  if (!Osz(rde)) OpUdImpl(m);
+  IGNORE_RACES_START();
+  Put8(XmmRexrReg(m, rde) + (uimm0 & 15),
+       Read8(GetModrmRegisterBytePointerRead1(A)));
+  IGNORE_RACES_END();
+}
+
+void OpPinsrdqVdqEdqIb(P) {
+  if (!Osz(rde)) OpUdImpl(m);
+  IGNORE_RACES_START();
+  if (Rexw(rde)) {
+    Put64(XmmRexrReg(m, rde) + (uimm0 & 1) * 8,
+          Read64(GetModrmRegisterWordPointerRead8(A)));
+  } else {
+    Put32(XmmRexrReg(m, rde) + (uimm0 & 3) * 4,
+          Read32(GetModrmRegisterWordPointerRead4(A)));
+  }
+  IGNORE_RACES_END();
+}
+
+void OpBlendv(P) {
+  int i;
+  u8 *p, q[16], mask[16];
+  if (!Osz(rde)) OpUdImpl(m);
+  memcpy(q, GetModrmRegisterXmmPointerRead16(A), 16);
+  memcpy(mask, m->xmm[0], 16);
+  p = XmmRexrReg(m, rde);
+  IGNORE_RACES_START();
+  switch (Mopcode(rde)) {
+    case 0x210:
+      for (i = 0; i < 16; ++i) {
+        if (mask[i] & 0x80) p[i] = q[i];
+      }
+      break;
+    case 0x214:
+      for (i = 0; i < 4; ++i) {
+        if (Read32(mask + i * 4) & 0x80000000) {
+          Write32(p + i * 4, Read32(q + i * 4));
+        }
+      }
+      break;
+    case 0x215:
+      for (i = 0; i < 2; ++i) {
+        if (Read64(mask + i * 8) & 0x8000000000000000) {
+          Write64(p + i * 8, Read64(q + i * 8));
+        }
+      }
+      break;
+    default:
+      __builtin_unreachable();
+  }
+  IGNORE_RACES_END();
+}
+
+static int GetSseRoundMode(struct Machine *m, u8 imm) {
+  if (imm & 4) {
+    return (m->mxcsr & kMxcsrRc) >> 13;
+  } else {
+    return imm & 3;
+  }
+}
+
+static double RoundEvenDouble(double x) {
+  double d, y, z;
+  if (!isfinite(x) || fabs(x) >= 0x1p52) return x;
+  y = floor(x);
+  d = x - y;
+  if (d < .5) {
+    z = y;
+  } else if (d > .5) {
+    z = y + 1;
+  } else if (fmod(y, 2)) {
+    z = y + 1;
+  } else {
+    z = y;
+  }
+  return z ? z : copysign(0, x);
+}
+
+static float RoundEvenFloat(float x) {
+  float d, y, z;
+  if (!isfinite(x) || fabsf(x) >= 0x1p23f) return x;
+  y = floorf(x);
+  d = x - y;
+  if (d < .5f) {
+    z = y;
+  } else if (d > .5f) {
+    z = y + 1;
+  } else if (fmodf(y, 2)) {
+    z = y + 1;
+  } else {
+    z = y;
+  }
+  return z ? z : copysignf(0, x);
+}
+
+static double RoundDouble(double x, int rc) {
+  switch (rc) {
+    case 0:
+      return RoundEvenDouble(x);
+    case 1:
+      return floor(x);
+    case 2:
+      return ceil(x);
+    case 3:
+      return trunc(x);
+    default:
+      __builtin_unreachable();
+  }
+}
+
+static float RoundFloat(float x, int rc) {
+  switch (rc) {
+    case 0:
+      return RoundEvenFloat(x);
+    case 1:
+      return floorf(x);
+    case 2:
+      return ceilf(x);
+    case 3:
+      return truncf(x);
+    default:
+      __builtin_unreachable();
+  }
+}
+
+void OpRoundpsd(P) {
+  int i, rc;
+  u8 *p, *q;
+  union FloatPun f;
+  union DoublePun d;
+  if (!Osz(rde)) OpUdImpl(m);
+  rc = GetSseRoundMode(m, uimm0);
+  p = XmmRexrReg(m, rde);
+  IGNORE_RACES_START();
+  switch (Mopcode(rde)) {
+    case 0x308:
+      q = GetModrmRegisterXmmPointerRead16(A);
+      for (i = 0; i < 4; ++i) {
+        f.i = Read32(q + i * 4);
+        f.f = RoundFloat(f.f, rc);
+        Write32(p + i * 4, f.i);
+      }
+      break;
+    case 0x309:
+      q = GetModrmRegisterXmmPointerRead16(A);
+      for (i = 0; i < 2; ++i) {
+        d.i = Read64(q + i * 8);
+        d.f = RoundDouble(d.f, rc);
+        Write64(p + i * 8, d.i);
+      }
+      break;
+    case 0x30A:
+      q = GetModrmRegisterXmmPointerRead4(A);
+      f.i = Read32(q);
+      f.f = RoundFloat(f.f, rc);
+      Write32(p, f.i);
+      break;
+    case 0x30B:
+      q = GetModrmRegisterXmmPointerRead8(A);
+      d.i = Read64(q);
+      d.f = RoundDouble(d.f, rc);
+      Write64(p, d.i);
+      break;
+    default:
+      __builtin_unreachable();
+  }
+  IGNORE_RACES_END();
+}
+
 void OpShuffle(P) {
   i16 q16[4];
   void *kernel;

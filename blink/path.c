@@ -505,6 +505,15 @@ static bool IsPure(u64 rde) {
     case 0x209:  // OpSsePsignw
     case 0x20A:  // OpSsePsignd
     case 0x20B:  // OpSsePmulhrsw
+    case 0x210:  // OpBlendv
+    case 0x214:  // OpBlendv
+    case 0x215:  // OpBlendv
+    case 0x308:  // OpRoundpsd
+    case 0x309:  // OpRoundpsd
+    case 0x30A:  // OpRoundpsd
+    case 0x30B:  // OpRoundpsd
+    case 0x320:  // OpPinsrbVdqEbIb
+    case 0x322:  // OpPinsrdqVdqEdqIb
     case 0x2F6:  // adcx, adox, mulx
     case 0x344:  // pclmulqdq
       return IsModrmRegister(rde);

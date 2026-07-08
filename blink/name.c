@@ -546,12 +546,21 @@ const char *DescribeMopcode(int code) {
     XLAT(0x209, "OpSsePsignw");
     XLAT(0x20A, "OpSsePsignd");
     XLAT(0x20B, "OpSsePmulhrsw");
+    XLAT(0x210, "OpBlendv");
+    XLAT(0x214, "OpBlendv");
+    XLAT(0x215, "OpBlendv");
     XLAT(0x21c, "OpSsePabsb");
     XLAT(0x21d, "OpSsePabsw");
     XLAT(0x21e, "OpSsePabsd");
     XLAT(0x22a, "OpMovntdqaVdqMdq");
     XLAT(0x240, "OpSsePmulld");
+    XLAT(0x308, "OpRoundpsd");
+    XLAT(0x309, "OpRoundpsd");
+    XLAT(0x30a, "OpRoundpsd");
+    XLAT(0x30b, "OpRoundpsd");
     XLAT(0x30f, "OpSsePalignr");
+    XLAT(0x320, "OpPinsrbVdqEbIb");
+    XLAT(0x322, "OpPinsrdqVdqEdqIb");
     XLAT(0x344, "OpSsePclmulqdq");
     default:
       return "UNKNOWN";

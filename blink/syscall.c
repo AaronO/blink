@@ -2975,11 +2975,49 @@ static i64 SysMmap(struct Machine *m, i64 virt, u64 size, int prot, int flags,
 
 static i64 SysMremap(struct Machine *m, i64 old_address, u64 old_size,
                      u64 new_size, int flags, i64 new_address) {
-  // would be nice to have
-  // avoid being noisy in the logs
-  // hope program has fallback for failure
-  LOG_ONCE(MEM_LOGF("mremap() not supported yet"));
-  return enomem();
+  const int MREMAP_MAYMOVE_LINUX = 1;
+  const int MREMAP_FIXED_LINUX = 2;
+  const int MREMAP_DONTUNMAP_LINUX = 4;
+  i64 rc;
+  if ((old_address & 4095) ||
+      ((flags & MREMAP_FIXED_LINUX) && (new_address & 4095))) {
+    return einval();
+  }
+  if (!old_size || !new_size) return einval();
+  if (flags & ~(MREMAP_MAYMOVE_LINUX | MREMAP_FIXED_LINUX |
+                MREMAP_DONTUNMAP_LINUX)) {
+    return einval();
+  }
+  if ((flags & MREMAP_FIXED_LINUX) && !(flags & MREMAP_MAYMOVE_LINUX)) {
+    return einval();
+  }
+  if (!IsValidAddrSize(old_address, old_size) ||
+      !IsValidAddrSize(old_address, new_size)) {
+    return einval();
+  }
+  if ((flags & MREMAP_FIXED_LINUX) &&
+      !IsValidAddrSize(new_address, new_size)) {
+    return einval();
+  }
+  BEGIN_NO_PAGE_FAULTS;
+  LOCK(&m->system->mmap_lock);
+  if (!IsFullyMapped(m->system, old_address, old_size)) {
+    rc = efault();
+  } else if (new_size == old_size) {
+    rc = old_address;
+  } else if (new_size < old_size) {
+    rc = FreeVirtual(m->system, old_address + new_size,
+                     old_size - new_size) != -1
+             ? old_address
+             : -1;
+  } else {
+    LOG_ONCE(MEM_LOGF("mremap() growth not supported yet"));
+    rc = enomem();
+  }
+  unassert(CheckMemoryInvariants(m->system));
+  UNLOCK(&m->system->mmap_lock);
+  END_NO_PAGE_FAULTS;
+  return rc;
 }
 
 static int XlatMsyncFlags(int flags) {
