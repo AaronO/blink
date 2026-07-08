@@ -20,9 +20,15 @@ int OwcSchedFutexWait(struct Machine *, i64, u32, const struct timespec *, int,
                       u32);
 int OwcSchedFutexWake(struct Machine *, i64, u32, u32);
 int OwcSchedFutexRequeue(struct Machine *, i64, u32, u32, i64, u32, bool);
+int OwcSchedEpollWait(struct Machine *, int, i64, i32,
+                      const struct timespec *, int, bool, u64);
+int OwcSchedEventfdRead(struct Machine *, int, i64, u64);
 _Noreturn void OwcSchedSleep(struct Machine *, const struct timespec *, int);
 _Noreturn void OwcSchedThreadExit(struct Machine *, int);
 _Noreturn void OwcSchedExitGroup(struct Machine *, int);
+
+int OwcEpollFinishWait(struct Machine *, int, i64, i32);
+int OwcEventfdFinishRead(struct Machine *, int, i64, u64);
 
 #endif /* OWC_WASM || OWC_COOP_TEST */
 #endif /* BLINK_OWCSCHED_H_ */

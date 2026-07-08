@@ -92,6 +92,10 @@
 #include <emscripten.h>
 #endif
 
+#if defined(OWC_WASM) || defined(OWC_COOP_TEST)
+#define OWC_SYNTH_FDS 1
+#endif
+
 #ifdef __HAIKU__
 #include <OS.h>
 #include <sys/sockio.h>
@@ -101,7 +105,7 @@
 #include <sched.h>
 #endif
 
-#ifdef HAVE_EPOLL_PWAIT1
+#if !defined(OWC_SYNTH_FDS) && defined(HAVE_EPOLL_PWAIT1)
 #include <sys/epoll.h>
 #endif
 
@@ -953,6 +957,712 @@ static int SysFutex(struct Machine *m,  //
   }
 }
 
+#ifdef OWC_SYNTH_FDS
+
+#define OWC_SYNTH_FD_MAX 1048575
+#define OWC_EVENTFD_MAX  (~(u64)1 - 1)
+
+enum OwcSyntheticFdKind {
+  kOwcSyntheticEventfd = 1,
+  kOwcSyntheticEpoll = 2,
+};
+
+struct OwcEventfd {
+  int refs;
+  u64 counter;
+  bool semaphore;
+};
+
+struct OwcEpollEntry {
+  int fd;
+  u32 events;
+  u64 data;
+  struct OwcEpollEntry *next;
+};
+
+struct OwcEpoll {
+  int refs;
+  struct OwcEpollEntry *entries;
+};
+
+struct OwcSyntheticFd {
+  int fildes;
+  int kind;
+  void *object;
+  struct OwcSyntheticFd *next;
+};
+
+static int OwcSyntheticClose(int);
+static ssize_t OwcEventfdReadv(int, const struct iovec *, int);
+static ssize_t OwcEventfdWritev(int, const struct iovec *, int);
+static int OwcEventfdPoll(struct pollfd *, nfds_t, int);
+static ssize_t OwcSyntheticBadReadv(int, const struct iovec *, int);
+static ssize_t OwcSyntheticBadWritev(int, const struct iovec *, int);
+static int OwcEpollPoll(struct pollfd *, nfds_t, int);
+
+static const struct FdCb kFdCbOwcEventfd = {
+    .close = OwcSyntheticClose,
+    .readv = OwcEventfdReadv,
+    .writev = OwcEventfdWritev,
+    .poll = OwcEventfdPoll,
+};
+
+static const struct FdCb kFdCbOwcEpoll = {
+    .close = OwcSyntheticClose,
+    .readv = OwcSyntheticBadReadv,
+    .writev = OwcSyntheticBadWritev,
+    .poll = OwcEpollPoll,
+};
+
+static struct OwcSyntheticFd *g_owc_synthetic_fds;
+
+static bool OwcFdNumberUsedLocked(struct Fds *fds, int fildes) {
+  struct Dll *e;
+  for (e = dll_first(fds->list); e; e = dll_next(fds->list, e)) {
+    if (FD_CONTAINER(e)->fildes == fildes) return true;
+  }
+  return false;
+}
+
+static int OwcAllocSyntheticFdLocked(struct System *s, int min, bool high) {
+  int fd, lim, top;
+  if ((lim = GetFileDescriptorLimit(s)) <= 0) return emfile();
+  if (min < 0) min = 0;
+  if (min >= lim) return emfile();
+  top = MIN(lim - 1, OWC_SYNTH_FD_MAX);
+  if (high) {
+    for (fd = top; fd >= min; --fd) {
+      if (!OwcFdNumberUsedLocked(&s->fds, fd)) return fd;
+    }
+  } else {
+    for (fd = min; fd <= top; ++fd) {
+      if (!OwcFdNumberUsedLocked(&s->fds, fd)) return fd;
+    }
+  }
+  return emfile();
+}
+
+static struct OwcSyntheticFd *OwcFindSyntheticFd(int fildes) {
+  struct OwcSyntheticFd *sfd;
+  for (sfd = g_owc_synthetic_fds; sfd; sfd = sfd->next) {
+    if (sfd->fildes == fildes) return sfd;
+  }
+  return 0;
+}
+
+static bool OwcFdIsSyntheticFd(const struct Fd *fd) {
+  return fd && (fd->cb == &kFdCbOwcEventfd || fd->cb == &kFdCbOwcEpoll);
+}
+
+static bool OwcFdIsEventfdFd(const struct Fd *fd) {
+  return fd && fd->cb == &kFdCbOwcEventfd;
+}
+
+static bool OwcFdIsSynthetic(int fildes) {
+  return OwcFindSyntheticFd(fildes) != 0;
+}
+
+static struct OwcEventfd *OwcGetEventfd(int fildes) {
+  struct OwcSyntheticFd *sfd = OwcFindSyntheticFd(fildes);
+  if (!sfd || sfd->kind != kOwcSyntheticEventfd) return 0;
+  return (struct OwcEventfd *)sfd->object;
+}
+
+static struct OwcEpoll *OwcGetEpoll(int fildes) {
+  struct OwcSyntheticFd *sfd = OwcFindSyntheticFd(fildes);
+  if (!sfd || sfd->kind != kOwcSyntheticEpoll) return 0;
+  return (struct OwcEpoll *)sfd->object;
+}
+
+static void OwcSyntheticIncref(int kind, void *object) {
+  if (kind == kOwcSyntheticEventfd) {
+    ++((struct OwcEventfd *)object)->refs;
+  } else if (kind == kOwcSyntheticEpoll) {
+    ++((struct OwcEpoll *)object)->refs;
+  }
+}
+
+static void OwcFreeEpoll(struct OwcEpoll *ep) {
+  struct OwcEpollEntry *e, *next;
+  for (e = ep->entries; e; e = next) {
+    next = e->next;
+    free(e);
+  }
+  free(ep);
+}
+
+static void OwcSyntheticDecref(int kind, void *object) {
+  if (kind == kOwcSyntheticEventfd) {
+    struct OwcEventfd *efd = (struct OwcEventfd *)object;
+    if (!--efd->refs) free(efd);
+  } else if (kind == kOwcSyntheticEpoll) {
+    struct OwcEpoll *ep = (struct OwcEpoll *)object;
+    if (!--ep->refs) OwcFreeEpoll(ep);
+  }
+}
+
+static int OwcSyntheticClose(int fildes) {
+  struct OwcSyntheticFd **p, *sfd;
+  for (p = &g_owc_synthetic_fds; (sfd = *p); p = &sfd->next) {
+    if (sfd->fildes == fildes) {
+      *p = sfd->next;
+      OwcSyntheticDecref(sfd->kind, sfd->object);
+      free(sfd);
+      return 0;
+    }
+  }
+  return ebadf();
+}
+
+static struct Fd *OwcAddSyntheticFdLocked(struct Machine *m, int fildes,
+                                          int oflags, int kind,
+                                          void *object,
+                                          struct OwcSyntheticFd *sfd) {
+  struct Fd *fd;
+  if ((fd = AddFd(&m->system->fds, fildes, oflags))) {
+    fd->cb = kind == kOwcSyntheticEventfd ? &kFdCbOwcEventfd : &kFdCbOwcEpoll;
+    sfd->fildes = fildes;
+    sfd->kind = kind;
+    sfd->object = object;
+    sfd->next = g_owc_synthetic_fds;
+    g_owc_synthetic_fds = sfd;
+  }
+  return fd;
+}
+
+static int OwcInstallSyntheticFd(struct Machine *m, int oflags, int kind,
+                                 void *object) {
+  int fildes;
+  struct OwcSyntheticFd *sfd;
+  if (!(sfd = (struct OwcSyntheticFd *)calloc(1, sizeof(*sfd)))) {
+    return enomem();
+  }
+  LOCK(&m->system->fds.lock);
+  if ((fildes = OwcAllocSyntheticFdLocked(m->system, 0, true)) != -1) {
+    if (!OwcAddSyntheticFdLocked(m, fildes, oflags, kind, object, sfd)) {
+      fildes = enomem();
+    }
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (fildes == -1) free(sfd);
+  return fildes;
+}
+
+static void OwcCloseSyntheticForReplace(struct Fd *fd) {
+  if (OwcFdIsSyntheticFd(fd)) {
+    OwcSyntheticClose(fd->fildes);
+  }
+}
+
+static int OwcDupSynthetic(struct Machine *m, int fildes, int minfildes,
+                           bool exact, int exactfildes, bool cloexec) {
+  int newfildes, oflags, kind;
+  void *object;
+  struct Fd *fd, *old;
+  struct OwcSyntheticFd *src, *sfd;
+  if (!(sfd = (struct OwcSyntheticFd *)calloc(1, sizeof(*sfd)))) {
+    return enomem();
+  }
+  LOCK(&m->system->fds.lock);
+  if (!(fd = GetFd(&m->system->fds, fildes)) ||
+      !(src = OwcFindSyntheticFd(fildes))) {
+    UNLOCK(&m->system->fds.lock);
+    free(sfd);
+    return -1;
+  }
+  if (exact) {
+    if (exactfildes >= GetFileDescriptorLimit(m->system)) {
+      UNLOCK(&m->system->fds.lock);
+      free(sfd);
+      return ebadf();
+    }
+    newfildes = exactfildes;
+  } else {
+    newfildes = OwcAllocSyntheticFdLocked(m->system, minfildes, false);
+    if (newfildes == -1) {
+      UNLOCK(&m->system->fds.lock);
+      free(sfd);
+      return -1;
+    }
+  }
+  if (newfildes == fildes) {
+    UNLOCK(&m->system->fds.lock);
+    free(sfd);
+    return newfildes;
+  }
+  if ((old = GetFd(&m->system->fds, newfildes))) {
+    dll_remove(&m->system->fds.list, &old->elem);
+    if (OwcFdIsSyntheticFd(old)) {
+      OwcSyntheticClose(old->fildes);
+    } else {
+      VfsClose(old->fildes);
+    }
+    FreeFd(old);
+  }
+  oflags = fd->oflags & ~O_CLOEXEC;
+  if (cloexec) oflags |= O_CLOEXEC;
+  kind = src->kind;
+  object = src->object;
+  OwcSyntheticIncref(kind, object);
+  if (!OwcAddSyntheticFdLocked(m, newfildes, oflags, kind, object, sfd)) {
+    OwcSyntheticDecref(kind, object);
+    newfildes = enomem();
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (newfildes == -1) free(sfd);
+  return newfildes;
+}
+
+static ssize_t OwcSyntheticBadReadv(int fildes, const struct iovec *iov,
+                                    int iovcnt) {
+  (void)fildes;
+  (void)iov;
+  (void)iovcnt;
+  return einval();
+}
+
+static ssize_t OwcSyntheticBadWritev(int fildes, const struct iovec *iov,
+                                     int iovcnt) {
+  (void)fildes;
+  (void)iov;
+  (void)iovcnt;
+  return einval();
+}
+
+static bool OwcIovHasAtLeast(const struct iovec *iov, int iovcnt, size_t size) {
+  int i;
+  size_t got = 0;
+  for (i = 0; i < iovcnt; ++i) {
+    got += iov[i].iov_len;
+    if (got >= size) return true;
+  }
+  return false;
+}
+
+static void OwcCopyToIov(const struct iovec *iov, int iovcnt, const void *data,
+                         size_t size) {
+  int i;
+  size_t n;
+  const char *p = (const char *)data;
+  for (i = 0; size && i < iovcnt; ++i) {
+    n = MIN(size, iov[i].iov_len);
+    memcpy(iov[i].iov_base, p, n);
+    p += n;
+    size -= n;
+  }
+}
+
+static void OwcCopyFromIov(void *data, const struct iovec *iov, int iovcnt,
+                           size_t size) {
+  int i;
+  size_t n;
+  char *p = (char *)data;
+  for (i = 0; size && i < iovcnt; ++i) {
+    n = MIN(size, iov[i].iov_len);
+    memcpy(p, iov[i].iov_base, n);
+    p += n;
+    size -= n;
+  }
+}
+
+static int OwcEventfdReadValue(struct Machine *m, int fildes, i64 addr,
+                               u64 size) {
+  u64 value;
+  u8 buf[8];
+  struct OwcEventfd *efd;
+  if (size < 8) return einval();
+  if (!IsValidMemory(m, addr, 8, PROT_WRITE)) return efault();
+  if (!(efd = OwcGetEventfd(fildes))) return ebadf();
+  if (!efd->counter) return 0;
+  if (efd->semaphore) {
+    value = 1;
+    --efd->counter;
+  } else {
+    value = efd->counter;
+    efd->counter = 0;
+  }
+  Write64(buf, value);
+  if (CopyToUserWrite(m, addr, buf, sizeof(buf)) == -1) return -1;
+  SetWriteAddr(m, addr, sizeof(buf));
+  return 8;
+}
+
+int OwcEventfdFinishRead(struct Machine *m, int fildes, i64 addr, u64 size) {
+  int rc = OwcEventfdReadValue(m, fildes, addr, size);
+  return rc != -1 ? rc : -(XlatErrno(errno) & 0xfff);
+}
+
+static i64 OwcSysEventfdRead(struct Machine *m, int fildes, i64 addr, u64 size,
+                             int oflags) {
+  int rc;
+  if ((rc = OwcEventfdReadValue(m, fildes, addr, size))) return rc;
+  if (oflags & O_NDELAY) return eagain();
+  rc = OwcSchedEventfdRead(m, fildes, addr, size);
+  if (rc == -1 && errno == ENOSYS) return eagain();
+  return rc;
+}
+
+static int OwcEventfdWriteValue(int fildes, u64 value) {
+  struct OwcEventfd *efd;
+  if (value == ~(u64)0) return einval();
+  if (!(efd = OwcGetEventfd(fildes))) return ebadf();
+  if (value > OWC_EVENTFD_MAX - efd->counter) return eagain();
+  efd->counter += value;
+  return 8;
+}
+
+static i64 OwcSysEventfdWrite(struct Machine *m, int fildes, i64 addr,
+                              u64 size) {
+  u64 value;
+  u8 buf[8];
+  int rc;
+  if (size < 8) return einval();
+  if (CopyFromUserRead(m, buf, addr, sizeof(buf)) == -1) return -1;
+  value = Read64(buf);
+  rc = OwcEventfdWriteValue(fildes, value);
+  if (rc != -1) SetReadAddr(m, addr, sizeof(buf));
+  return rc;
+}
+
+static ssize_t OwcEventfdReadv(int fildes, const struct iovec *iov,
+                               int iovcnt) {
+  u64 value;
+  u8 buf[8];
+  struct OwcEventfd *efd;
+  if (!OwcIovHasAtLeast(iov, iovcnt, 8)) return einval();
+  if (!(efd = OwcGetEventfd(fildes))) return ebadf();
+  if (!efd->counter) return eagain();
+  if (efd->semaphore) {
+    value = 1;
+    --efd->counter;
+  } else {
+    value = efd->counter;
+    efd->counter = 0;
+  }
+  Write64(buf, value);
+  OwcCopyToIov(iov, iovcnt, buf, sizeof(buf));
+  return 8;
+}
+
+static ssize_t OwcEventfdWritev(int fildes, const struct iovec *iov,
+                                int iovcnt) {
+  u64 value;
+  u8 buf[8];
+  if (!OwcIovHasAtLeast(iov, iovcnt, 8)) return einval();
+  OwcCopyFromIov(buf, iov, iovcnt, sizeof(buf));
+  value = Read64(buf);
+  return OwcEventfdWriteValue(fildes, value);
+}
+
+static int OwcEventfdPoll(struct pollfd *fds, nfds_t nfds, int timeout) {
+  short revents = 0;
+  struct OwcEventfd *efd;
+  (void)timeout;
+  if (nfds != 1) return einval();
+  if (!(efd = OwcGetEventfd(fds[0].fd))) {
+    fds[0].revents = POLLNVAL;
+    return 1;
+  }
+  if ((fds[0].events & POLLIN) && efd->counter) revents |= POLLIN;
+  if ((fds[0].events & POLLOUT) && efd->counter < OWC_EVENTFD_MAX) {
+    revents |= POLLOUT;
+  }
+  fds[0].revents = revents;
+  return revents ? 1 : 0;
+}
+
+static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
+  int fildes, oflags;
+  struct OwcEventfd *efd;
+  i32 supported = EFD_SEMAPHORE_LINUX | EFD_CLOEXEC_LINUX |
+                  EFD_NONBLOCK_LINUX;
+  if (flags & ~supported) return einval();
+  if (!(efd = (struct OwcEventfd *)calloc(1, sizeof(*efd)))) {
+    return enomem();
+  }
+  efd->refs = 1;
+  efd->counter = initval;
+  efd->semaphore = !!(flags & EFD_SEMAPHORE_LINUX);
+  oflags = O_RDWR;
+  if (flags & EFD_CLOEXEC_LINUX) oflags |= O_CLOEXEC;
+  if (flags & EFD_NONBLOCK_LINUX) oflags |= O_NDELAY;
+  if ((fildes = OwcInstallSyntheticFd(m, oflags, kOwcSyntheticEventfd,
+                                      efd)) == -1) {
+    free(efd);
+  }
+  return fildes;
+}
+
+static i32 SysEventfd(struct Machine *m, u32 initval) {
+  return SysEventfd2(m, initval, 0);
+}
+
+static i32 SysEpollCreate1(struct Machine *m, i32 flags) {
+  int fildes, oflags;
+  struct OwcEpoll *ep;
+  if (flags & ~EPOLL_CLOEXEC_LINUX) return einval();
+  if (!(ep = (struct OwcEpoll *)calloc(1, sizeof(*ep)))) return enomem();
+  ep->refs = 1;
+  oflags = O_RDWR;
+  if (flags & EPOLL_CLOEXEC_LINUX) oflags |= O_CLOEXEC;
+  if ((fildes = OwcInstallSyntheticFd(m, oflags, kOwcSyntheticEpoll, ep)) ==
+      -1) {
+    OwcFreeEpoll(ep);
+  }
+  return fildes;
+}
+
+static i32 SysEpollCreate(struct Machine *m, i32 size) {
+  if (size <= 0) return einval();
+  return SysEpollCreate1(m, 0);
+}
+
+static struct OwcEpollEntry *OwcFindEpollEntry(struct OwcEpoll *ep, int fd,
+                                               struct OwcEpollEntry ***prev) {
+  struct OwcEpollEntry **p, *e;
+  for (p = &ep->entries; (e = *p); p = &e->next) {
+    if (e->fd == fd) {
+      if (prev) *prev = p;
+      return e;
+    }
+  }
+  if (prev) *prev = p;
+  return 0;
+}
+
+static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fildes,
+                       i64 eventaddr) {
+  u32 events = 0;
+  u64 data = 0;
+  struct Fd *fd, *efd;
+  struct OwcEpoll *ep;
+  struct OwcEpollEntry *e, **prev;
+  const struct epoll_event_linux *gepe;
+  LOCK(&m->system->fds.lock);
+  efd = GetFd(&m->system->fds, epfd);
+  fd = GetFd(&m->system->fds, fildes);
+  UNLOCK(&m->system->fds.lock);
+  if (!efd) return ebadf();
+  if (!(ep = OwcGetEpoll(epfd))) return einval();
+  if (!fd) return -1;
+  if (fildes == epfd) return einval();
+  switch (op) {
+    case EPOLL_CTL_DEL_LINUX:
+      break;
+    case EPOLL_CTL_ADD_LINUX:
+    case EPOLL_CTL_MOD_LINUX:
+      if (!(gepe = (const struct epoll_event_linux *)SchlepR(
+                m, eventaddr, sizeof(*gepe)))) {
+        return -1;
+      }
+      events = Read32(gepe->events);
+      data = Read64(gepe->data);
+      break;
+    default:
+      return einval();
+  }
+  e = OwcFindEpollEntry(ep, fildes, &prev);
+  if (op == EPOLL_CTL_ADD_LINUX) {
+    if (e) return eexist();
+    if (!(e = (struct OwcEpollEntry *)calloc(1, sizeof(*e)))) return enomem();
+    e->fd = fildes;
+    e->events = events;
+    e->data = data;
+    e->next = ep->entries;
+    ep->entries = e;
+  } else if (op == EPOLL_CTL_MOD_LINUX) {
+    if (!e) return enoent();
+    e->events = events;
+    e->data = data;
+  } else {
+    if (!e) return enoent();
+    *prev = e->next;
+    free(e);
+  }
+  return 0;
+}
+
+static short OwcEpollToPollEvents(u32 events) {
+  short pevents = 0;
+  if (events & (EPOLLIN_LINUX | EPOLLRDNORM_LINUX | EPOLLRDBAND_LINUX)) {
+    pevents |= POLLIN;
+  }
+  if (events & EPOLLOUT_LINUX) pevents |= POLLOUT;
+  if (events & (EPOLLPRI_LINUX | EPOLLWRBAND_LINUX)) pevents |= POLLPRI;
+  return pevents;
+}
+
+static u32 OwcPollToEpollEvents(u32 wanted, short revents) {
+  u32 events = 0;
+  if (revents & POLLIN) {
+    events |= wanted & (EPOLLIN_LINUX | EPOLLRDNORM_LINUX |
+                        EPOLLRDBAND_LINUX);
+    if (!(events & (EPOLLIN_LINUX | EPOLLRDNORM_LINUX |
+                    EPOLLRDBAND_LINUX))) {
+      events |= EPOLLIN_LINUX;
+    }
+  }
+  if (revents & POLLOUT) {
+    events |= wanted & (EPOLLOUT_LINUX | EPOLLWRNORM_LINUX |
+                        EPOLLWRBAND_LINUX);
+    if (!(events & (EPOLLOUT_LINUX | EPOLLWRNORM_LINUX |
+                    EPOLLWRBAND_LINUX))) {
+      events |= EPOLLOUT_LINUX;
+    }
+  }
+  if (revents & POLLPRI) events |= wanted & EPOLLPRI_LINUX;
+  if (revents & POLLERR) events |= EPOLLERR_LINUX;
+  if (revents & POLLHUP) events |= EPOLLHUP_LINUX;
+  if (revents & POLLNVAL) events |= EPOLLERR_LINUX;
+  return events;
+}
+
+static u32 OwcEpollEntryReady(struct Machine *m, const struct OwcEpollEntry *e) {
+  int rc;
+  struct Fd *fd;
+  struct pollfd pfd;
+  int (*poll_impl)(struct pollfd *, nfds_t, int);
+  (void)m;
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, e->fd))) {
+    unassert(fd->cb);
+    poll_impl = fd->cb->poll;
+  } else {
+    poll_impl = 0;
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (!fd) return EPOLLERR_LINUX | EPOLLHUP_LINUX;
+  if (!poll_impl) return 0;
+  pfd.fd = e->fd;
+  pfd.events = OwcEpollToPollEvents(e->events);
+  pfd.revents = 0;
+  rc = poll_impl(&pfd, 1, 0);
+  if (rc == 1) return OwcPollToEpollEvents(e->events, pfd.revents);
+  if (rc == -1) {
+    if (errno == ENOSYS || errno == EOPNOTSUPP || errno == ENOTSUP) return 0;
+    return EPOLLERR_LINUX;
+  }
+  return 0;
+}
+
+static int OwcEpollCollect(struct Machine *m, int epfd, i64 eventsaddr,
+                           i32 maxevents) {
+  i32 n = 0;
+  u64 eventssize;
+  u32 revents;
+  struct OwcEpoll *ep;
+  struct OwcEpollEntry *e;
+  struct epoll_event_linux gepe;
+  if (maxevents <= 0) return einval();
+  if (ckd_mul(&eventssize, (u64)maxevents,
+              sizeof(struct epoll_event_linux)) ||
+      eventssize > 0x7ffff000) {
+    return einval();
+  }
+  if (!IsValidMemory(m, eventsaddr, eventssize, PROT_WRITE)) return efault();
+  LOCK(&m->system->fds.lock);
+  if (!GetFd(&m->system->fds, epfd)) {
+    UNLOCK(&m->system->fds.lock);
+    return ebadf();
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (!(ep = OwcGetEpoll(epfd))) return einval();
+  for (e = ep->entries; e && n < maxevents; e = e->next) {
+    if ((revents = OwcEpollEntryReady(m, e))) {
+      Write32(gepe.events, revents);
+      Write64(gepe.data, e->data);
+      if (CopyToUserWrite(m, eventsaddr + n * sizeof(gepe), &gepe,
+                          sizeof(gepe)) == -1) {
+        return -1;
+      }
+      ++n;
+    }
+  }
+  return n;
+}
+
+int OwcEpollFinishWait(struct Machine *m, int epfd, i64 eventsaddr,
+                       i32 maxevents) {
+  int rc = OwcEpollCollect(m, epfd, eventsaddr, maxevents);
+  return rc != -1 ? rc : -(XlatErrno(errno) & 0xfff);
+}
+
+static int OwcEpollPoll(struct pollfd *fds, nfds_t nfds, int timeout) {
+  (void)timeout;
+  if (nfds != 1) return einval();
+  fds[0].revents = 0;
+  return 0;
+}
+
+static i32 OwcEpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
+                         i32 maxevents, const struct timespec *deadline,
+                         bool immediate, i64 sigmaskaddr, u64 sigsetsize) {
+  int rc;
+  bool restore = false;
+  u64 oldmask = 0;
+  const struct sigset_linux *sigmaskp = 0;
+  if (sigmaskaddr) {
+    if (sigsetsize != 8) return einval();
+    if (!(sigmaskp = (const struct sigset_linux *)SchlepR(
+              m, sigmaskaddr, sizeof(*sigmaskp)))) {
+      return -1;
+    }
+    oldmask = m->sigmask;
+    m->sigmask = Read64(sigmaskp->sigmask);
+    restore = true;
+    SIG_LOGF("sigmask push %" PRIx64, m->sigmask);
+  }
+  if (CheckInterrupt(m, false)) {
+    rc = -1;
+  } else if ((rc = OwcEpollCollect(m, epfd, eventsaddr, maxevents)) ||
+             immediate) {
+  } else {
+    rc = OwcSchedEpollWait(m, epfd, eventsaddr, maxevents, deadline,
+                           CLOCK_MONOTONIC_LINUX, restore, oldmask);
+  }
+  if (restore) {
+    m->sigmask = oldmask;
+    SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
+  }
+  return rc;
+}
+
+static i32 SysEpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
+                         i32 maxevents, i32 timeout, i64 sigmaskaddr,
+                         u64 sigsetsize) {
+  struct timespec deadline, *deadlinep = 0;
+  bool immediate = false;
+  if (timeout >= 0) {
+    deadline = AddTime(GetMonotonic(), FromMilliseconds(timeout));
+    deadlinep = &deadline;
+    immediate = timeout == 0;
+  }
+  return OwcEpollPwait(m, epfd, eventsaddr, maxevents, deadlinep, immediate,
+                       sigmaskaddr, sigsetsize);
+}
+
+static i32 SysEpollPwait2(struct Machine *m, i32 epfd, i64 eventsaddr,
+                          i32 maxevents, i64 timeoutaddr, i64 sigmaskaddr,
+                          u64 sigsetsize) {
+  struct timespec ts, deadline, *deadlinep = 0;
+  bool immediate = false;
+  if (timeoutaddr) {
+    if (LoadTimespecR(m, timeoutaddr, &ts) == -1) return -1;
+    deadline = AddTime(GetMonotonic(), ts);
+    deadlinep = &deadline;
+    immediate = !ts.tv_sec && !ts.tv_nsec;
+  }
+  return OwcEpollPwait(m, epfd, eventsaddr, maxevents, deadlinep, immediate,
+                       sigmaskaddr, sigsetsize);
+}
+
+static int SysEpollWait(struct Machine *m, i32 epfd, i64 eventsaddr,
+                        i32 maxevents, i32 timeout) {
+  return SysEpollPwait(m, epfd, eventsaddr, maxevents, timeout, 0, 8);
+}
+
+#endif /* OWC_SYNTH_FDS */
+
 static void UnlockRobustFutex(struct Machine *m, u64 futex_addr,
                               bool ispending) {
   int owner;
@@ -1489,6 +2199,11 @@ static int SysDup1(struct Machine *m, i32 fildes) {
   int newfildes;
   struct Fd *fd;
   if (fildes < 0) return ebadf();
+#ifdef OWC_SYNTH_FDS
+  if (OwcFdIsSynthetic(fildes)) {
+    return OwcDupSynthetic(m, fildes, 0, false, 0, false);
+  }
+#endif
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   if ((newfildes = VfsDup(fildes)) != -1) {
     if (newfildes >= lim) {
@@ -1540,10 +2255,17 @@ static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
     UNLOCK(&m->system->fds.lock);
   } else if (newfildes >= GetFileDescriptorLimit(m->system)) {
     return ebadf();
+#ifdef OWC_SYNTH_FDS
+  } else if (OwcFdIsSynthetic(fildes)) {
+    return OwcDupSynthetic(m, fildes, 0, true, newfildes, false);
+#endif
   } else if ((rc = Dup2(m, fildes, newfildes)) != -1) {
     LOCK(&m->system->fds.lock);
     if ((fd = GetFd(&m->system->fds, newfildes))) {
       dll_remove(&m->system->fds.list, &fd->elem);
+#ifdef OWC_SYNTH_FDS
+      OwcCloseSyntheticForReplace(fd);
+#endif
       FreeFd(fd);
     }
     unassert(fd = GetFd(&m->system->fds, fildes));
@@ -1562,6 +2284,12 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
   if (fildes == newfildes) return einval();
   if (flags & ~O_CLOEXEC_LINUX) return einval();
   if (newfildes >= GetFileDescriptorLimit(m->system)) return ebadf();
+#ifdef OWC_SYNTH_FDS
+  if (OwcFdIsSynthetic(fildes)) {
+    return OwcDupSynthetic(m, fildes, 0, true, newfildes,
+                           !!(flags & O_CLOEXEC_LINUX));
+  }
+#endif
 #ifdef HAVE_DUP3
   if ((rc = Dup3(m, fildes, newfildes, XlatOpenFlags(flags))) != -1) {
 #else
@@ -1573,6 +2301,9 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
     LOCK(&m->system->fds.lock);
     if ((fd = GetFd(&m->system->fds, newfildes))) {
       dll_remove(&m->system->fds.list, &fd->elem);
+#ifdef OWC_SYNTH_FDS
+      OwcCloseSyntheticForReplace(fd);
+#endif
       FreeFd(fd);
     }
     unassert(fd = GetFd(&m->system->fds, fildes));
@@ -1589,7 +2320,14 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
 static int SysDupf(struct Machine *m, i32 fildes, i32 minfildes, int cmd) {
   struct Fd *fd;
   int lim, oflags, newfildes;
+  if (minfildes < 0) return einval();
   if (minfildes >= (lim = GetFileDescriptorLimit(m->system))) return emfile();
+#ifdef OWC_SYNTH_FDS
+  if (OwcFdIsSynthetic(fildes)) {
+    return OwcDupSynthetic(m, fildes, minfildes, false, 0,
+                           cmd == F_DUPFD_CLOEXEC);
+  }
+#endif
   if ((newfildes = VfsFcntl(fildes, cmd, minfildes)) != -1) {
     if (newfildes >= lim) {
       VfsClose(newfildes);
@@ -2536,6 +3274,11 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   UNLOCK(&m->system->fds.lock);
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
+#ifdef OWC_SYNTH_FDS
+  if (OwcFdIsEventfdFd(fd)) {
+    return OwcSysEventfdRead(m, fildes, addr, size, oflags);
+  }
+#endif
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
@@ -2568,6 +3311,11 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   UNLOCK(&m->system->fds.lock);
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_RDONLY) return ebadf();
+#ifdef OWC_SYNTH_FDS
+  if (OwcFdIsEventfdFd(fd)) {
+    return OwcSysEventfdWrite(m, fildes, addr, size);
+  }
+#endif
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
@@ -3433,6 +4181,13 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
     rc = UnXlatOpenFlags(fd->oflags);
   } else if (cmd == F_SETFD_LINUX) {
     if (!(arg & ~FD_CLOEXEC_LINUX)) {
+#ifdef OWC_SYNTH_FDS
+      if (OwcFdIsSyntheticFd(fd)) {
+        fd->oflags &= ~O_CLOEXEC;
+        if (arg) fd->oflags |= O_CLOEXEC;
+        rc = 0;
+      } else
+#endif
       if (VfsFcntl(fd->fildes, F_SETFD, arg ? FD_CLOEXEC : 0) != -1) {
         fd->oflags &= ~O_CLOEXEC;
         if (arg) fd->oflags |= O_CLOEXEC;
@@ -3446,6 +4201,16 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
   } else if (cmd == F_SETFL_LINUX) {
     fl = XlatOpenFlags(arg & (O_APPEND_LINUX | O_ASYNC_LINUX | O_DIRECT_LINUX |
                               O_NOATIME_LINUX | O_NDELAY_LINUX));
+    if (fl == -1) {
+      rc = -1;
+    } else
+#ifdef OWC_SYNTH_FDS
+    if (OwcFdIsSyntheticFd(fd)) {
+      fd->oflags &= ~SETFL_FLAGS;
+      fd->oflags |= fl;
+      rc = 0;
+    } else
+#endif
     if (VfsFcntl(fd->fildes, F_SETFL, fl) != -1) {
       fd->oflags &= ~SETFL_FLAGS;
       fd->oflags |= fl;
@@ -5577,7 +6342,7 @@ static int SysPipe(struct Machine *m, i64 pipefds_addr) {
   return SysPipe2(m, pipefds_addr, 0);
 }
 
-#ifdef HAVE_EPOLL_PWAIT1
+#if !defined(OWC_SYNTH_FDS) && defined(HAVE_EPOLL_PWAIT1)
 
 static i32 SysEpollCreate1(struct Machine *m, i32 flags) {
   int lim, fildes, oflags, sysflags;
@@ -5742,7 +6507,7 @@ static int SysEpollWait(struct Machine *m, i32 epfd, i64 eventsaddr,
   return SysEpollPwait(m, epfd, eventsaddr, maxevents, timeout, 0, 8);
 }
 
-#endif /* HAVE_EPOLL_PWAIT1 */
+#endif /* !OWC_SYNTH_FDS && HAVE_EPOLL_PWAIT1 */
 
 void OpSyscall(P) {
   size_t mark;
@@ -5988,14 +6753,18 @@ void OpSyscall(P) {
     SYSCALL(5, 0x147, "preadv2", SysPreadv2, STRACE_PREADV2);
     SYSCALL(5, 0x148, "pwritev2", SysPwritev2, STRACE_PWRITEV2);
     SYSCALL(3, 0x1B4, "close_range", SysCloseRange, STRACE_3);
-#ifdef HAVE_EPOLL_PWAIT1
+#if defined(OWC_SYNTH_FDS) || defined(HAVE_EPOLL_PWAIT1)
     SYSCALL(1, 0x0D5, "epoll_create", SysEpollCreate, STRACE_1);
     SYSCALL(1, 0x123, "epoll_create1", SysEpollCreate1, STRACE_1);
     SYSCALL(4, 0x0E9, "epoll_ctl", SysEpollCtl, STRACE_4);
     SYSCALL(4, 0x0E8, "epoll_wait", SysEpollWait, STRACE_4);
     SYSCALL(6, 0x119, "epoll_pwait", SysEpollPwait, STRACE_6);
     SYSCALL(6, 0x1B9, "epoll_pwait2", SysEpollPwait2, STRACE_6);
-#endif /* HAVE_EPOLL_PWAIT1 */
+#endif /* OWC_SYNTH_FDS || HAVE_EPOLL_PWAIT1 */
+#ifdef OWC_SYNTH_FDS
+    SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
+    SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
+#endif
 #endif /* DISABLE_NONPOSIX */
     case 0x3C:
       SYS_LOGF("%s(%#" PRIx64 ")", "exit", di);

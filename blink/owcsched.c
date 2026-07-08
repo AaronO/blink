@@ -38,6 +38,8 @@ enum OwcTaskState {
   kOwcTaskRunnable,
   kOwcTaskRunning,
   kOwcTaskFutex,
+  kOwcTaskEpoll,
+  kOwcTaskEventfdRead,
   kOwcTaskSleep,
   kOwcTaskExited,
 };
@@ -47,6 +49,14 @@ struct OwcTask {
   enum OwcTaskState state;
   i64 futex_addr;
   u32 futex_bitset;
+  int epfd;
+  i64 epoll_eventsaddr;
+  i32 epoll_maxevents;
+  bool restore_sigmask;
+  u64 old_sigmask;
+  int eventfd;
+  i64 eventfd_readaddr;
+  u64 eventfd_readsize;
   bool has_deadline;
   int clock;
   int wake_rc;
@@ -109,17 +119,42 @@ int OwcSchedAddMachine(struct Machine *m) {
 }
 
 static void OwcSchedMakeRunnable(struct OwcTask *t, int rc) {
+  if (t->restore_sigmask) {
+    t->machine->sigmask = t->old_sigmask;
+  }
   t->state = kOwcTaskRunnable;
   t->has_deadline = false;
   t->futex_addr = 0;
   t->futex_bitset = FUTEX_BITSET_MATCH_ANY_LINUX;
+  t->epfd = -1;
+  t->epoll_eventsaddr = 0;
+  t->epoll_maxevents = 0;
+  t->restore_sigmask = false;
+  t->old_sigmask = 0;
+  t->eventfd = -1;
+  t->eventfd_readaddr = 0;
+  t->eventfd_readsize = 0;
   Put64(t->machine->ax, rc);
 }
 
 static void OwcSchedWakeExpired(void) {
+  int rc;
   struct OwcTask *t;
   for (t = g_owc_sched.tasks; t; t = t->next) {
-    if ((t->state == kOwcTaskFutex || t->state == kOwcTaskSleep) &&
+    if (t->state == kOwcTaskEpoll) {
+      rc = OwcEpollFinishWait(t->machine, t->epfd, t->epoll_eventsaddr,
+                              t->epoll_maxevents);
+      if (rc) {
+        OwcSchedMakeRunnable(t, rc);
+      } else if (t->has_deadline &&
+                 CompareTime(OwcSchedNow(t->clock), t->deadline) >= 0) {
+        OwcSchedMakeRunnable(t, 0);
+      }
+    } else if (t->state == kOwcTaskEventfdRead) {
+      rc = OwcEventfdFinishRead(t->machine, t->eventfd,
+                                t->eventfd_readaddr, t->eventfd_readsize);
+      if (rc) OwcSchedMakeRunnable(t, rc);
+    } else if ((t->state == kOwcTaskFutex || t->state == kOwcTaskSleep) &&
         t->has_deadline &&
         CompareTime(OwcSchedNow(t->clock), t->deadline) >= 0) {
       OwcSchedMakeRunnable(t, t->wake_rc);
@@ -290,6 +325,53 @@ int OwcSchedFutexRequeue(struct Machine *m, i64 uaddr, u32 wake_count,
     }
   }
   return rc;
+}
+
+int OwcSchedEpollWait(struct Machine *m, int epfd, i64 eventsaddr,
+                      i32 maxevents, const struct timespec *deadline, int clock,
+                      bool restore_sigmask, u64 old_sigmask) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  t->state = kOwcTaskEpoll;
+  t->epfd = epfd;
+  t->epoll_eventsaddr = eventsaddr;
+  t->epoll_maxevents = maxevents;
+  t->clock = clock;
+  t->wake_rc = 0;
+  t->restore_sigmask = restore_sigmask;
+  t->old_sigmask = old_sigmask;
+  if (deadline) {
+    if (CompareTime(OwcSchedNow(clock), *deadline) >= 0) {
+      t->state = kOwcTaskRunning;
+      t->restore_sigmask = false;
+      return 0;
+    }
+    t->has_deadline = true;
+    t->deadline = *deadline;
+  } else {
+    t->has_deadline = false;
+  }
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+
+int OwcSchedEventfdRead(struct Machine *m, int fildes, i64 addr, u64 size) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  t->state = kOwcTaskEventfdRead;
+  t->eventfd = fildes;
+  t->eventfd_readaddr = addr;
+  t->eventfd_readsize = size;
+  t->has_deadline = false;
+  t->wake_rc = 0;
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
 }
 
 _Noreturn void OwcSchedSleep(struct Machine *m, const struct timespec *deadline,
