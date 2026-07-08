@@ -35,20 +35,20 @@ One-shot programs, 21 runs each, process-level wall time:
 
 | Program | Mode | p50 wall ms | JIT blocks |
 | --- | ---: | ---: | ---: |
-| `hello` | eager, threshold 1 | 73.9 | 23 |
-| `hello` | default, threshold 50 | 70.7 | 0 |
-| `hello` | JIT off | 72.5 | 0 |
-| `exit42` | eager, threshold 1 | 73.9 | 22 |
-| `exit42` | default, threshold 50 | 71.6 | 0 |
-| `exit42` | JIT off | 72.5 | 0 |
+| `hello` | eager, threshold 1 | 75.4 | 23 |
+| `hello` | default, threshold 50 | 105.6 | 0 |
+| `hello` | JIT off | 121.7 | 0 |
+| `exit42` | eager, threshold 1 | 89.6 | 22 |
+| `exit42` | default, threshold 50 | 77.2 | 0 |
+| `exit42` | JIT off | 86.7 | 0 |
 
 Loop-heavy program, 3 runs each, process-level wall time:
 
 | Program | Mode | p50 wall ms | JIT blocks |
 | --- | ---: | ---: | ---: |
-| `test/owc-jit-hotloop.c` | eager, threshold 1 | 2510.0 | 72 |
-| `test/owc-jit-hotloop.c` | default, threshold 50 | 2475.4 | 1 |
-| `test/owc-jit-hotloop.c` | JIT off | 2733.2 | 0 |
+| `test/owc-jit-hotloop.c` | eager, threshold 1 | 2563.4 | 72 |
+| `test/owc-jit-hotloop.c` | default, threshold 50 | 2484.1 | 1 |
+| `test/owc-jit-hotloop.c` | JIT off | 2763.9 | 0 |
 
 The recommended default is `50`: short-lived binaries compile zero blocks and match
 JIT-off timing, while a hot loop still tiers up and runs at least as fast as eager.
