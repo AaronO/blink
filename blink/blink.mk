@@ -102,8 +102,15 @@ o/$(MODE)/post/blink.wasm: o/$(MODE)/blink/blink
 	@mkdir -p $(@D)
 	cp $< $@
 
+ifeq ($(HOST_SYSTEM), OWC_WASM)
+o/$(MODE)/blink/blink: o/$(MODE)/blink/blink.o o/$(MODE)/blink/blink.a $(BLINK_OWCRT_OBJS)
+	rtlibs=`ZIG_VERBOSE_LINK=1 $(CC) $(LDFLAGS) $(TARGET_ARCH) $^ $(LOADLIBES) $(LDLIBS) -o $@.zigprobe 2>&1 | tr ' ' '\n' | grep '^/.*\.a$$'`; \
+	rm -f $@.zigprobe; \
+	$(WASM_LD) $(WASM_LDFLAGS) $^ $$rtlibs -o $@
+else
 o/$(MODE)/blink/blink: o/$(MODE)/blink/blink.o o/$(MODE)/blink/blink.a $(BLINK_OWCRT_OBJS)
 	$(CC) $(LDFLAGS) $(TARGET_ARCH) $^ $(LOADLIBES) $(LDLIBS) -o $@
+endif
 o/$(MODE)/i486/blink/blink: o/$(MODE)/i486/blink/blink.o o/$(MODE)/i486/blink/blink.a
 	$(VM) o/third_party/gcc/i486/bin/i486-linux-musl-gcc $(LDFLAGS_STATIC) $^ -o $@
 o/$(MODE)/m68k/blink/blink: o/$(MODE)/m68k/blink/blink.o o/$(MODE)/m68k/blink/blink.a
