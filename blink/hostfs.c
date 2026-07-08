@@ -330,6 +330,23 @@ int HostfsCreateInfo(struct HostfsInfo **output) {
   return 0;
 }
 
+#ifdef OWC_WASM
+static int HostfsFstatOrPipe(int fd, struct stat *st) {
+  if (fstat(fd, st) != -1) {
+    return 0;
+  }
+  if (fcntl(fd, F_GETFL) == -1) {
+    return -1;
+  }
+  memset(st, 0, sizeof(*st));
+  st->st_mode = S_IFIFO | 0600;
+  st->st_nlink = 1;
+  st->st_blksize = 4096;
+  st->st_ino = fd;
+  return 0;
+}
+#endif
+
 static ssize_t HostfsGetHostPath(struct VfsInfo *info,
                                  char output[VFS_PATH_MAX]) {
   struct HostfsDevice *hostfsdevice;
@@ -838,7 +855,11 @@ int HostfsFstat(struct VfsInfo *info, struct stat *st) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
+#ifdef OWC_WASM
+  ret = HostfsFstatOrPipe(hostinfo->filefd, st);
+#else
   ret = fstat(hostinfo->filefd, st);
+#endif
   if (ret != -1) {
     st->st_ino =
         HostfsHash(st->st_dev, (const char *)&st->st_ino, sizeof(st->st_ino));
@@ -2369,7 +2390,11 @@ int HostfsWrapFd(int fd, bool dodup, struct VfsInfo **output) {
       return -1;
     }
   }
+#ifdef OWC_WASM
+  if (HostfsFstatOrPipe(fd, &st) == -1) {
+#else
   if (fstat(fd, &st) == -1) {
+#endif
     goto cleananddie;
   }
   if (HostfsCreateInfo(&hostinfo) == -1) {
