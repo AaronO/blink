@@ -21,6 +21,8 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -53,33 +55,197 @@ static long GetSystemPageSize(void) {
 #endif
 }
 
-static void *PortableMmap(void *addr,     //
-                          size_t length,  //
-                          int prot,       //
-                          int flags,      //
-                          int fd,         //
-                          off_t offset) {
-  void *res;
 #ifdef OWC_WASM
-  (void)addr;
-  (void)prot;
+
+#define OWC_MMAP_SLAB_SIZE (64 * 1024 * 1024)
+
+struct OwcMmapSlab {
+  uintptr_t a;
+  uintptr_t b;
+  struct OwcMmapSlab *next;
+};
+
+struct OwcMmapRange {
+  uintptr_t a;
+  uintptr_t b;
+  struct OwcMmapRange *next;
+};
+
+static struct OwcMmapSlab *g_owc_mmap_slabs;
+static struct OwcMmapRange *g_owc_mmap_ranges;
+
+static size_t OwcMmapPageSize(void) {
+  return FLAG_pagesize ? FLAG_pagesize : 4096;
+}
+
+static bool OwcMmapRoundSize(size_t length, size_t *rounded) {
+  size_t pagesize;
   if (!length) {
     errno = EINVAL;
-    return MAP_FAILED;
+    return false;
   }
-  if (posix_memalign(&res, 16, length)) {
+  pagesize = OwcMmapPageSize();
+  if (length > SIZE_MAX - (pagesize - 1)) {
     errno = ENOMEM;
-    return MAP_FAILED;
+    return false;
   }
-  if (fd != -1 && (~flags & MAP_ANONYMOUS_)) {
-    size_t done = 0;
-    while (done < length) {
-      ssize_t got = VfsPread(fd, (char *)res + done, length - done,
-                             offset + done);
-      if (got == -1) {
-        free(res);
-        return MAP_FAILED;
+  *rounded = ROUNDUP(length, pagesize);
+  return true;
+}
+
+static bool OwcMmapRangeEnd(uintptr_t a, size_t length, uintptr_t *b) {
+  if (a > UINTPTR_MAX - length) {
+    errno = ENOMEM;
+    return false;
+  }
+  *b = a + length;
+  return true;
+}
+
+static struct OwcMmapRange *OwcMmapNewRange(uintptr_t a, uintptr_t b) {
+  struct OwcMmapRange *r;
+  if (!(r = (struct OwcMmapRange *)malloc(sizeof(*r)))) {
+    errno = ENOMEM;
+    return 0;
+  }
+  r->a = a;
+  r->b = b;
+  r->next = 0;
+  return r;
+}
+
+static bool OwcMmapRangeOverlaps(uintptr_t a, uintptr_t b) {
+  struct OwcMmapRange *r;
+  for (r = g_owc_mmap_ranges; r; r = r->next) {
+    if (r->b <= a) continue;
+    if (b <= r->a) break;
+    return true;
+  }
+  return false;
+}
+
+static bool OwcMmapRangeInSlab(uintptr_t a, uintptr_t b) {
+  struct OwcMmapSlab *s;
+  for (s = g_owc_mmap_slabs; s; s = s->next) {
+    if (s->a <= a && b <= s->b) return true;
+  }
+  return false;
+}
+
+static void OwcMmapInsertRange(struct OwcMmapRange *r) {
+  struct OwcMmapRange **p;
+  for (p = &g_owc_mmap_ranges; *p && (*p)->a < r->a; p = &(*p)->next) {
+  }
+  unassert(!*p || r->b <= (*p)->a);
+  r->next = *p;
+  *p = r;
+}
+
+static void OwcMmapRemoveRanges(uintptr_t a, uintptr_t b) {
+  struct OwcMmapRange **p;
+  struct OwcMmapRange *r, *tail;
+  p = &g_owc_mmap_ranges;
+  while ((r = *p)) {
+    if (r->b <= a) {
+      p = &r->next;
+      continue;
+    }
+    if (b <= r->a) break;
+    if (r->a < a && b < r->b) {
+      unassert((tail = OwcMmapNewRange(b, r->b)));
+      tail->next = r->next;
+      r->b = a;
+      r->next = tail;
+      break;
+    } else if (r->a < a) {
+      r->b = a;
+      p = &r->next;
+    } else if (b < r->b) {
+      r->a = b;
+      break;
+    } else {
+      *p = r->next;
+      free(r);
+    }
+  }
+}
+
+static void *OwcMmapFindFree(size_t length) {
+  uintptr_t cursor;
+  struct OwcMmapSlab *s;
+  struct OwcMmapRange *r;
+  for (s = g_owc_mmap_slabs; s; s = s->next) {
+    cursor = s->a;
+    for (r = g_owc_mmap_ranges; r; r = r->next) {
+      if (r->b <= s->a) continue;
+      if (r->a >= s->b) break;
+      if (cursor <= r->a && length <= r->a - cursor) {
+        return (void *)cursor;
       }
+      if (cursor < r->b) cursor = r->b;
+    }
+    if (cursor <= s->b && length <= s->b - cursor) {
+      return (void *)cursor;
+    }
+  }
+  return 0;
+}
+
+static int OwcMmapAddSlab(size_t length) {
+  void *mem;
+  size_t size, pagesize;
+  struct OwcMmapSlab **p, *s;
+  pagesize = OwcMmapPageSize();
+  size = MAX(length, OWC_MMAP_SLAB_SIZE);
+  if (size > SIZE_MAX - (pagesize - 1)) {
+    errno = ENOMEM;
+    return -1;
+  }
+  size = ROUNDUP(size, pagesize);
+  if (posix_memalign(&mem, pagesize, size)) {
+    errno = ENOMEM;
+    return -1;
+  }
+  if (!(s = (struct OwcMmapSlab *)malloc(sizeof(*s)))) {
+    free(mem);
+    errno = ENOMEM;
+    return -1;
+  }
+  s->a = (uintptr_t)mem;
+  s->b = s->a + size;
+  s->next = 0;
+  for (p = &g_owc_mmap_slabs; *p && (*p)->a < s->a; p = &(*p)->next) {
+  }
+  s->next = *p;
+  *p = s;
+  return 0;
+}
+
+static void *OwcMmapChooseAddress(void *addr, size_t length) {
+  void *res;
+  uintptr_t a, b;
+  if (addr) {
+    a = (uintptr_t)addr;
+    if (OwcMmapRangeEnd(a, length, &b) && OwcMmapRangeInSlab(a, b) &&
+        !OwcMmapRangeOverlaps(a, b)) {
+      return addr;
+    }
+  }
+  while (!(res = OwcMmapFindFree(length))) {
+    if (OwcMmapAddSlab(length) == -1) return MAP_FAILED;
+  }
+  return res;
+}
+
+static int OwcMmapPopulate(void *res, size_t length, int flags, int fd,
+                           off_t offset) {
+  size_t done;
+  ssize_t got;
+  if (fd != -1 && (~flags & MAP_ANONYMOUS_)) {
+    done = 0;
+    while (done < length) {
+      got = VfsPread(fd, (char *)res + done, length - done, offset + done);
+      if (got == -1) return -1;
       if (!got) break;
       done += got;
     }
@@ -87,7 +253,84 @@ static void *PortableMmap(void *addr,     //
   } else {
     memset(res, 0, length);
   }
+  return 0;
+}
+
+void *OwcMmapArenaMap(void *addr, size_t length, int prot, int flags, int fd,
+                      off_t offset) {
+  void *res;
+  uintptr_t a, b;
+  size_t rounded;
+  struct OwcMmapRange *range;
+  bool fixed, noreplace;
+  (void)prot;
+  if (!OwcMmapRoundSize(length, &rounded)) return MAP_FAILED;
+  noreplace = false;
+#ifdef MAP_FIXED_NOREPLACE
+  noreplace = !!(flags & MAP_FIXED_NOREPLACE);
+#endif
+  fixed = !!(flags & MAP_FIXED) || noreplace;
+  if (fixed) {
+    if (!addr || ((uintptr_t)addr & (OwcMmapPageSize() - 1))) {
+      errno = EINVAL;
+      return MAP_FAILED;
+    }
+    a = (uintptr_t)addr;
+    if (!OwcMmapRangeEnd(a, rounded, &b)) return MAP_FAILED;
+    if (!OwcMmapRangeInSlab(a, b)) {
+      errno = ENOMEM;
+      return MAP_FAILED;
+    }
+    if (noreplace && OwcMmapRangeOverlaps(a, b)) {
+      errno = EEXIST;
+      return MAP_FAILED;
+    }
+    res = addr;
+  } else {
+    if ((res = OwcMmapChooseAddress(addr, rounded)) == MAP_FAILED) {
+      return MAP_FAILED;
+    }
+    a = (uintptr_t)res;
+    if (!OwcMmapRangeEnd(a, rounded, &b)) return MAP_FAILED;
+  }
+  if (!(range = OwcMmapNewRange(a, b))) return MAP_FAILED;
+  if (fixed) OwcMmapRemoveRanges(a, b);
+  OwcMmapInsertRange(range);
+  if (OwcMmapPopulate(res, rounded, flags, fd, offset) == -1) {
+    OwcMmapRemoveRanges(a, b);
+    return MAP_FAILED;
+  }
   return res;
+}
+
+int OwcMmapArenaUnmap(void *addr, size_t length) {
+  uintptr_t a, b;
+  size_t rounded;
+  if (!addr) return 0;
+  if (!OwcMmapRoundSize(length, &rounded)) return -1;
+  a = (uintptr_t)addr;
+  if (!OwcMmapRangeEnd(a, rounded, &b)) return -1;
+  if (!OwcMmapRangeInSlab(a, b)) {
+    free(addr);
+    return 0;
+  }
+  OwcMmapRemoveRanges(a, b);
+  return 0;
+}
+
+#endif
+
+static void *PortableMmap(void *addr,     //
+                          size_t length,  //
+                          int prot,       //
+                          int flags,      //
+                          int fd,         //
+                          off_t offset) {
+#ifndef OWC_WASM
+  void *res;
+#endif
+#ifdef OWC_WASM
+  return OwcMmapArenaMap(addr, length, prot, flags, fd, offset);
 #else
 #ifdef HAVE_MAP_ANONYMOUS
   res = VfsMmap(addr, length, prot, flags, fd, offset);
@@ -225,9 +468,7 @@ void *Mmap(void *addr,     //
 int Munmap(void *addr, size_t length) {
   int rc;
 #ifdef OWC_WASM
-  (void)length;
-  free(addr);
-  rc = 0;
+  rc = OwcMmapArenaUnmap(addr, length);
 #else
   rc = VfsMunmap(addr, length);
 #endif

@@ -57,5 +57,9 @@ int Msync(void *, size_t, int, const char *);
 void *Mmap(void *, size_t, int, int, int, off_t, const char *);
 int Mprotect(void *, size_t, int, const char *);
 void OverridePageSize(long);
+#ifdef OWC_WASM
+void *OwcMmapArenaMap(void *, size_t, int, int, int, off_t);
+int OwcMmapArenaUnmap(void *, size_t);
+#endif
 
 #endif /* BLINK_MAP_H_ */

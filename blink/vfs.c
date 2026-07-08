@@ -34,6 +34,7 @@
 #include "blink/linux.h"
 #include "blink/log.h"
 #include "blink/macros.h"
+#include "blink/map.h"
 #include "blink/procfs.h"
 #include "blink/thread.h"
 #include "blink/tunables.h"
@@ -2446,36 +2447,7 @@ static void VfsMapListFree(struct Dll **tofree) {
 void *VfsMmap(void *addr, size_t len, int prot, int flags, int fd,
               off_t offset) {
 #ifdef OWC_WASM
-  void *ret;
-  size_t done;
-  ssize_t got;
-  (void)addr;
-  (void)prot;
-  (void)flags;
-  if (!len) {
-    errno = EINVAL;
-    return MAP_FAILED;
-  }
-  if (posix_memalign(&ret, 16, len)) {
-    errno = ENOMEM;
-    return MAP_FAILED;
-  }
-  if (fd != -1) {
-    done = 0;
-    while (done < len) {
-      got = VfsPread(fd, (char *)ret + done, len - done, offset + done);
-      if (got == -1) {
-        free(ret);
-        return MAP_FAILED;
-      }
-      if (!got) break;
-      done += got;
-    }
-    if (done < len) memset((char *)ret + done, 0, len - done);
-  } else {
-    memset(ret, 0, len);
-  }
-  return ret;
+  return OwcMmapArenaMap(addr, len, prot, flags, fd, offset);
 #else
   struct VfsInfo *info;
   struct VfsMap *map, *newmap;
@@ -2573,9 +2545,7 @@ cleananddie:
 
 int VfsMunmap(void *addr, size_t len) {
 #ifdef OWC_WASM
-  (void)len;
-  free(addr);
-  return 0;
+  return OwcMmapArenaUnmap(addr, len);
 #else
   struct Dll *e;
   struct VfsMap *map;
