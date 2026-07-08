@@ -5,6 +5,7 @@
 #if defined(HAVE_JIT) && defined(OWC_JIT)
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -45,6 +46,36 @@ static void UnlockJit(struct Jit *jit) {
   if (jit->threaded) {
     UNLOCK(&jit->lock);
   }
+}
+
+static bool EnvFlag(const char *s) {
+  return s && *s && strcmp(s, "0") && strcmp(s, "false") && strcmp(s, "no") &&
+         strcmp(s, "off");
+}
+
+static bool IsOffThreshold(const char *s) {
+  return s && (!strcmp(s, "0") || !strcmp(s, "off") || !strcmp(s, "false") ||
+               !strcmp(s, "disable") || !strcmp(s, "disabled") ||
+               !strcmp(s, "inf") || !strcmp(s, "infinity"));
+}
+
+static unsigned GetOwcJitHotThreshold(void) {
+  char *end;
+  unsigned long x;
+  const char *s;
+  if (EnvFlag(getenv("OWC_JIT_DISABLE"))) return UINT_MAX;
+  if (!(s = getenv("OWC_JIT_HOT_THRESHOLD")) || !*s) {
+    x = OWC_JIT_HOT_THRESHOLD_DEFAULT;
+  } else if (IsOffThreshold(s)) {
+    return UINT_MAX;
+  } else {
+    errno = 0;
+    x = strtoul(s, &end, 0);
+    if (!errno && end != s && !*end && !x) return UINT_MAX;
+    if (errno || end == s || *end) x = OWC_JIT_HOT_THRESHOLD_DEFAULT;
+  }
+  if (!x) return UINT_MAX;
+  return x > UINT_MAX ? UINT_MAX : (unsigned)x;
 }
 
 static void SnapshotMachineState(struct OwcJitMachineState *s,
@@ -318,6 +349,24 @@ static bool GrowHooks(struct Jit *jit) {
   return true;
 }
 
+static struct OwcJitHook *GetOrCreateHookUnlocked(struct Jit *jit, u64 virt) {
+  int slot;
+  struct OwcJitHook *h;
+  if (!virt) return 0;
+  if (jit->hooks.i == jit->hooks.n / 2 && !GrowHooks(jit)) {
+    DisableJit(jit);
+    return 0;
+  }
+  slot = GetHookSlot(jit, virt);
+  h = jit->hooks.p + slot;
+  if (!h->virt) {
+    h->virt = virt;
+    ++jit->hooks.i;
+    STATISTIC(jit_hash_elements = MAX(jit_hash_elements, jit->hooks.i));
+  }
+  return h;
+}
+
 static intptr_t OwcJitHostCompile(const void *desc, int len) {
 #ifdef OWC_JIT_MOCK
   return owc_jit_compile(desc, len);
@@ -369,22 +418,12 @@ static struct JitPage *GetOrCreateJitPage(struct Jit *jit, i64 addr) {
 }
 
 static bool SetHookUnlocked(struct Jit *jit, u64 virt, uintptr_t func,
-                            bool blacklisted, bool verify_safe, unsigned steps) {
-  int slot;
+                            bool blacklisted, bool verify_safe,
+                            unsigned steps) {
   struct JitPage *jp;
   struct OwcJitHook *h;
   if (!virt) return true;
-  if (jit->hooks.i == jit->hooks.n / 2 && !GrowHooks(jit)) {
-    DisableJit(jit);
-    return false;
-  }
-  slot = GetHookSlot(jit, virt);
-  h = jit->hooks.p + slot;
-  if (!h->virt) {
-    h->virt = virt;
-    ++jit->hooks.i;
-    STATISTIC(jit_hash_elements = MAX(jit_hash_elements, jit->hooks.i));
-  }
+  if (!(h = GetOrCreateHookUnlocked(jit, virt))) return false;
   if (h->func && h->func != func) {
     FreeCompiled(h->func);
   }
@@ -435,9 +474,11 @@ int InitJit(struct Jit *jit, uintptr_t opt_staging_function) {
   unsigned n;
   memset(jit, 0, sizeof(*jit));
   jit->staging = (int)(uintptr_t)opt_staging_function;
+  jit->owc_hot_threshold = GetOwcJitHotThreshold();
   jit->hooks.n = n = RoundupTwoPow(kJitInitialHooks);
   unassert(jit->hooks.p = (struct OwcJitHook *)calloc(n, sizeof(*jit->hooks.p)));
   unassert(!pthread_mutex_init(&jit->lock, 0));
+  if (jit->owc_hot_threshold == UINT_MAX) DisableJit(jit);
   JIT_LOGF("initialized owc jit %p", jit);
   return 0;
 }
@@ -479,6 +520,33 @@ int FixJitProtection(struct Jit *jit) {
 
 bool CanJitForImmediateEffect(void) {
   return true;
+}
+
+bool OwcJitShouldStartPath(struct Jit *jit, u64 virt) {
+  bool hot;
+  struct OwcJitHook *h;
+  if (jit->owc_hot_threshold <= 1) {
+    STATISTIC(++owc_jit_hot_path_hits);
+    return true;
+  }
+  if (jit->owc_hot_threshold == UINT_MAX) {
+    STATISTIC(++owc_jit_cold_path_hits);
+    return false;
+  }
+  LockJit(jit);
+  if ((h = GetOrCreateHookUnlocked(jit, virt))) {
+    if (h->hits < jit->owc_hot_threshold) ++h->hits;
+    hot = h->hits >= jit->owc_hot_threshold;
+  } else {
+    hot = false;
+  }
+  UnlockJit(jit);
+  if (hot) {
+    STATISTIC(++owc_jit_hot_path_hits);
+  } else {
+    STATISTIC(++owc_jit_cold_path_hits);
+  }
+  return hot;
 }
 
 struct JitBlock *StartJit(struct Jit *jit, i64 opt_virt) {

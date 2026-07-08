@@ -207,6 +207,7 @@ struct JitBlock {
 struct OwcJitHook {
   u64 virt;
   uintptr_t func;
+  unsigned hits;
   unsigned steps;
   bool verify;
   bool verify_safe;
@@ -231,6 +232,9 @@ struct Jit {
   int staging;
   bool threaded;
   _Atomic(bool) disabled;
+#ifdef OWC_JIT
+  unsigned owc_hot_threshold;
+#endif
   struct JitHooks hooks;
   struct JitEdges edges;
   struct JitEdges redges;

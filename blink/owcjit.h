@@ -8,11 +8,16 @@
 #define OWC_JIT_MAGIC   0x4F4A4954u
 #define OWC_JIT_VERSION 0
 
+#ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
+#define OWC_JIT_HOT_THRESHOLD_DEFAULT 50
+#endif
+
 #ifndef OWC_JIT_VERIFY
 #define OWC_JIT_VERIFY 1
 #endif
 
 struct JitBlock;
+struct Jit;
 struct Machine;
 
 enum OwcJitSig {
@@ -31,6 +36,7 @@ bool OwcJitMockRememberFunction(u32, void *);
 #endif
 
 void OwcJitEnter(struct Machine *, uintptr_t);
+bool OwcJitShouldStartPath(struct Jit *, u64);
 void OwcJitAddIp(struct Machine *, u64);
 void OwcJitAdvanceIp(struct Machine *, u64);
 void OwcJitSkewIp(struct Machine *, u64, u64);

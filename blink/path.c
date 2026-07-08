@@ -561,6 +561,11 @@ bool CreatePath(P) {
     return false;
   }
   if ((pc = GetPc(m))) {
+#ifdef OWC_JIT
+    if (!OwcJitShouldStartPath(&m->system->jit, pc)) {
+      return false;
+    }
+#endif
     if ((m->path.jb = StartJit(&m->system->jit, pc))) {
       JIP_LOGF("starting new path jit_pc:%" PRIxPTR " at pc:%" PRIx64,
                GetJitPc(m->path.jb), pc);
