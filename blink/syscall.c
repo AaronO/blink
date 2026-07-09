@@ -154,7 +154,72 @@ static void OwcSpawnProbeExit(struct Machine *, int);
 #define OWC_CAP_VERSION_1             0x19980330
 #define OWC_CAP_VERSION_2             0x20071026
 #define OWC_CAP_VERSION_3             0x20080522
+#define OWC_CLONE_NEWNS_LINUX         0x00020000
+#define OWC_MEMBARRIER_CMD_QUERY      0
+#define OWC_MEMBARRIER_CMD_GLOBAL     1
+#define OWC_MEMBARRIER_CMD_GLOBAL_EXPEDITED 2
+#define OWC_MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED 4
+#define OWC_MEMBARRIER_CMD_PRIVATE_EXPEDITED 8
+#define OWC_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED 16
+#define OWC_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE 32
+#define OWC_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE 64
+#define OWC_MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ 128
+#define OWC_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ 256
+#define OWC_MEMBARRIER_SUPPORTED_MASK \
+  (OWC_MEMBARRIER_CMD_GLOBAL | OWC_MEMBARRIER_CMD_GLOBAL_EXPEDITED | \
+   OWC_MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED | \
+   OWC_MEMBARRIER_CMD_PRIVATE_EXPEDITED | \
+   OWC_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED)
 #endif
+
+#define STATX_TYPE_LINUX        0x00000001u
+#define STATX_MODE_LINUX        0x00000002u
+#define STATX_NLINK_LINUX       0x00000004u
+#define STATX_UID_LINUX         0x00000008u
+#define STATX_GID_LINUX         0x00000010u
+#define STATX_ATIME_LINUX       0x00000020u
+#define STATX_MTIME_LINUX       0x00000040u
+#define STATX_CTIME_LINUX       0x00000080u
+#define STATX_INO_LINUX         0x00000100u
+#define STATX_SIZE_LINUX        0x00000200u
+#define STATX_BLOCKS_LINUX      0x00000400u
+#define STATX_BASIC_STATS_LINUX 0x000007ffu
+#define STATX_RESERVED_LINUX    0x80000000u
+
+struct statx_timestamp_linux {
+  u8 sec[8];
+  u8 nsec[4];
+  u8 reserved[4];
+};
+
+struct statx_linux {
+  u8 mask[4];
+  u8 blksize[4];
+  u8 attributes[8];
+  u8 nlink[4];
+  u8 uid[4];
+  u8 gid[4];
+  u8 mode[2];
+  u8 spare0[2];
+  u8 ino[8];
+  u8 size[8];
+  u8 blocks[8];
+  u8 attributes_mask[8];
+  struct statx_timestamp_linux atime;
+  struct statx_timestamp_linux btime;
+  struct statx_timestamp_linux ctime;
+  struct statx_timestamp_linux mtime;
+  u8 rdev_major[4];
+  u8 rdev_minor[4];
+  u8 dev_major[4];
+  u8 dev_minor[4];
+  u8 mnt_id[8];
+  u8 dio_mem_align[4];
+  u8 dio_offset_align[4];
+  u8 spare3[96];
+};
+
+_Static_assert(sizeof(struct statx_linux) == 256, "statx abi");
 
 // delegate to work around function pointer errors, b/c
 // old musl toolchains using `int ioctl(int, int, ...)`
@@ -3516,6 +3581,15 @@ static int SysSchedSetaffinity(struct Machine *m,  //
                                u64 cpusetsize,     //
                                i64 maskaddr) {
   if (ValidateAffinityPid(m, pid) == -1) return -1;
+#ifdef OWC_WASM
+  u8 first;
+  if (!cpusetsize) return einval();
+  if (cpusetsize > INT64_MAX) return einval();
+  if (!IsValidMemory(m, maskaddr, cpusetsize, PROT_READ)) return -1;
+  if (CopyFromUserRead(m, &first, maskaddr, 1) == -1) return -1;
+  if (!(first & 1)) return einval();
+  return 0;
+#else
 #ifdef HAVE_SCHED_GETAFFINITY
   u8 *mask;
   size_t i, n;
@@ -3534,6 +3608,7 @@ static int SysSchedSetaffinity(struct Machine *m,  //
 #else
   return 0;  // do nothing
 #endif
+#endif
 }
 
 static int SysSchedGetaffinity(struct Machine *m,  //
@@ -3541,6 +3616,14 @@ static int SysSchedGetaffinity(struct Machine *m,  //
                                u64 cpusetsize,     //
                                i64 maskaddr) {
   if (ValidateAffinityPid(m, pid) == -1) return -1;
+#ifdef OWC_WASM
+  u8 mask[8];
+  if (cpusetsize < sizeof(mask)) return einval();
+  memset(mask, 0, sizeof(mask));
+  mask[0] = 1;
+  if (CopyToUserWrite(m, maskaddr, mask, sizeof(mask)) == -1) return -1;
+  return sizeof(mask);
+#else
 #ifdef HAVE_SCHED_GETAFFINITY
   int rc;
   u8 *mask;
@@ -3574,6 +3657,7 @@ static int SysSchedGetaffinity(struct Machine *m,  //
   }
   if (CopyToUserWrite(m, maskaddr, mask, rc) == -1) rc = -1;
   return rc;
+#endif
 #endif
 }
 
@@ -3990,6 +4074,96 @@ static int SysMsync(struct Machine *m, i64 virt, u64 size, int flags) {
   if (size > NUMERIC_MAX(size_t)) return eoverflow();
   if ((flags = XlatMsyncFlags(flags)) == -1) return -1;
   return SyncVirtual(m->system, virt, size, flags);
+}
+
+static int CheckMlockRange(struct Machine *m, i64 addr, u64 len) {
+  i64 end, start, size;
+  if (!len) return 0;
+  if (len > INT64_MAX) return enomem();
+  if (ckd_add(&end, addr, (i64)len)) return enomem();
+  start = ROUNDDOWN(addr, 4096);
+  if (end > INT64_MAX - 4095) return enomem();
+  end = ROUNDUP(end, 4096);
+  size = end - start;
+  if (!IsValidAddrSize(start, size)) return enomem();
+  if (!IsFullyMapped(m->system, start, size)) return enomem();
+  return 0;
+}
+
+static int SysMlock(struct Machine *m, i64 addr, u64 len) {
+#ifdef OWC_WASM
+  return CheckMlockRange(m, addr, len);
+#else
+  (void)m;
+  (void)addr;
+  (void)len;
+  return enosys();
+#endif
+}
+
+static int SysMlock2(struct Machine *m, i64 addr, u64 len, u32 flags) {
+#ifdef OWC_WASM
+  if (flags & ~1u) return einval();
+  return CheckMlockRange(m, addr, len);
+#else
+  (void)m;
+  (void)addr;
+  (void)len;
+  (void)flags;
+  return enosys();
+#endif
+}
+
+static int SysMunlock(struct Machine *m, i64 addr, u64 len) {
+  return SysMlock(m, addr, len);
+}
+
+static int SysMlockall(struct Machine *m, i32 flags) {
+#ifdef OWC_WASM
+  (void)m;
+  if (!flags || (flags & ~7)) return einval();
+  return 0;
+#else
+  (void)m;
+  (void)flags;
+  return enosys();
+#endif
+}
+
+static int SysMunlockall(struct Machine *m) {
+#ifdef OWC_WASM
+  (void)m;
+  return 0;
+#else
+  (void)m;
+  return enosys();
+#endif
+}
+
+static int SysMembarrier(struct Machine *m, i32 cmd, u32 flags, i32 cpu_id) {
+  (void)m;
+  (void)cpu_id;
+#ifdef OWC_WASM
+  if (flags) return einval();
+  switch (cmd) {
+    case OWC_MEMBARRIER_CMD_QUERY:
+      return OWC_MEMBARRIER_SUPPORTED_MASK;
+    case OWC_MEMBARRIER_CMD_GLOBAL:
+    case OWC_MEMBARRIER_CMD_GLOBAL_EXPEDITED:
+    case OWC_MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED:
+    case OWC_MEMBARRIER_CMD_PRIVATE_EXPEDITED:
+    case OWC_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED:
+    case OWC_MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE:
+    case OWC_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:
+    case OWC_MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ:
+    case OWC_MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ:
+      return 0;
+    default:
+      return einval();
+  }
+#else
+  return enosys();
+#endif
 }
 
 #ifdef OWC_WASM
@@ -5803,7 +5977,108 @@ static int SysSetTidAddress(struct Machine *m, i64 ctid) {
 
 static int SysFadvise(struct Machine *m, u32 fd, u64 offset, u64 len,
                       i32 advice) {
+  struct Fd *f;
+  (void)m;
+  if (offset > INT64_MAX || len > INT64_MAX) return einval();
+  if (advice < 0 || advice > 5) return einval();
+  if (!(f = GetAndLockFd(m, fd))) return -1;
+  UnlockFd(f);
   return 0;
+}
+
+static int CheckSyncable(int);
+
+static int SysSyncFileRange(struct Machine *m, i32 fildes, i64 offset,
+                            i64 nbytes, u32 flags) {
+  struct Fd *fd;
+  if (offset < 0 || nbytes < 0) return einval();
+  if (flags & ~7u) return einval();
+  if (!(fd = GetAndLockFd(m, fildes))) return -1;
+  fildes = fd->fildes;
+  UnlockFd(fd);
+  if (CheckSyncable(fildes) == -1) return -1;
+  return 0;
+}
+
+static int SysSyncfs(struct Machine *m, i32 fildes) {
+  struct Fd *fd;
+  if (!(fd = GetAndLockFd(m, fildes))) return -1;
+  UnlockFd(fd);
+#ifdef OWC_WASM
+  return 0;
+#else
+  return enosys();
+#endif
+}
+
+static int SysFallocate(struct Machine *m, i32 fildes, i32 mode, i64 offset,
+                        i64 len) {
+  i64 end;
+  int hostfd;
+  struct stat st;
+  if (offset < 0 || len <= 0) return einval();
+  if (ckd_add(&end, offset, len)) return eoverflow();
+  if ((hostfd = CheckFdAccess(m, fildes, true, EBADF)) == -1) return -1;
+  if (mode) return eopnotsupp();
+  if (VfsFstat(hostfd, &st) == -1) return -1;
+  if (end > st.st_size) return VfsFtruncate(hostfd, end);
+  return 0;
+}
+
+static i64 SysCopyFileRange(struct Machine *m, i32 infd, i64 offinaddr,
+                            i32 outfd, i64 offoutaddr, u64 len, u32 flags) {
+  i64 offin, offout;
+  u8 *offinp, *offoutp;
+  u8 *buf;
+  u64 copied;
+  size_t chunk;
+  ssize_t got, wrote, done;
+  int hostinfd, hostoutfd;
+  if (flags) return einval();
+  if ((hostinfd = CheckFdAccess(m, infd, false, EBADF)) == -1) return -1;
+  if ((hostoutfd = CheckFdAccess(m, outfd, true, EBADF)) == -1) return -1;
+  offinp = 0;
+  offoutp = 0;
+  offin = 0;
+  offout = 0;
+  if (offinaddr) {
+    if (!(offinp = (u8 *)SchlepRW(m, offinaddr, 8))) return -1;
+    offin = Read64(offinp);
+    if (offin < 0) return einval();
+  }
+  if (offoutaddr) {
+    if (!(offoutp = (u8 *)SchlepRW(m, offoutaddr, 8))) return -1;
+    offout = Read64(offoutp);
+    if (offout < 0) return einval();
+  }
+  if (!(buf = (u8 *)AddToFreeList(m, malloc(16384)))) return -1;
+  for (copied = 0; copied < len;) {
+    chunk = MIN(len - copied, 16384);
+    if (offinp) {
+      got = VfsPread(hostinfd, buf, chunk, offin + copied);
+    } else {
+      got = VfsRead(hostinfd, buf, chunk);
+    }
+    if (got == -1) goto OnFailure;
+    if (!got) break;
+    for (done = 0; done < got; done += wrote) {
+      if (offoutp) {
+        wrote = VfsPwrite(hostoutfd, buf + done, got - done, offout + copied);
+      } else {
+        wrote = VfsWrite(hostoutfd, buf + done, got - done);
+      }
+      if (wrote == -1) goto OnFailure;
+      if (!wrote) break;
+      copied += wrote;
+      if (offinp) Write64(offinp, offin + copied);
+      if (offoutp) Write64(offoutp, offout + copied);
+    }
+    if (done < got) break;
+  }
+  return copied;
+OnFailure:
+  if (copied) return copied;
+  return -1;
 }
 
 static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
@@ -5937,6 +6212,93 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
   return rc;
 }
 
+static u32 LinuxDevMajor(u64 dev) {
+  return ((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfff);
+}
+
+static u32 LinuxDevMinor(u64 dev) {
+  return (dev & 0xff) | ((dev >> 12) & ~0xff);
+}
+
+static void XlatStatxTimestamp(struct statx_timestamp_linux *dst,
+                               const struct timespec *src) {
+  Write64(dst->sec, src->tv_sec);
+  Write32(dst->nsec, src->tv_nsec);
+  Write32(dst->reserved, 0);
+}
+
+static void XlatStatToStatxLinux(struct statx_linux *dst,
+                                 const struct stat *src) {
+  memset(dst, 0, sizeof(*dst));
+  Write32(dst->mask, STATX_BASIC_STATS_LINUX);
+  Write32(dst->blksize, src->st_blksize);
+  Write32(dst->nlink, src->st_nlink);
+  Write32(dst->uid, src->st_uid);
+  Write32(dst->gid, src->st_gid);
+  Write16(dst->mode, src->st_mode);
+  Write64(dst->ino, src->st_ino);
+  Write64(dst->size, src->st_size);
+  Write64(dst->blocks, src->st_blocks);
+  XlatStatxTimestamp(&dst->atime, &src->st_atim);
+  XlatStatxTimestamp(&dst->ctime, &src->st_ctim);
+  XlatStatxTimestamp(&dst->mtime, &src->st_mtim);
+  Write32(dst->rdev_major, LinuxDevMajor(src->st_rdev));
+  Write32(dst->rdev_minor, LinuxDevMinor(src->st_rdev));
+  Write32(dst->dev_major, LinuxDevMajor(src->st_dev));
+  Write32(dst->dev_minor, LinuxDevMinor(src->st_dev));
+}
+
+static int XlatStatxFlags(int x) {
+  int res = 0;
+  if (x & AT_SYMLINK_NOFOLLOW_LINUX) {
+    res |= AT_SYMLINK_NOFOLLOW;
+    x &= ~AT_SYMLINK_NOFOLLOW_LINUX;
+  }
+  if (x & AT_NO_AUTOMOUNT_LINUX) {
+    x &= ~AT_NO_AUTOMOUNT_LINUX;
+  }
+  if (x & 0x6000) {
+    x &= ~0x6000;
+  }
+  if (x) {
+    LOGF("%s() flags %#x not supported", "statx", x);
+    return -1;
+  }
+  return res;
+}
+
+static int SysStatx(struct Machine *m, i32 dirfd, i64 pathaddr, i32 flags,
+                    u32 mask, i64 stxaddr) {
+  int rc, statflags;
+  struct stat st;
+  const char *path;
+  struct statx_linux gstx;
+  if (mask & STATX_RESERVED_LINUX) return einval();
+  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (flags & AT_EMPTY_PATH_LINUX) {
+    flags &= ~AT_EMPTY_PATH_LINUX;
+    if (!*path) {
+      if ((statflags = XlatStatxFlags(flags)) == -1) return -1;
+      if (dirfd == AT_FDCWD_LINUX) {
+        rc = VfsStat(AT_FDCWD, ".", &st, statflags);
+      } else {
+        rc = VfsFstat(dirfd, &st);
+      }
+      if (rc != -1) {
+        XlatStatToStatxLinux(&gstx, &st);
+        if (CopyToUserWrite(m, stxaddr, &gstx, sizeof(gstx)) == -1) rc = -1;
+      }
+      return rc;
+    }
+  }
+  if ((statflags = XlatStatxFlags(flags)) == -1) return -1;
+  if ((rc = VfsStat(GetDirFildes(dirfd), path, &st, statflags)) != -1) {
+    XlatStatToStatxLinux(&gstx, &st);
+    if (CopyToUserWrite(m, stxaddr, &gstx, sizeof(gstx)) == -1) rc = -1;
+  }
+  return rc;
+}
+
 static int XlatFchownatFlags(int x) {
   int res = 0;
   if (x & AT_SYMLINK_FOLLOW_LINUX) {
@@ -6010,6 +6372,65 @@ static int SysMount(struct Machine *m, i64 source, i64 target, i64 fstype,
   // No xlat, the VFS system will handle raw Linux options.
   return VfsMount(LoadStr(m, source), LoadStr(m, target), LoadStr(m, fstype),
                   mountflags, (void *)(uintptr_t)data);
+}
+#endif
+
+#ifdef OWC_WASM
+static bool OwcNamespaceFlagSupported(u64 flag) {
+  switch (flag) {
+    case OWC_CLONE_NEWNS_LINUX:
+    case CLONE_NEWPID_LINUX:
+    case CLONE_NEWNET_LINUX:
+    case CLONE_NEWUTS_LINUX:
+    case CLONE_NEWUSER_LINUX:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int OwcNamespaceFlagsValid(u64 flags) {
+  u64 bit;
+  while (flags) {
+    bit = flags & -flags;
+    if (!OwcNamespaceFlagSupported(bit)) return einval();
+    flags &= ~bit;
+  }
+  return 0;
+}
+
+static int SysUnshare(struct Machine *m, u64 flags) {
+  (void)m;
+  if (OwcNamespaceFlagsValid(flags) == -1) return -1;
+  return 0;
+}
+
+static int SysSetns(struct Machine *m, i32 fildes, i32 nstype) {
+  struct Fd *fd;
+  if (nstype && !OwcNamespaceFlagSupported(nstype)) return einval();
+  if (!(fd = GetAndLockFd(m, fildes))) return -1;
+  UnlockFd(fd);
+  return 0;
+}
+
+static int OwcStatDirectoryPath(struct Machine *m, i64 pathaddr) {
+  struct stat st;
+  const char *path;
+  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (VfsStat(AT_FDCWD, path, &st, 0) == -1) return -1;
+  if (!S_ISDIR(st.st_mode)) return enotdir();
+  return 0;
+}
+
+static int SysPivotRoot(struct Machine *m, i64 newroot, i64 putold) {
+  if (OwcStatDirectoryPath(m, newroot) == -1) return -1;
+  if (OwcStatDirectoryPath(m, putold) == -1) return -1;
+  return 0;
+}
+
+static int SysUmount2(struct Machine *m, i64 target, i32 flags) {
+  if (flags & ~0xf) return einval();
+  return OwcStatDirectoryPath(m, target);
 }
 #endif
 
@@ -9087,9 +9508,19 @@ void OpSyscall(P) {
     SYSCALL(2, 0x082, "rt_sigsuspend", SysSigsuspend, STRACE_SIGSUSPEND);
     SYSCALL(2, 0x083, "sigaltstack", SysSigaltstack, STRACE_2);
     SYSCALL(3, 0x085, "mknod", SysMknod, STRACE_3);
+    SYSCALL(2, 0x095, "mlock", SysMlock, STRACE_2);
+    SYSCALL(2, 0x096, "munlock", SysMunlock, STRACE_2);
+    SYSCALL(1, 0x097, "mlockall", SysMlockall, STRACE_1);
+    SYSCALL(0, 0x098, "munlockall", SysMunlockall, STRACE_0);
+#ifdef OWC_WASM
+    SYSCALL(2, 0x09B, "pivot_root", SysPivotRoot, STRACE_2);
+#endif
     SYSCALL(2, 0x09E, "arch_prctl", SysArchPrctl, STRACE_2);
     SYSCALL(2, 0x0A0, "setrlimit", SysSetrlimit, STRACE_SETRLIMIT);
     SYSCALL(0, 0x0A2, "sync", SysSync, STRACE_SYNC);
+#ifdef OWC_WASM
+    SYSCALL(2, 0x0A6, "umount2", SysUmount2, STRACE_2);
+#endif
     SYSCALL(3, 0x0D9, "getdents", SysGetdents, STRACE_3);
     SYSCALL(1, 0x0DA, "set_tid_address", SysSetTidAddress, STRACE_1);
     SYSCALL(4, 0x0DD, "fadvise", SysFadvise, STRACE_4);
@@ -9111,6 +9542,15 @@ void OpSyscall(P) {
     SYSCALL(3, 0x10A, "symlinkat", SysSymlinkat, STRACE_SYMLINKAT);
     SYSCALL(4, 0x10B, "readlinkat", SysReadlinkat, STRACE_READLINKAT);
     SYSCALL(3, 0x10C, "fchmodat", SysFchmodat, STRACE_FCHMODAT);
+    SYSCALL(4, 0x115, "sync_file_range", SysSyncFileRange, STRACE_4);
+#ifdef OWC_WASM
+    SYSCALL(1, 0x110, "unshare", SysUnshare, STRACE_1);
+#endif
+    SYSCALL(4, 0x11D, "fallocate", SysFallocate, STRACE_4);
+    SYSCALL(1, 0x132, "syncfs", SysSyncfs, STRACE_1);
+#ifdef OWC_WASM
+    SYSCALL(2, 0x134, "setns", SysSetns, STRACE_2);
+#endif
 #ifndef DISABLE_SOCKETS
     SYSCALL(3, 0x029, "socket", SysSocket, STRACE_SOCKET);
     SYSCALL(3, 0x02A, "connect", SysConnect, STRACE_CONNECT);
@@ -9196,8 +9636,12 @@ void OpSyscall(P) {
     SYSCALL(5, 0x10F, "ppoll", SysPpoll, STRACE_5);
     SYSCALL(5, 0x13C, "renameat2", SysRenameat2, STRACE_RENAMEAT2);
     SYSCALL(3, 0x13E, "getrandom", SysGetrandom, STRACE_GETRANDOM);
+    SYSCALL(3, 0x144, "membarrier", SysMembarrier, STRACE_3);
+    SYSCALL(3, 0x145, "mlock2", SysMlock2, STRACE_3);
+    SYSCALL(6, 0x146, "copy_file_range", SysCopyFileRange, STRACE_6);
     SYSCALL(5, 0x147, "preadv2", SysPreadv2, STRACE_PREADV2);
     SYSCALL(5, 0x148, "pwritev2", SysPwritev2, STRACE_PWRITEV2);
+    SYSCALL(5, 0x14C, "statx", SysStatx, STRACE_5);
     SYSCALL(3, 0x1B4, "close_range", SysCloseRange, STRACE_3);
 #if defined(OWC_SYNTH_FDS) || defined(HAVE_EPOLL_PWAIT1)
     SYSCALL(1, 0x0D5, "epoll_create", SysEpollCreate, STRACE_1);
@@ -9231,8 +9675,6 @@ void OpSyscall(P) {
       SigRestore(m);
       m->interrupted = true;  // preevnt ax clobber
       break;
-    case 0x146:
-      // avoid noisy copy_file_range() feature check in cosmo
     case 0x1BC:
       // avoid noisy landlock_create_ruleset() feature check in cosmo
     case 0x500:

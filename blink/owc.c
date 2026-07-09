@@ -18,6 +18,7 @@
 static pid_t g_owc_sid;
 static pid_t g_owc_pgrp;
 static pid_t g_owc_tty_pgrp;
+static mode_t g_owc_umask;
 static bool g_owc_tty_termios_init;
 static struct termios g_owc_tty_termios;
 
@@ -296,6 +297,7 @@ int OwcFstat(int fd, struct stat *st) {
 int OwcOpen(const char *path, int flags, int mode) {
   char pathbuf[PATH_MAX];
   const char *hostpath = OwcDevfsPath(path, pathbuf);
+  if (flags & O_CREAT) mode &= ~g_owc_umask;
   return OwcReturn(OwcImportOpen(hostpath, OwcLen(hostpath), flags, mode));
 }
 
@@ -332,6 +334,7 @@ int OwcFtruncate(int fd, off_t len) {
 }
 
 int OwcMkdir(const char *path, mode_t mode) {
+  mode &= ~g_owc_umask;
   return OwcReturn(OwcImportMkdir(path, OwcLen(path), mode));
 }
 
@@ -1067,8 +1070,9 @@ unsigned alarm(unsigned seconds) {
 }
 
 mode_t umask(mode_t mask) {
-  (void)mask;
-  return 0;
+  mode_t prev = g_owc_umask;
+  g_owc_umask = mask & 0777;
+  return prev;
 }
 
 int setuid(uid_t uid) {
