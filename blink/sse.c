@@ -1531,6 +1531,14 @@ static void OpPsb(P, void MmxKernel(u8[8], unsigned),
 }
 
 static void OpAvxPsb(P, void SseKernel(u8[16], unsigned)) {
+  // This handles the VEX shift-by-immediate group forms (0F 71/72/73,
+  // e.g. VPSRLD/VPSLLD/VPSRLDQ/VPSLLDQ/...). ModRM.reg is NOT a register
+  // operand here -- it's the fixed /2,/3,/4,/6,/7 opcode-extension digit
+  // that selects the shift kernel (already dispatched by the caller).
+  // Per the Intel SDM (Op/En "VMI"), the actual operands are: destination
+  // = VEX.vvvv, source = ModRM.rm, count = imm8. Writing to RexrReg(rde)
+  // (derived from ModRM.reg) would target a bogus register picked out by
+  // the opcode-extension bits instead of the true VEX.vvvv destination.
   u8 x[32];
   unsigned i, n;
   n = Ymm(rde) ? 32 : 16;
@@ -1538,7 +1546,7 @@ static void OpAvxPsb(P, void SseKernel(u8[16], unsigned)) {
   for (i = 0; i < n; i += 16) {
     SseKernel(x + i, uimm0);
   }
-  PutAvxReg(m, RexrReg(rde), Ymm(rde), x);
+  PutAvxReg(m, Vreg(rde), Ymm(rde), x);
 }
 
 optimizesize void Op171(P) {
@@ -1633,7 +1641,22 @@ optimizesize void Op173(P) {
 }
 
 void OpSsePalignr(P) {
-  if (Osz(rde)) {
+  if (rde & RDE_VEX) {
+    // VPALIGNR is non-destructive 3-operand: src1 comes from VEX.vvvv (NOT
+    // the destination register, unlike legacy 2-operand PALIGNR), and the
+    // 256-bit YMM form operates on each 128-bit lane independently using
+    // the same imm8 (Intel SDM: VPALIGNR-VEX.256 pseudocode processes
+    // SRC1[127:0]/SRC2[127:0] and SRC1[255:128]/SRC2[255:128] separately).
+    u8 x[32], y[32];
+    unsigned i, n;
+    n = Ymm(rde) ? 32 : 16;
+    GetAvxReg(m, Vreg(rde), Ymm(rde), x);
+    GetAvxRm(A, y);
+    for (i = 0; i < n; i += 16) {
+      SsePalignr(x + i, y + i, uimm0);
+    }
+    PutAvxReg(m, RexrReg(rde), Ymm(rde), x);
+  } else if (Osz(rde)) {
     SsePalignr(XmmRexrReg(m, rde), GetModrmRegisterXmmPointerRead16(A), uimm0);
   } else {
 #ifndef DISABLE_MMX
