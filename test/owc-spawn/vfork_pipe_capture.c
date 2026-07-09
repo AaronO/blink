@@ -86,6 +86,7 @@ int main(int argc, char *argv[]) {
   close(pfd[1]);
   char buf[256];
   ssize_t n = read(pfd[0], buf, sizeof(buf) - 1);
+  int read_errno = n < 0 ? errno : 0;
   close(pfd[0]);
 
   int status;
@@ -98,7 +99,9 @@ int main(int argc, char *argv[]) {
     return 3;
   }
   if (n <= 0) {
-    fprintf(stderr, "BUG: read %zd bytes from capture pipe (expected output)\n", n);
+    fprintf(stderr,
+            "BUG: read %zd bytes from capture pipe (errno=%d: %s)\n", n,
+            read_errno, read_errno ? strerror(read_errno) : "none");
     return 4;
   }
   buf[n] = 0;

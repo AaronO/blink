@@ -1399,11 +1399,17 @@ static void OwcRunSpawnProbe(struct Machine *m) {
 
 static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid) {
 #ifdef OWC_WASM
+  bool vfork;
+  int pid;
+  vfork = (flags & (CLONE_VM_LINUX | CLONE_VFORK_LINUX)) ==
+          (CLONE_VM_LINUX | CLONE_VFORK_LINUX);
   if ((flags & (CLONE_VM_LINUX | CLONE_VFORK_LINUX)) ==
       (CLONE_VM_LINUX | CLONE_VFORK_LINUX)) {
     flags &= ~(CLONE_VM_LINUX | CLONE_VFORK_LINUX);
   }
-  return OwcRealFork(m, flags, stack, ptid, ctid);
+  pid = OwcRealFork(m, flags, stack, ptid, ctid);
+  if (pid > 0 && vfork) return OwcSchedWaitVfork(m, pid);
+  return pid;
 #else
   int pid, newpid = 0;
   _Atomic(int) *ctid_ptr;
@@ -5683,7 +5689,8 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   return rc;
 }
 
-static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+static i64 OwcReadAttempt(struct Machine *m, i32 fildes, i64 addr, u64 size,
+                          int *out_oflags) {
   i64 rc;
   int oflags;
   struct Fd *fd;
@@ -5700,6 +5707,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     oflags = 0;
   }
   UNLOCK(&m->system->fds.lock);
+  if (out_oflags) *out_oflags = oflags;
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
 #ifdef OWC_SYNTH_FDS
@@ -5726,6 +5734,30 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   } else {
     rc = 0;
   }
+  return rc;
+}
+
+#ifdef OWC_WASM
+int OwcReadFinishWait(struct Machine *m, int fildes, i64 addr, u64 size,
+                      i64 *out_rc) {
+  int oflags;
+  i64 rc = OwcReadAttempt(m, fildes, addr, size, &oflags);
+  if (rc == -1 && errno == EAGAIN && !(oflags & O_NDELAY)) return 0;
+  if (rc == -1) rc = -(XlatErrno(errno) & 0xfff);
+  *out_rc = rc;
+  return 1;
+}
+#endif
+
+static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+  int oflags;
+  i64 rc = OwcReadAttempt(m, fildes, addr, size, &oflags);
+#ifdef OWC_WASM
+  if (rc == -1 && errno == EAGAIN && !(oflags & O_NDELAY) &&
+      OwcSchedIsActive()) {
+    return OwcSchedReadWait(m, fildes, addr, size);
+  }
+#endif
   return rc;
 }
 

@@ -22,6 +22,7 @@ void OwcSchedAfterSyscall(struct Machine *);
 int OwcSchedGetPpid(struct System *);
 int OwcSchedSetPpid(struct System *, int);
 void OwcSchedForgetSystem(struct System *);
+int OwcSchedWaitVfork(struct Machine *, int);
 int OwcSchedWaitChild(struct Machine *, int, int, i64, i64);
 _Noreturn void OwcSchedReplaceCurrent(struct Machine *, struct Machine *);
 int OwcSchedFutexWait(struct Machine *, i64, u32, const struct timespec *, int,
@@ -31,12 +32,18 @@ int OwcSchedFutexRequeue(struct Machine *, i64, u32, u32, i64, u32, bool);
 int OwcSchedEpollWait(struct Machine *, int, i64, i32,
                       const struct timespec *, int, bool, u64);
 int OwcSchedEventfdRead(struct Machine *, int, i64, u64);
+#ifdef OWC_WASM
+int OwcSchedReadWait(struct Machine *, int, i64, u64);
+#endif
 _Noreturn void OwcSchedSleep(struct Machine *, const struct timespec *, int);
 _Noreturn void OwcSchedThreadExit(struct Machine *, int);
 _Noreturn void OwcSchedExitGroup(struct Machine *, int);
 
 int OwcEpollFinishWait(struct Machine *, int, i64, i32);
 int OwcEventfdFinishRead(struct Machine *, int, i64, u64);
+#ifdef OWC_WASM
+int OwcReadFinishWait(struct Machine *, int, i64, u64, i64 *);
+#endif
 
 #endif /* OWC_WASM || OWC_COOP_TEST */
 #endif /* BLINK_OWCSCHED_H_ */

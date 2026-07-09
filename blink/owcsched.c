@@ -45,8 +45,12 @@ enum OwcTaskState {
   kOwcTaskFutex,
   kOwcTaskEpoll,
   kOwcTaskEventfdRead,
+#ifdef OWC_WASM
+  kOwcTaskRead,
+#endif
   kOwcTaskSleep,
   kOwcTaskWait,
+  kOwcTaskVfork,
   kOwcTaskExited,
 };
 
@@ -64,9 +68,15 @@ struct OwcTask {
   int eventfd;
   i64 eventfd_readaddr;
   u64 eventfd_readsize;
+#ifdef OWC_WASM
+  int read_fd;
+  i64 read_addr;
+  u64 read_size;
+#endif
   int wait_pid;
   i64 wait_wstatus_addr;
   i64 wait_rusage_addr;
+  int vfork_pid;
   struct Machine *exec_machine;
   bool has_deadline;
   int clock;
@@ -231,11 +241,26 @@ static void OwcSchedMakeRunnable(struct OwcTask *t, int rc) {
   t->eventfd = -1;
   t->eventfd_readaddr = 0;
   t->eventfd_readsize = 0;
+#ifdef OWC_WASM
+  t->read_fd = -1;
+  t->read_addr = 0;
+  t->read_size = 0;
+#endif
   t->wait_pid = 0;
   t->wait_wstatus_addr = 0;
   t->wait_rusage_addr = 0;
+  t->vfork_pid = 0;
   t->exec_machine = 0;
   Put64(t->machine->ax, rc);
+}
+
+static void OwcSchedWakeVfork(int child_pid) {
+  struct OwcTask *t;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->state == kOwcTaskVfork && t->vfork_pid == child_pid) {
+      OwcSchedMakeRunnable(t, child_pid);
+    }
+  }
 }
 
 static bool OwcSchedWaitPidMatches(int want, int got) {
@@ -329,6 +354,7 @@ static void OwcSchedReparentChildren(int oldppid) {
 static void OwcSchedRecordProcessExit(struct System *s, int rc) {
   struct OwcZombie *z;
   if (!s || s == g_owc_sched.system) return;
+  OwcSchedWakeVfork(s->pid);
   if (!(z = (struct OwcZombie *)calloc(1, sizeof(*z)))) return;
   z->pid = s->pid;
   z->ppid = OwcSchedGetPpid(s);
@@ -344,8 +370,12 @@ static bool OwcSchedIsBlocked(const struct OwcTask *t) {
     case kOwcTaskFutex:
     case kOwcTaskEpoll:
     case kOwcTaskEventfdRead:
+#ifdef OWC_WASM
+    case kOwcTaskRead:
+#endif
     case kOwcTaskSleep:
     case kOwcTaskWait:
+    case kOwcTaskVfork:
       return true;
     default:
       return false;
@@ -356,7 +386,8 @@ static void OwcSchedWakeExpired(void) {
   int rc;
   struct OwcTask *t;
   for (t = g_owc_sched.tasks; t; t = t->next) {
-    if (OwcSchedIsBlocked(t) && HasPendingDeliverableSignal(t->machine)) {
+    if (t->state != kOwcTaskVfork && OwcSchedIsBlocked(t) &&
+        HasPendingDeliverableSignal(t->machine)) {
       // a signal such as tgkill() is pending on a blocked task; wake it
       // with EINTR so the handler runs, mirroring linux syscall interrupt
       // semantics. ignored signals never wake (linux doesn't EINTR them).
@@ -376,6 +407,14 @@ static void OwcSchedWakeExpired(void) {
       rc = OwcEventfdFinishRead(t->machine, t->eventfd,
                                 t->eventfd_readaddr, t->eventfd_readsize);
       if (rc) OwcSchedMakeRunnable(t, rc);
+#ifdef OWC_WASM
+    } else if (t->state == kOwcTaskRead) {
+      i64 read_rc;
+      if (OwcReadFinishWait(t->machine, t->read_fd, t->read_addr,
+                            t->read_size, &read_rc)) {
+        OwcSchedMakeRunnable(t, read_rc);
+      }
+#endif
     } else if ((t->state == kOwcTaskFutex || t->state == kOwcTaskSleep) &&
         t->has_deadline &&
         CompareTime(OwcSchedNow(t->clock), t->deadline) >= 0) {
@@ -542,6 +581,18 @@ int OwcSchedWaitChild(struct Machine *m, int pid, int options,
   siglongjmp(m->onhalt, kOwcSchedBlock);
 }
 
+int OwcSchedWaitVfork(struct Machine *m, int child_pid) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  t->state = kOwcTaskVfork;
+  t->vfork_pid = child_pid;
+  Put64(m->ax, child_pid);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+
 _Noreturn void OwcSchedReplaceCurrent(struct Machine *old,
                                       struct Machine *replacement) {
   struct OwcTask *t;
@@ -549,6 +600,10 @@ _Noreturn void OwcSchedReplaceCurrent(struct Machine *old,
       t->machine != old || !replacement) {
     exit(127);
   }
+  // Linux releases a CLONE_VFORK parent once the child has committed a
+  // successful exec. The replacement may not have run user code yet, so a
+  // subsequent blocking pipe read still uses kOwcTaskRead below.
+  OwcSchedWakeVfork(old->system->pid);
   t->exec_machine = replacement;
   siglongjmp(old->onhalt, kOwcSchedExec);
 }
@@ -673,6 +728,23 @@ int OwcSchedEventfdRead(struct Machine *m, int fildes, i64 addr, u64 size) {
   Put64(m->ax, 0);
   siglongjmp(m->onhalt, kOwcSchedBlock);
 }
+
+#ifdef OWC_WASM
+int OwcSchedReadWait(struct Machine *m, int fildes, i64 addr, u64 size) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  t->state = kOwcTaskRead;
+  t->read_fd = fildes;
+  t->read_addr = addr;
+  t->read_size = size;
+  t->has_deadline = false;
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+#endif
 
 _Noreturn void OwcSchedSleep(struct Machine *m, const struct timespec *deadline,
                              int clock) {
