@@ -1073,26 +1073,22 @@ mode_t umask(mode_t mask) {
 
 int setuid(uid_t uid) {
   (void)uid;
-  errno = ENOSYS;
-  return -1;
+  return 0;
 }
 
 int setgid(gid_t gid) {
   (void)gid;
-  errno = ENOSYS;
-  return -1;
+  return 0;
 }
 
 int seteuid(uid_t uid) {
   (void)uid;
-  errno = ENOSYS;
-  return -1;
+  return 0;
 }
 
 int setegid(gid_t gid) {
   (void)gid;
-  errno = ENOSYS;
-  return -1;
+  return 0;
 }
 
 void *__wasm_alloc(size_t n) {

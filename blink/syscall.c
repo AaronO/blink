@@ -143,6 +143,17 @@ bool FLAG_statistics;
 
 #ifdef OWC_WASM
 static void OwcSpawnProbeExit(struct Machine *, int);
+
+#define OWC_IP_MTU_LINUX              14
+#define OWC_IPV6_V6ONLY_LINUX         26
+#define OWC_PR_GET_KEEPCAPS_LINUX     7
+#define OWC_PR_SET_KEEPCAPS_LINUX     8
+#define OWC_PR_SET_NAME_LINUX         15
+#define OWC_PR_GET_NAME_LINUX         16
+#define OWC_PR_GET_NO_NEW_PRIVS_LINUX 39
+#define OWC_CAP_VERSION_1             0x19980330
+#define OWC_CAP_VERSION_2             0x20071026
+#define OWC_CAP_VERSION_3             0x20080522
 #endif
 
 // delegate to work around function pointer errors, b/c
@@ -2709,6 +2720,13 @@ static int SysPrctlSetTsc(struct Machine *m, i64 arg2) {
   }
 }
 
+#ifdef OWC_WASM
+static int OwcPrctlGetName(struct Machine *m, i64 arg2) {
+  char name[16] = "blink";
+  return CopyToUserWrite(m, arg2, name, sizeof(name));
+}
+#endif
+
 static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
                     i64 arg5) {
   switch (op) {
@@ -2716,6 +2734,25 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
       return SysPrctlGetTsc(m, arg2);
     case PR_SET_TSC_LINUX:
       return SysPrctlSetTsc(m, arg2);
+#ifdef OWC_WASM
+    case OWC_PR_SET_NAME_LINUX:
+      if (!SchlepR(m, arg2, 1)) return -1;
+      return 0;
+    case OWC_PR_GET_NAME_LINUX:
+      return OwcPrctlGetName(m, arg2);
+    case OWC_PR_GET_KEEPCAPS_LINUX:
+      return 0;
+    case OWC_PR_SET_KEEPCAPS_LINUX:
+      return arg2 == 0 || arg2 == 1 ? 0 : einval();
+    case PR_CAPBSET_READ_LINUX:
+      return 0 <= arg2 && arg2 < 64 ? 0 : einval();
+    case PR_CAPBSET_DROP_LINUX:
+      return 0 <= arg2 && arg2 < 64 ? 0 : einval();
+    case PR_SET_NO_NEW_PRIVS_LINUX:
+      return arg2 == 0 || arg2 == 1 ? 0 : einval();
+    case OWC_PR_GET_NO_NEW_PRIVS_LINUX:
+      return 0;
+#else
 #ifdef PR_CAPBSET_DROP
     case PR_CAPBSET_DROP_LINUX:
       return prctl(PR_CAPBSET_DROP, arg2, arg3, arg4, arg5);
@@ -2729,6 +2766,7 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
 #else
     case PR_SET_NO_NEW_PRIVS_LINUX:
       return einval();
+#endif
 #endif
     case PR_GET_SECCOMP_LINUX:
     case PR_SET_SECCOMP_LINUX:
@@ -4169,12 +4207,228 @@ static int GetsockoptLinger(struct Machine *m, i32 fd, i64 optvaladdr,
   return rc;
 }
 
+#ifdef OWC_WASM
+static int OwcValidateSocketFd(struct Machine *m, int fildes, int *socktype) {
+  int type;
+  bool found;
+  struct Fd *fd;
+  found = false;
+  type = 0;
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, fildes))) {
+    found = true;
+    type = fd->socktype;
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (!found) return ebadf();
+  if (!type) {
+    errno = ENOTSOCK;
+    return -1;
+  }
+  if (socktype) *socktype = type;
+  return 0;
+}
+
+static bool OwcIsSyntheticSockopt(i32 level, i32 optname) {
+  switch (level) {
+    case SOL_SOCKET_LINUX:
+      switch (optname) {
+        case SO_DEBUG_LINUX:
+        case SO_REUSEADDR_LINUX:
+        case SO_DONTROUTE_LINUX:
+        case SO_SNDBUF_LINUX:
+        case SO_RCVBUF_LINUX:
+        case SO_BROADCAST_LINUX:
+        case SO_KEEPALIVE_LINUX:
+        case SO_LINGER_LINUX:
+        case SO_REUSEPORT_LINUX:
+        case SO_RCVLOWAT_LINUX:
+        case SO_SNDLOWAT_LINUX:
+        case SO_RCVTIMEO_LINUX:
+        case SO_SNDTIMEO_LINUX:
+        case SO_TYPE_LINUX:
+        case SO_ERROR_LINUX:
+          return true;
+        default:
+          return false;
+      }
+    case SOL_IP_LINUX:
+      switch (optname) {
+        case IP_TOS_LINUX:
+        case IP_TTL_LINUX:
+        case IP_HDRINCL_LINUX:
+        case IP_OPTIONS_LINUX:
+        case IP_RETOPTS_LINUX:
+        case IP_RECVERR_LINUX:
+        case IP_RECVTTL_LINUX:
+        case OWC_IP_MTU_LINUX:
+          return true;
+        default:
+          return false;
+      }
+    case SOL_IPV6_LINUX:
+      switch (optname) {
+        case IPV6_RECVERR_LINUX:
+        case OWC_IPV6_V6ONLY_LINUX:
+          return true;
+        default:
+          return false;
+      }
+    case SOL_TCP_LINUX:
+      switch (optname) {
+        case TCP_NODELAY_LINUX:
+        case TCP_MAXSEG_LINUX:
+        case TCP_CORK_LINUX:
+        case TCP_KEEPIDLE_LINUX:
+        case TCP_KEEPINTVL_LINUX:
+        case TCP_KEEPCNT_LINUX:
+        case TCP_SYNCNT_LINUX:
+        case TCP_DEFER_ACCEPT_LINUX:
+        case TCP_WINDOW_CLAMP_LINUX:
+        case TCP_FASTOPEN_LINUX:
+        case TCP_NOTSENT_LOWAT_LINUX:
+        case TCP_FASTOPEN_CONNECT_LINUX:
+        case TCP_QUICKACK_LINUX:
+        case TCP_SAVE_SYN_LINUX:
+          return true;
+        default:
+          return false;
+      }
+    default:
+      return false;
+  }
+}
+
+static bool OwcSockoptNeedsLinger(i32 level, i32 optname) {
+  return level == SOL_SOCKET_LINUX && optname == SO_LINGER_LINUX;
+}
+
+static bool OwcSockoptNeedsTimeval(i32 level, i32 optname) {
+  return level == SOL_SOCKET_LINUX &&
+         (optname == SO_RCVTIMEO_LINUX || optname == SO_SNDTIMEO_LINUX);
+}
+
+static int OwcSockoptDefaultInt(i32 level, i32 optname, int socktype) {
+  if (level == SOL_SOCKET_LINUX) {
+    switch (optname) {
+      case SO_TYPE_LINUX:
+        return UnXlatSocketType(socktype);
+      case SO_ERROR_LINUX:
+        return 0;
+      case SO_SNDBUF_LINUX:
+      case SO_RCVBUF_LINUX:
+        return 131072;
+      case SO_RCVLOWAT_LINUX:
+      case SO_SNDLOWAT_LINUX:
+        return 1;
+      default:
+        return 0;
+    }
+  }
+  if (level == SOL_IP_LINUX) {
+    switch (optname) {
+      case IP_TTL_LINUX:
+        return 64;
+      case OWC_IP_MTU_LINUX:
+        return 1500;
+      default:
+        return 0;
+    }
+  }
+  if (level == SOL_TCP_LINUX) {
+    switch (optname) {
+      case TCP_MAXSEG_LINUX:
+        return 1460;
+      case TCP_KEEPIDLE_LINUX:
+        return 7200;
+      case TCP_KEEPINTVL_LINUX:
+        return 75;
+      case TCP_KEEPCNT_LINUX:
+        return 9;
+      case TCP_SYNCNT_LINUX:
+        return 6;
+      default:
+        return 0;
+    }
+  }
+  return 0;
+}
+
+static int OwcCopySockopt(struct Machine *m, i64 optvaladdr,
+                          i64 optvalsizeaddr, void *val, u32 valsize) {
+  u8 *psize;
+  u32 cap;
+  if (!(psize = (u8 *)SchlepRW(m, optvalsizeaddr, 4))) return -1;
+  cap = Read32(psize);
+  if (cap > 256) return einval();
+  if (!IsValidMemory(m, optvaladdr, cap, PROT_WRITE)) return -1;
+  if (CopyToUserWrite(m, optvaladdr, val, MIN(cap, valsize)) == -1) return -1;
+  Write32(psize, valsize);
+  return 0;
+}
+
+static int OwcSetsockopt(struct Machine *m, i32 fildes, i32 level,
+                         i32 optname, i64 optvaladdr, u32 optvalsize) {
+  const void *optval;
+  if (!OwcIsSyntheticSockopt(level, optname)) return einval();
+  if (optvalsize > 256) return einval();
+  if (OwcValidateSocketFd(m, fildes, 0) == -1) return -1;
+  if (OwcSockoptNeedsLinger(level, optname)) {
+    if (optvalsize < sizeof(struct linger_linux)) return einval();
+  } else if (OwcSockoptNeedsTimeval(level, optname)) {
+    if (optvalsize && optvalsize < 4) return einval();
+  } else if (optvalsize < 4) {
+    return einval();
+  }
+  if (!(optval = SchlepR(m, optvaladdr, optvalsize))) return -1;
+  if (level == SOL_SOCKET_LINUX && optname == SO_RCVTIMEO_LINUX &&
+      optvalsize >= 4) {
+    struct Fd *fd;
+    LOCK(&m->system->fds.lock);
+    if ((fd = GetFd(&m->system->fds, fildes))) {
+      fd->norestart = !!Read32((const u8 *)optval);
+    }
+    UNLOCK(&m->system->fds.lock);
+  }
+  return 0;
+}
+
+static int OwcGetsockopt(struct Machine *m, i32 fildes, i32 level,
+                         i32 optname, i64 optvaladdr, i64 optvalsizeaddr) {
+  int val;
+  int socktype;
+  u8 word[4];
+  struct linger_linux linger;
+  struct timeval_linux tv;
+  if (!OwcIsSyntheticSockopt(level, optname)) return einval();
+  if (OwcValidateSocketFd(m, fildes, &socktype) == -1) return -1;
+  if (OwcSockoptNeedsLinger(level, optname)) {
+    memset(&linger, 0, sizeof(linger));
+    return OwcCopySockopt(m, optvaladdr, optvalsizeaddr, &linger,
+                          sizeof(linger));
+  }
+  if (OwcSockoptNeedsTimeval(level, optname)) {
+    memset(&tv, 0, sizeof(tv));
+    return OwcCopySockopt(m, optvaladdr, optvalsizeaddr, &tv, sizeof(tv));
+  }
+  val = OwcSockoptDefaultInt(level, optname, socktype);
+  if (val == -1) return -1;
+  Write32(word, val);
+  return OwcCopySockopt(m, optvaladdr, optvalsizeaddr, word, sizeof(word));
+}
+#endif
+
 static int SysSetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
                          i64 optvaladdr, u32 optvalsize) {
   int rc;
   void *optval;
   struct Fd *fd;
   int syslevel, sysoptname;
+#ifdef OWC_WASM
+  if (OwcIsSyntheticSockopt(level, optname)) {
+    return OwcSetsockopt(m, fildes, level, optname, optvaladdr, optvalsize);
+  }
+#endif
   switch (level) {
     case SOL_SOCKET_LINUX:
       switch (optname) {
@@ -4212,6 +4466,12 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   socklen_t optvalsize;
   u8 optvalsize_linux[4];
   int syslevel, sysoptname;
+#ifdef OWC_WASM
+  if (OwcIsSyntheticSockopt(level, optname)) {
+    return OwcGetsockopt(m, fildes, level, optname, optvaladdr,
+                         optvalsizeaddr);
+  }
+#endif
   switch (level) {
     case SOL_SOCKET_LINUX:
       switch (optname) {
@@ -5380,7 +5640,7 @@ static int SysSetpriority(struct Machine *m, i32 which, u32 who, int prio) {
   (void)who;
   (void)prio;
   if (XlatPrio(which) == -1) return einval();
-  return enosys();
+  return 0;
 #else
   return setpriority(XlatPrio(which), who, prio);
 #endif
@@ -5732,9 +5992,13 @@ static int SysGetrusage(struct Machine *m, i32 resource, i64 rusageaddr) {
 }
 
 static bool IsSupportedResourceLimit(int resource) {
+#ifdef OWC_WASM
+  return 0 <= resource && resource < RLIM_NLIMITS_LINUX;
+#else
   return resource == RLIMIT_AS_LINUX ||    //
          resource == RLIMIT_DATA_LINUX ||  //
          resource == RLIMIT_NOFILE_LINUX;
+#endif
 }
 
 static void GetResourceLimit_(struct Machine *m, int resource,
@@ -5766,7 +6030,7 @@ static int SysGetrlimit(struct Machine *m, i32 resource, i64 rlimitaddr) {
     GetResourceLimit_(m, resource, &lux);
     return CopyToUserWrite(m, rlimitaddr, &lux, sizeof(lux));
   }
-  return enosys();
+  return einval();
 #else
   int rc;
   struct rlimit rlim;
@@ -5793,7 +6057,7 @@ static int SysSetrlimit(struct Machine *m, i32 resource, i64 rlimitaddr) {
   if (IsSupportedResourceLimit(resource)) {
     return SetResourceLimit(m, resource, lux);
   }
-  return enosys();
+  return einval();
 #else
   int sysresource;
   struct rlimit rlim;
@@ -7246,6 +7510,12 @@ static i32 SysGetgroups(struct Machine *m, i32 size, i64 addr) {
 }
 
 static i32 SysSetgroups(struct Machine *m, i32 size, i64 addr) {
+#ifdef OWC_WASM
+  if (size < 0) return einval();
+  if ((size_t)size > SIZE_MAX / 4) return einval();
+  if (size && !SchlepR(m, addr, (size_t)size * 4)) return -1;
+  return 0;
+#else
 #ifdef HAVE_SETGROUPS
   int i;
   gid_t *group;
@@ -7261,12 +7531,20 @@ static i32 SysSetgroups(struct Machine *m, i32 size, i64 addr) {
 #else
   return enosys();
 #endif
+#endif
 }
 
 static i32 SysSetresuid(struct Machine *m,  //
                         u32 real,           //
                         u32 effective,      //
                         u32 saved) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)real;
+  (void)effective;
+  (void)saved;
+  return 0;
+#else
 #ifdef HAVE_SETRESUID
   return setresuid(real, effective, saved);
 #elif defined(HAVE_SETREUID)
@@ -7280,12 +7558,20 @@ static i32 SysSetresuid(struct Machine *m,  //
   if (real != effective) return enosys();
   return setuid(real);
 #endif
+#endif
 }
 
 static i32 SysSetresgid(struct Machine *m,  //
                         u32 real,           //
                         u32 effective,      //
                         u32 saved) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)real;
+  (void)effective;
+  (void)saved;
+  return 0;
+#else
 #ifdef HAVE_SETRESGID
   return setresgid(real, effective, saved);
 #elif defined(HAVE_SETREGID)
@@ -7299,9 +7585,16 @@ static i32 SysSetresgid(struct Machine *m,  //
   if (real != effective) return enosys();
   return setgid(real);
 #endif
+#endif
 }
 
 static int SysSetreuid(struct Machine *m, u32 real, u32 effective) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)real;
+  (void)effective;
+  return 0;
+#else
 #ifdef HAVE_SETRESUID
   // If the real user ID is set (i.e., ruid is not -1) or the effective
   // user ID is set to a value not equal to the previous real user ID,
@@ -7316,9 +7609,16 @@ static int SysSetreuid(struct Machine *m, u32 real, u32 effective) {
 #else
   return SysSetresuid(m, real, effective, -1);
 #endif
+#endif
 }
 
 static int SysSetregid(struct Machine *m, u32 real, u32 effective) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)real;
+  (void)effective;
+  return 0;
+#else
 #ifdef HAVE_SETRESUID
   if (real != -1 || (effective != -1 && effective != getgid())) {
     if (effective == -1) effective = getegid();
@@ -7328,6 +7628,7 @@ static int SysSetregid(struct Machine *m, u32 real, u32 effective) {
   }
 #else
   return SysSetresgid(m, real, effective, -1);
+#endif
 #endif
 }
 
@@ -7344,12 +7645,16 @@ static i32 SysGetresuid(struct Machine *m,  //
       (effectiveaddr && !(effective = (u8 *)SchlepW(m, effectiveaddr, 4)))) {
     return -1;
   }
+#ifdef OWC_WASM
+  uid = euid = suid = 0;
+#else
 #ifdef HAVE_SETRESUID
   if (getresuid(&uid, &euid, &suid) == -1) return -1;
 #else
   uid = getuid();
   euid = geteuid();
   suid = euid;
+#endif
 #endif
   if (real) Write32(real, uid);
   if (saved) Write32(saved, suid);
@@ -7370,6 +7675,9 @@ static i32 SysGetresgid(struct Machine *m,  //
       (effectiveaddr && !(effective = (u8 *)SchlepW(m, effectiveaddr, 4)))) {
     return -1;
   }
+#ifdef OWC_WASM
+  gid = egid = sgid = 0;
+#else
 #ifdef HAVE_SETRESUID
   if (getresgid(&gid, &egid, &sgid) == -1) return -1;
 #else
@@ -7377,11 +7685,75 @@ static i32 SysGetresgid(struct Machine *m,  //
   egid = getegid();
   sgid = egid;
 #endif
+#endif
   if (real) Write32(real, gid);
   if (saved) Write32(saved, sgid);
   if (effective) Write32(effective, egid);
   return 0;
 }
+
+#ifdef OWC_WASM
+static int OwcCapDataBytes(u32 version) {
+  switch (version) {
+    case OWC_CAP_VERSION_1:
+      return 12;
+    case OWC_CAP_VERSION_2:
+    case OWC_CAP_VERSION_3:
+      return 24;
+    default:
+      return 0;
+  }
+}
+
+static int OwcCapCheckHeader(struct Machine *m, i64 hdraddr, i64 dataaddr,
+                             int datamemprot, int *datasize) {
+  u8 *hdr;
+  u32 version;
+  i32 pid;
+  int size;
+  if (!(hdr = (u8 *)SchlepRW(m, hdraddr, 8))) return -1;
+  version = Read32(hdr);
+  pid = Read32(hdr + 4);
+  if (!(size = OwcCapDataBytes(version))) {
+    Write32(hdr, OWC_CAP_VERSION_3);
+    return einval();
+  }
+  if (pid && pid != m->system->pid && pid != m->tid) return eperm();
+  if (!IsValidMemory(m, dataaddr, size, datamemprot)) return -1;
+  *datasize = size;
+  return 0;
+}
+
+static int SysCapget(struct Machine *m, i64 hdraddr, i64 dataaddr) {
+  int size;
+  char zeros[24];
+  memset(zeros, 0, sizeof(zeros));
+  if (OwcCapCheckHeader(m, hdraddr, dataaddr, PROT_WRITE, &size) == -1) {
+    return -1;
+  }
+  return CopyToUserWrite(m, dataaddr, zeros, size);
+}
+
+static int SysCapset(struct Machine *m, i64 hdraddr, i64 dataaddr) {
+  int size;
+  if (OwcCapCheckHeader(m, hdraddr, dataaddr, PROT_READ, &size) == -1) {
+    return -1;
+  }
+  return 0;
+}
+
+static int SysSetfsuid(struct Machine *m, u32 uid) {
+  (void)m;
+  (void)uid;
+  return 0;
+}
+
+static int SysSetfsgid(struct Machine *m, u32 gid) {
+  (void)m;
+  (void)gid;
+  return 0;
+}
+#endif
 
 static int SysSchedYield(struct Machine *m) {
 #ifdef OWC_COOP_SCHED
@@ -7399,11 +7771,23 @@ static int SysUmask(struct Machine *m, int mask) {
 }
 
 static int SysSetuid(struct Machine *m, int uid) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)uid;
+  return 0;
+#else
   return setuid(uid);
+#endif
 }
 
 static int SysSetgid(struct Machine *m, int gid) {
+#ifdef OWC_WASM
+  (void)m;
+  (void)gid;
+  return 0;
+#else
   return setgid(gid);
+#endif
 }
 
 static int SysGetpgid(struct Machine *m, int pid) {
@@ -7800,6 +8184,12 @@ void OpSyscall(P) {
     SYSCALL(0, 0x06E, "getppid", SysGetppid, STRACE_GETPPID);
     SYSCALL(2, 0x071, "setreuid", SysSetreuid, STRACE_SETREUID);
     SYSCALL(2, 0x072, "setregid", SysSetregid, STRACE_SETREGID);
+#ifdef OWC_WASM
+    SYSCALL(1, 0x07A, "setfsuid", SysSetfsuid, STRACE_SETUID);
+    SYSCALL(1, 0x07B, "setfsgid", SysSetfsgid, STRACE_SETGID);
+    SYSCALL(2, 0x07D, "capget", SysCapget, STRACE_2);
+    SYSCALL(2, 0x07E, "capset", SysCapset, STRACE_2);
+#endif
     SYSCALL(2, 0x082, "rt_sigsuspend", SysSigsuspend, STRACE_SIGSUSPEND);
     SYSCALL(2, 0x083, "sigaltstack", SysSigaltstack, STRACE_2);
     SYSCALL(3, 0x085, "mknod", SysMknod, STRACE_3);
