@@ -198,6 +198,8 @@ struct JitBlock {
 #ifdef OWC_JIT
   unsigned owc_records;
   unsigned owc_steps;
+  u32 owc_flags_stale;  // status flags possibly stale at block end (dead-flag
+                        // elimination); verify must ignore these bits
   bool owc_failed;
   bool owc_verify_safe;
   bool owc_needs_end_op;
@@ -210,6 +212,7 @@ struct OwcJitHook {
   uintptr_t func;
   unsigned hits;
   unsigned steps;
+  u32 flags_stale;
   bool verify;
   bool verify_safe;
   bool blacklisted;

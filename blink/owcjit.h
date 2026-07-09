@@ -48,4 +48,11 @@ bool OwcJitAppendEndOpIfNeeded(struct JitBlock *);
 bool OwcJitAppendOp(struct JitBlock *, void (*)(struct Machine *, u64, i64, u64),
                     u64, i64, u64);
 
+// Dead-flag elimination: given the op about to be recorded into the path,
+// return the handler to record — either the generic dispatch handler or a
+// variant that skips computing status flags nothing downstream will read.
+// Updates jb->owc_flags_stale to track flags a variant may leave stale.
+void (*OwcJitPickOp(struct Machine *, u64 rde, i64 disp, u64 uimm0))(
+    struct Machine *, u64, i64, u64);
+
 #endif /* BLINK_OWCJIT_H_ */

@@ -902,7 +902,7 @@ void AddPath_EndOp(P) {
 bool AddPath(P) {
   unassert(IsMakingPath(m));
 #ifdef OWC_JIT
-  return OwcJitAppendOp(m->path.jb, GetOp(Mopcode(rde)), rde, disp, uimm0);
+  return OwcJitAppendOp(m->path.jb, OwcJitPickOp(A), rde, disp, uimm0);
 #else
   Jitter(A,
          "a3i"  // arg2 = uimm0

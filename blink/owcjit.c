@@ -109,8 +109,10 @@ static void RestoreMachineState(struct Machine *m,
 }
 
 static bool EqualMachineState(const struct OwcJitMachineState *a,
-                              const struct OwcJitMachineState *b) {
-  return a->ip == b->ip && a->flags == b->flags &&
+                              const struct OwcJitMachineState *b,
+                              u32 flags_stale) {
+  return a->ip == b->ip &&
+         (a->flags & ~flags_stale) == (b->flags & ~flags_stale) &&
          !memcmp(a->weg, b->weg, sizeof(a->weg)) &&
          !memcmp(a->xmm, b->xmm, sizeof(a->xmm)) &&
          !memcmp(a->ymmh, b->ymmh, sizeof(a->ymmh)) &&
@@ -451,7 +453,7 @@ static struct JitPage *GetOrCreateJitPage(struct Jit *jit, i64 addr) {
 
 static bool SetHookUnlocked(struct Jit *jit, u64 virt, uintptr_t func,
                             bool blacklisted, bool verify_safe,
-                            unsigned steps) {
+                            unsigned steps, u32 flags_stale) {
   struct JitPage *jp;
   struct OwcJitHook *h;
   if (!virt) return true;
@@ -461,6 +463,7 @@ static bool SetHookUnlocked(struct Jit *jit, u64 virt, uintptr_t func,
   }
   h->func = func;
   h->steps = steps;
+  h->flags_stale = flags_stale;
   h->blacklisted = blacklisted;
   h->verify_safe = verify_safe;
   h->verify = OWC_JIT_VERIFY && func && func != (uintptr_t)JitlessDispatch &&
@@ -473,10 +476,11 @@ static bool SetHookUnlocked(struct Jit *jit, u64 virt, uintptr_t func,
 }
 
 static bool SetHook(struct Jit *jit, u64 virt, uintptr_t func, bool blacklisted,
-                    bool verify_safe, unsigned steps) {
+                    bool verify_safe, unsigned steps, u32 flags_stale) {
   bool ok;
   LockJit(jit);
-  ok = SetHookUnlocked(jit, virt, func, blacklisted, verify_safe, steps);
+  ok = SetHookUnlocked(jit, virt, func, blacklisted, verify_safe, steps,
+                       flags_stale);
   UnlockJit(jit);
   return ok;
 }
@@ -495,6 +499,7 @@ static void DeleteHookUnlocked(struct Jit *jit, u64 virt) {
     FreeCompiled(h->func);
     h->func = 0;
     h->steps = 0;
+    h->flags_stale = 0;
     h->verify = false;
     h->verify_safe = false;
     h->blacklisted = false;
@@ -598,7 +603,7 @@ struct JitBlock *StartJit(struct Jit *jit, i64 opt_virt) {
   jb->virt = opt_virt;
   jb->pagegen = atomic_load_explicit(&jit->pagegen, memory_order_acquire);
   if (opt_virt) {
-    SetHook(jit, opt_virt, (uintptr_t)JitlessDispatch, false, false, 0);
+    SetHook(jit, opt_virt, (uintptr_t)JitlessDispatch, false, false, 0, 0);
     STATISTIC(++jit_hooks_staged);
   }
   return jb;
@@ -629,7 +634,7 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
       StrictVerifyPolicy()) {
     STATISTIC(++owc_jit_verify_skipped);
     STATISTIC(++owc_jit_blacklists);
-    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0);
+    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0);
     FreeJitBlock(jb);
     return false;
   }
@@ -639,7 +644,7 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
     func = OwcJitHostCompile(jb->addr, jb->index);
     if (func > 0) {
       ok = SetHook(jit, jb->virt, (uintptr_t)func, false, jb->owc_verify_safe,
-                   jb->owc_steps);
+                   jb->owc_steps, jb->owc_flags_stale);
       if (ok) {
         STATISTIC(++jit_hooks_installed);
       } else {
@@ -648,11 +653,11 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
     } else {
       STATISTIC(++owc_jit_compile_fails);
       STATISTIC(++owc_jit_blacklists);
-      SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0);
+      SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0);
     }
   } else if (jb->virt) {
     STATISTIC(++owc_jit_blacklists);
-    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0);
+    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0);
   }
   FreeJitBlock(jb);
   return ok;
@@ -782,13 +787,15 @@ static void BlacklistVerifiedPath(struct Jit *jit, u64 virt, uintptr_t func) {
     h->verify = false;
     h->verify_safe = false;
     h->steps = 0;
+    h->flags_stale = 0;
     STATISTIC(++owc_jit_blacklists);
   }
   UnlockJit(jit);
 }
 
 static bool GetVerifyInfo(struct Jit *jit, u64 virt, uintptr_t func,
-                          unsigned *steps, bool *verify_safe) {
+                          unsigned *steps, bool *verify_safe,
+                          u32 *flags_stale) {
   bool verify = false;
   struct OwcJitHook *h;
   LockJit(jit);
@@ -796,6 +803,7 @@ static bool GetVerifyInfo(struct Jit *jit, u64 virt, uintptr_t func,
     verify = h->verify;
     *steps = h->steps;
     *verify_safe = h->verify_safe;
+    *flags_stale = h->flags_stale;
   }
   UnlockJit(jit);
   return verify;
@@ -810,6 +818,7 @@ static void ClearPathState(struct Machine *m) {
 
 void OwcJitEnter(struct Machine *m, uintptr_t func) {
   u64 virt;
+  u32 flags_stale = 0;
   bool verify_safe;
   unsigned i, steps;
   struct Machine interp, compiled;
@@ -817,7 +826,8 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
   void (*f)(struct Machine *);
   virt = m->ip;
   f = (void (*)(struct Machine *))func;
-  if (!GetVerifyInfo(&m->system->jit, virt, func, &steps, &verify_safe)) {
+  if (!GetVerifyInfo(&m->system->jit, virt, func, &steps, &verify_safe,
+                     &flags_stale)) {
     f(m);
     return;
   }
@@ -837,7 +847,7 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
   f(&compiled);
   SnapshotMachineState(&si, &interp);
   SnapshotMachineState(&sj, &compiled);
-  if (EqualMachineState(&si, &sj)) {
+  if (EqualMachineState(&si, &sj, flags_stale)) {
     STATISTIC(++owc_jit_verify_ok);
     ClearVerify(&m->system->jit, virt, func);
     RestoreMachineState(m, &sj);
