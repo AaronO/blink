@@ -18,6 +18,8 @@ const outDir = path.join(root, 'o/perf');
 const perfBin = path.join(outDir, 'compute_sse');
 const mixBin = path.join(outDir, 'compute_mix');
 const mixHostBin = path.join(outDir, 'compute_mix_host');
+const mixWasiBin = path.join(outDir, 'compute_mix.wasi.wasm');
+const wasiRunner = new URL('./owc-wasi-run.mjs', import.meta.url).pathname;
 const busybox = path.join(root, 'o/coop/owc-threaded/busybox');
 const goHello = path.join(root, 'o/coop/owc-threaded/go_hello');
 const exit42 = path.join(owcRoot, 'src/tests/fixtures/elf/exit42');
@@ -86,6 +88,18 @@ function ensureFixtures() {
   ]);
   // Host-native build of the same source: the true "no emulation" baseline.
   runChecked(process.env.HOST_CC || 'cc', ['-O2', mixSrc, '-o', mixHostBin]);
+  // Compiled straight to wasm32-wasi (clang codegen, no x86 in the loop at
+  // all): isolates "cost of running in wasm" from "cost of emulating x86_64
+  // in wasm" — the gap between this and wasm_jit_on is pure JIT overhead.
+  runChecked(zig, [
+    'cc',
+    '-target',
+    'wasm32-wasi',
+    '-O2',
+    mixSrc,
+    '-o',
+    mixWasiBin,
+  ]);
   if (!fs.existsSync(busyboxInput)) {
     const lines = [];
     for (let i = 0; i < 6000; ++i) {
@@ -204,7 +218,13 @@ function taskMatrix() {
     { name: 'startup_exit42', elf: exit42, args: [], expect: 42 },
     { name: 'startup_hello', elf: hello, args: [] },
     { name: 'compute_sse', elf: perfBin, args: ['3000000'] },
-    { name: 'compute_mix', elf: mixBin, hostBin: mixHostBin, args: ['400'] },
+    {
+      name: 'compute_mix',
+      elf: mixBin,
+      hostBin: mixHostBin,
+      wasiBin: mixWasiBin,
+      args: ['400'],
+    },
     {
       name: 'busybox_grep_sort',
       elf: busybox,
@@ -226,6 +246,14 @@ function taskMatrix() {
 function runOne(task, mode) {
   if (mode.engine === 'host') {
     return timed(task.hostBin, task.args, {
+      name: `${task.name}/${mode.name}`,
+      expect: task.expect,
+      env: mode.env,
+      input: task.input,
+    });
+  }
+  if (mode.engine === 'wasi') {
+    return timed(process.execPath, [wasiRunner, task.wasiBin, ...task.args], {
       name: `${task.name}/${mode.name}`,
       expect: task.expect,
       env: mode.env,
@@ -287,6 +315,7 @@ function main() {
   ensureFixtures();
   const modes = [
     { name: 'host_native', engine: 'host' },
+    { name: 'wasm_native', engine: 'wasi' },
     { name: 'native_jit_on', engine: 'native', jit: true },
     { name: 'native_jit_off', engine: 'native', jit: false },
     { name: 'wasm_jit_on', engine: 'wasm', jit: true },
@@ -297,6 +326,7 @@ function main() {
     for (const mode of modes) {
       if (task.skipNative && mode.engine === 'native') continue;
       if (mode.engine === 'host' && !task.hostBin) continue;
+      if (mode.engine === 'wasi' && !task.wasiBin) continue;
       for (let i = 0; i < warmups; ++i) runOne(task, mode);
       const samples = [];
       for (let i = 0; i < runs; ++i) samples.push(runOne(task, mode));
