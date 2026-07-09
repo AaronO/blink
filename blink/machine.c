@@ -2078,6 +2078,12 @@ nexgen32e_f GetOp(long op) {
       XLAT(0x21d, OpSsePabsw);
       XLAT(0x21e, OpSsePabsd);
       XLAT(0x22a, OpMovntdqaVdqMdq);
+      XLAT(0x230, OpSsePmovzx);
+      XLAT(0x231, OpSsePmovzx);
+      XLAT(0x232, OpSsePmovzx);
+      XLAT(0x233, OpSsePmovzx);
+      XLAT(0x234, OpSsePmovzx);
+      XLAT(0x235, OpSsePmovzx);
       XLAT(0x240, OpSsePmulld);
       XLAT(0x210, OpBlendv);
       XLAT(0x214, OpBlendv);
@@ -2091,6 +2097,9 @@ nexgen32e_f GetOp(long op) {
       XLAT(0x309, OpRoundpsd);
       XLAT(0x30a, OpRoundpsd);
       XLAT(0x30b, OpRoundpsd);
+      XLAT(0x30c, OpBlend);
+      XLAT(0x30d, OpBlend);
+      XLAT(0x30e, OpBlend);
       XLAT(0x30f, OpSsePalignr);
       XLAT(0x320, OpPinsrbVdqEbIb);
       XLAT(0x322, OpPinsrdqVdqEdqIb);

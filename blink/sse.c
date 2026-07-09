@@ -1340,6 +1340,52 @@ static void SsePmulld(u8 x[16], const u8 y[16]) {
 #endif
 }
 
+static u8 *GetModrmRegisterXmmPointerRead2(P) {
+  if (IsModrmRegister(rde)) {
+    return XmmRexbRm(m, rde);
+  } else {
+    return ComputeReserveAddressRead(A, 2);
+  }
+}
+
+void OpSsePmovzx(P) {
+  int i;
+  u8 q[8];
+  u8 *p;
+  if (!Osz(rde)) OpUdImpl(m);
+  p = XmmRexrReg(m, rde);
+  IGNORE_RACES_START();
+  switch (Mopcode(rde)) {
+    case 0x230:
+      memcpy(q, GetModrmRegisterXmmPointerRead8(A), 8);
+      for (i = 0; i < 8; ++i) Put16(p + i * 2, q[i]);
+      break;
+    case 0x231:
+      memcpy(q, GetModrmRegisterXmmPointerRead4(A), 4);
+      for (i = 0; i < 4; ++i) Put32(p + i * 4, q[i]);
+      break;
+    case 0x232:
+      memcpy(q, GetModrmRegisterXmmPointerRead2(A), 2);
+      for (i = 0; i < 2; ++i) Put64(p + i * 8, q[i]);
+      break;
+    case 0x233:
+      memcpy(q, GetModrmRegisterXmmPointerRead8(A), 8);
+      for (i = 0; i < 4; ++i) Put32(p + i * 4, Read16(q + i * 2));
+      break;
+    case 0x234:
+      memcpy(q, GetModrmRegisterXmmPointerRead4(A), 4);
+      for (i = 0; i < 2; ++i) Put64(p + i * 8, Read16(q + i * 2));
+      break;
+    case 0x235:
+      memcpy(q, GetModrmRegisterXmmPointerRead8(A), 8);
+      for (i = 0; i < 2; ++i) Put64(p + i * 8, Read32(q + i * 4));
+      break;
+    default:
+      OpUdImpl(m);
+  }
+  IGNORE_RACES_END();
+}
+
 static void SsePmaddubsw(u8 x[16], const u8 y[16]) {
 #if X86_INTRINSICS
   asm("pmaddubsw\t%1,%0"

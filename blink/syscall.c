@@ -144,6 +144,44 @@ bool FLAG_statistics;
 #ifdef OWC_WASM
 static void OwcSpawnProbeExit(struct Machine *, int);
 
+static bool OwcClockIsMonotonicFamily(int clock) {
+  switch (clock) {
+    case CLOCK_MONOTONIC_LINUX:
+    case CLOCK_MONOTONIC_RAW_LINUX:
+    case CLOCK_MONOTONIC_COARSE_LINUX:
+    case CLOCK_BOOTTIME_LINUX:
+    case CLOCK_BOOTTIME_ALARM_LINUX:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool OwcClockIsRealtimeFamily(int clock) {
+  switch (clock) {
+    case CLOCK_REALTIME_LINUX:
+    case CLOCK_REALTIME_COARSE_LINUX:
+    case CLOCK_REALTIME_ALARM_LINUX:
+    case CLOCK_TAI_LINUX:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int OwcXlatClock(int clock, clock_t *sysclock) {
+  if (OwcClockIsMonotonicFamily(clock) || OwcClockIsRealtimeFamily(clock)) {
+    *sysclock = clock;
+    return 0;
+  }
+  LOGF("%s %d not supported yet", "clock", clock);
+  return einval();
+}
+
+static clockid_t OwcHostClockFromLinux(int clock) {
+  return OwcClockIsMonotonicFamily(clock) ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+}
+
 #define OWC_IP_MTU_LINUX              14
 #define OWC_IPV6_V6ONLY_LINUX         26
 #define OWC_PR_GET_KEEPCAPS_LINUX     7
@@ -2520,7 +2558,7 @@ static struct timespec OwcNs128ToTimespec(unsigned __int128 ns) {
 }
 
 static struct timespec OwcClockNow(int clock) {
-  return clock == CLOCK_MONOTONIC_LINUX ? GetMonotonic() : GetTime();
+  return OwcClockIsMonotonicFamily(clock) ? GetMonotonic() : GetTime();
 }
 
 static void OwcTimerfdUpdate(struct OwcTimerfd *tfd) {
@@ -2663,7 +2701,11 @@ static int OwcTimerfdGettime(struct Machine *m, struct OwcTimerfd *tfd,
 static i32 SysTimerfdCreate(struct Machine *m, i32 clockid, i32 flags) {
   int fildes, oflags;
   struct OwcTimerfd *tfd;
-  if (clockid != CLOCK_MONOTONIC_LINUX && clockid != CLOCK_REALTIME_LINUX) {
+  if (clockid != CLOCK_MONOTONIC_LINUX &&
+      clockid != CLOCK_REALTIME_LINUX &&
+      clockid != CLOCK_BOOTTIME_LINUX &&
+      clockid != CLOCK_REALTIME_ALARM_LINUX &&
+      clockid != CLOCK_BOOTTIME_ALARM_LINUX) {
     return einval();
   }
   if (flags & ~(OWC_TFD_CLOEXEC | OWC_TFD_NONBLOCK)) return einval();
@@ -7666,7 +7708,11 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
   clock_t sysclock;
   struct timespec req, rem;
   struct timespec_linux gtimespec;
+#ifdef OWC_WASM
+  if (OwcXlatClock(clock, &sysclock) == -1) return -1;
+#else
   if (XlatClock(clock, &sysclock) == -1) return -1;
+#endif
   if (flags & ~TIMER_ABSTIME_LINUX) return einval();
   if (CopyFromUserRead(m, &gtimespec, reqaddr, sizeof(gtimespec)) == -1) {
     return -1;
@@ -7676,30 +7722,34 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
 #ifdef OWC_COOP_SCHED
   if (OwcSchedIsActive()) {
     struct timespec deadline;
+    int schedclock;
     if (req.tv_sec < 0) return einval();
     if (!(0 <= req.tv_nsec && req.tv_nsec < 1000000000)) return einval();
+#ifdef OWC_WASM
+    schedclock = OwcClockIsMonotonicFamily(clock) ? CLOCK_MONOTONIC_LINUX
+                                                  : CLOCK_REALTIME_LINUX;
+#else
     if (clock != CLOCK_REALTIME_LINUX && clock != CLOCK_MONOTONIC_LINUX) {
       return einval();
     }
+    schedclock = clock;
+#endif
     if (flags & TIMER_ABSTIME_LINUX) {
       deadline = req;
     } else {
-      deadline = AddTime(clock == CLOCK_MONOTONIC_LINUX ? GetMonotonic()
-                                                         : GetTime(),
+      deadline = AddTime(schedclock == CLOCK_MONOTONIC_LINUX ? GetMonotonic()
+                                                              : GetTime(),
                          req);
     }
-    OwcSchedSleep(m, &deadline, clock);
+    OwcSchedSleep(m, &deadline, schedclock);
   }
 #endif
 TryAgain:
 #ifdef OWC_WASM
   if (flags & TIMER_ABSTIME_LINUX) {
     rc = enosys();
-  } else if (sysclock == CLOCK_REALTIME_LINUX ||
-             sysclock == CLOCK_MONOTONIC_LINUX) {
-    rc = nanosleep(&req, &rem);
   } else {
-    rc = einval();
+    rc = nanosleep(&req, &rem);
   }
 #else
 #if defined(TIMER_ABSTIME) && !defined(__OpenBSD__)
@@ -7863,9 +7913,8 @@ static int SysClockGettime(struct Machine *m, int clock, i64 ts) {
   struct timespec htimespec;
   struct timespec_linux gtimespec;
 #ifdef OWC_WASM
-  if (XlatClock(clock, &sysclock) == -1) return -1;
-  hostclock =
-      sysclock == CLOCK_MONOTONIC_LINUX ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+  if (OwcXlatClock(clock, &sysclock) == -1) return -1;
+  hostclock = OwcHostClockFromLinux(sysclock);
 #else
   if (clock == CLOCK_REALTIME_LINUX) {
     sysclock = CLOCK_REALTIME;
@@ -7904,10 +7953,13 @@ static int SysClockGetres(struct Machine *m, int clock, i64 ts) {
   clockid_t hostclock;
   struct timespec htimespec;
   struct timespec_linux gtimespec;
-  if (XlatClock(clock, &sysclock) == -1) return -1;
 #ifdef OWC_WASM
-  hostclock =
-      sysclock == CLOCK_MONOTONIC_LINUX ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+  if (OwcXlatClock(clock, &sysclock) == -1) return -1;
+#else
+  if (XlatClock(clock, &sysclock) == -1) return -1;
+#endif
+#ifdef OWC_WASM
+  hostclock = OwcHostClockFromLinux(sysclock);
 #else
   hostclock = sysclock;
 #endif

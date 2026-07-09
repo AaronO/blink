@@ -48,6 +48,7 @@ void OpSsePmulhw(P);
 void OpSsePmulld(P);
 void OpSsePmullw(P);
 void OpSsePmuludq(P);
+void OpSsePmovzx(P);
 void OpSsePor(P);
 void OpSsePsadbw(P);
 void OpSsePshufb(P);
@@ -79,6 +80,7 @@ void OpSsePunpckldq(P);
 void OpSsePunpcklqdq(P);
 void OpSsePunpcklwd(P);
 void OpSsePxor(P);
+void OpBlend(P);
 
 void MmxPcmpgtb(u8[8], const u8[8]);
 void MmxPcmpgtw(u8[8], const u8[8]);

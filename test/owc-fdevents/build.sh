@@ -7,7 +7,7 @@ ZIG="${ZIG:-/opt/homebrew/bin/zig}"
 
 mkdir -p "$OUT"
 
-for name in timerfd signalfd inotify; do
+for name in timerfd signalfd inotify epoll_timerfd boottime; do
   "$ZIG" cc -target x86_64-linux-musl -static -Os \
     "$ROOT/test/owc-fdevents/$name.c" \
     -o "$OUT/$name"

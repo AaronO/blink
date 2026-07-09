@@ -190,6 +190,35 @@ void OpBlendv(P) {
   IGNORE_RACES_END();
 }
 
+void OpBlend(P) {
+  int i;
+  u8 *p, q[16];
+  if (!Osz(rde)) OpUdImpl(m);
+  memcpy(q, GetModrmRegisterXmmPointerRead16(A), 16);
+  p = XmmRexrReg(m, rde);
+  IGNORE_RACES_START();
+  switch (Mopcode(rde)) {
+    case 0x30C:
+      for (i = 0; i < 4; ++i) {
+        if (uimm0 & (1u << i)) Write32(p + i * 4, Read32(q + i * 4));
+      }
+      break;
+    case 0x30D:
+      for (i = 0; i < 2; ++i) {
+        if (uimm0 & (1u << i)) Write64(p + i * 8, Read64(q + i * 8));
+      }
+      break;
+    case 0x30E:
+      for (i = 0; i < 8; ++i) {
+        if (uimm0 & (1u << i)) Write16(p + i * 2, Read16(q + i * 2));
+      }
+      break;
+    default:
+      OpUdImpl(m);
+  }
+  IGNORE_RACES_END();
+}
+
 static int GetSseRoundMode(struct Machine *m, u8 imm) {
   if (imm & 4) {
     return (m->mxcsr & kMxcsrRc) >> 13;
