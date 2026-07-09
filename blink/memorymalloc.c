@@ -1315,6 +1315,91 @@ MemoryDisappeared:
   return enomem();
 }
 
+static bool IsDontneedZeroable(struct System *s, i64 virt, u64 entry) {
+  struct FileMap *fm;
+  if (!(entry & PAGE_FILE)) return true;
+  fm = GetFileMap(s, virt);
+  return fm && fm->path && !strcmp(fm->path, "[heap]");
+}
+
+static bool ZeroDontneedPage(struct System *s, i64 virt, i64 end, u64 entry,
+                             bool *icache) {
+  u8 *page;
+  size_t size;
+  if (entry & PAGE_RSRV) return false;
+  if (!IsDontneedZeroable(s, virt, entry)) return false;
+  if (!(entry & PAGE_XD)) {
+    *icache = true;
+#ifndef DISABLE_JIT
+    if (!IsJitDisabled(&s->jit)) {
+      ResetJitPage(&s->jit, virt);
+    }
+#endif
+  }
+  size = MIN(4096, end - virt);
+  if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
+    page = FindHostPage(entry);
+  } else if (HasLinearMapping() &&
+             (entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
+                 (PAGE_HOST | PAGE_MAP)) {
+    page = ToHost(virt);
+  } else if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
+             (PAGE_HOST | PAGE_MAP | PAGE_MUG)) {
+    page = FindHostPage(entry);
+  } else {
+    return false;
+  }
+  memset(page, 0, size);
+  return true;
+}
+
+int AdviseDontneedVirtual(struct System *s, i64 virt, i64 size) {
+  u8 *mi;
+  u64 pt;
+  i64 ti, end, level;
+  bool icache, mutated;
+  if (!IsValidAddrSize(virt, size)) {
+    return einval();
+  }
+  if (!IsFullyMapped(s, virt, size)) {
+    LOGF("madvise(%#" PRIx64 ", %#" PRIx64 ") interval has unmapped pages",
+         virt, size);
+    return enomem();
+  }
+  icache = false;
+  mutated = false;
+  for (end = virt + size;;) {
+    for (pt = s->cr3, level = 39; level >= 12; level -= 9) {
+      ti = (virt >> level) & 511;
+      mi = GetPageAddress(s, pt, level == 39) + ti * 8;
+      pt = LoadPte(mi);
+      if (level > 12) {
+        if (!(pt & PAGE_V)) goto MemoryDisappeared;
+        continue;
+      }
+      for (;;) {
+        if (!(pt & PAGE_V)) goto MemoryDisappeared;
+        while (pt & PAGE_LOCKS) {
+          WaitForPageToNotBeLocked(s, virt, mi);
+          pt = LoadPte(mi);
+          if (!(pt & PAGE_V)) goto MemoryDisappeared;
+        }
+        mutated |= ZeroDontneedPage(s, virt, end, pt, &icache);
+        if ((virt += 4096) >= end) {
+          if (mutated || icache) {
+            InvalidateSystem(s, false, icache);
+          }
+          return 0;
+        }
+        if (++ti == 512) break;
+        pt = LoadPte((mi += 8));
+      }
+    }
+  }
+MemoryDisappeared:
+  return enomem();
+}
+
 int SyncVirtual(struct System *s, i64 virt, i64 size, int sysflags) {
   int rc;
   u8 *mi;
