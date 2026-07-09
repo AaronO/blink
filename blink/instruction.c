@@ -16,6 +16,8 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "blink/assert.h"
@@ -50,6 +52,20 @@ static int ReadInstruction(struct Machine *m, u8 *p, unsigned n) {
     memcpy(m->xedd, xedd, kInstructionBytes);
     return 0;
   } else {
+#ifdef OWC_RUBY_DEBUG_DECODE
+    {
+      unsigned i;
+      char buf[64];
+      int off = 0;
+      unsigned dn = n < 15 ? n : 15;
+      for (i = 0; i < dn; i++) {
+        off += snprintf(buf + off, sizeof(buf) - off, "%02x ", p[i]);
+      }
+      fprintf(stderr, "OWC_RUBY_DEBUG_DECODE: decode fail ip=%#" PRIx64
+                       " mode=%d bytes(n=%u): %s\n",
+              m->ip, m->mode.omode, n, buf);
+    }
+#endif
     return kMachineDecodeError;
   }
 }

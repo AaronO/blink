@@ -31,6 +31,7 @@
 #include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/signal.h"
+#include "blink/x86.h"
 
 void RestoreIp(struct Machine *m) {
   if (m) {
@@ -62,6 +63,14 @@ void DeliverSignalToUser(struct Machine *m, int sig, int code) {
 
 void HaltMachine(struct Machine *m, int code) {
   SIG_LOGF("HaltMachine(%d) at %#" PRIx64, code, m->ip);
+#ifdef OWC_RUBY_DEBUG_DECODE
+  if (code != kMachineExitTrap) {
+    fprintf(stderr,
+            "OWC_RUBY_DEBUG_DECODE: HaltMachine code=%d ip=%#" PRIx64
+            " oplen=%u cpl=%d flags_if=%d\n",
+            code, m->ip, m->oplen, Cpl(m), !!GetFlag(m->flags, FLAGS_IF));
+  }
+#endif
   switch ((m->trapno = code)) {
     case kMachineDivideError:
       RestoreIp(m);
@@ -133,6 +142,24 @@ void ThrowSegmentationFault(struct Machine *m, i64 va) {
 }
 
 void OpUdImpl(struct Machine *m) {
+#ifdef OWC_RUBY_DEBUG_DECODE
+  {
+    unsigned i;
+    char buf[64];
+    int off = 0;
+    unsigned dn = m->xedd ? m->xedd->length : 0;
+    if (dn > 15) dn = 15;
+    for (i = 0; i < dn; i++) {
+      off += snprintf(buf + off, sizeof(buf) - off, "%02x ",
+                       m->xedd->bytes[i]);
+    }
+    fprintf(stderr,
+            "OWC_RUBY_DEBUG_DECODE: OpUd ip=%#" PRIx64 " oplen=%u"
+            " rde=%#" PRIx64 " bytes(n=%u): %s\n",
+            m->ip, m->oplen, m->xedd ? (uint64_t)m->xedd->op.rde : 0, dn,
+            buf);
+  }
+#endif
   RestoreIp(m);
   HaltMachine(m, kMachineUndefinedInstruction);
 }
@@ -145,6 +172,23 @@ void OpHlt(P) {
   if (Cpl(m) == 0 && GetFlag(m->flags, FLAGS_IF)) {
     sched_yield();
   } else {
+#ifdef OWC_RUBY_DEBUG_DECODE
+    {
+      u8 *addr = LookupAddress2(m, m->ip - 1, PAGE_XD, 0);
+      fprintf(stderr,
+              "OWC_RUBY_DEBUG_DECODE: OpHlt at ip=%#" PRIx64
+              " lookup=%p\n",
+              m->ip - 1, (void *)addr);
+      if (addr) {
+        int i;
+        for (i = -8; i < 24; i++) {
+          u8 *p = LookupAddress2(m, m->ip - 1 + i, PAGE_XD, 0);
+          fprintf(stderr, "%02x ", p ? *p : 0xFF);
+        }
+        fprintf(stderr, "\n");
+      }
+    }
+#endif
     HaltMachine(m, kMachineHalt);
   }
 }

@@ -3839,6 +3839,12 @@ static int SysMprotect(struct Machine *m, i64 addr, u64 size, int prot) {
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
   END_NO_PAGE_FAULTS;
+#ifdef OWC_RUBY_DEBUG_DECODE
+  fprintf(stderr,
+          "OWC_RUBY_DEBUG_DECODE: mprotect addr=%#" PRIx64 " size=%#" PRIx64
+          " prot=%#x -> %d\n",
+          addr, size, prot, rc);
+#endif
   return rc;
 }
 
@@ -3861,6 +3867,12 @@ static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
   END_NO_PAGE_FAULTS;
+#ifdef OWC_RUBY_DEBUG_DECODE
+  fprintf(stderr,
+          "OWC_RUBY_DEBUG_DECODE: madvise addr=%#" PRIx64 " size=%#" PRIx64
+          " advice=%d -> %d\n",
+          addr, size, advice, rc);
+#endif
   return rc;
 }
 
@@ -3876,6 +3888,20 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
     if (addr > m->system->brk) {
       size = addr - m->system->brk;
       oldbrk = m->system->brk;
+      // Real Linux refuses to grow the break into address space that's
+      // already occupied by another mapping (e.g. musl's mallocng
+      // deliberately mmaps a PROT_NONE guard page right after the initial
+      // break specifically to make further brk() growth impossible, so it
+      // can rely exclusively on mmap() for its heap arenas). Silently
+      // reserving over such a mapping here would corrupt whatever owned
+      // it, so bail out early and return the unchanged break, matching
+      // the kernel's collision behavior instead of clobbering it.
+      if (!IsFullyUnmapped(m->system, oldbrk, size)) {
+        MEM_LOGF("brk(%#" PRIx64 ") blocked: [%" PRIx64 ",%" PRIx64
+                 ") is already mapped",
+                 addr, oldbrk, addr);
+        goto BrkDone;
+      }
       CleanseMemory(m->system, size);
       if (m->system->rss < GetMaxRss(m->system)) {
         if (size / 4096 + m->system->vss < GetMaxVss(m->system)) {
@@ -3906,10 +3932,15 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
       }
     }
   }
+BrkDone:
   rc = m->system->brk;
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
   END_NO_PAGE_FAULTS;
+#ifdef OWC_RUBY_DEBUG_DECODE
+  fprintf(stderr, "OWC_RUBY_DEBUG_DECODE: brk(%#" PRIx64 ") -> %#" PRIx64 "\n",
+          addr, rc);
+#endif
   return rc;
 }
 
@@ -4029,6 +4060,12 @@ static i64 SysMmap(struct Machine *m, i64 virt, u64 size, int prot, int flags,
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
   END_NO_PAGE_FAULTS;
+#ifdef OWC_RUBY_DEBUG_DECODE
+  fprintf(stderr,
+          "OWC_RUBY_DEBUG_DECODE: mmap virt=%#" PRIx64 " size=%#" PRIx64
+          " prot=%#x flags=%#x fd=%d off=%#" PRIx64 " -> %#" PRIx64 "\n",
+          virt, size, prot, flags, fildes, offset, res);
+#endif
   return res;
 }
 
@@ -4076,6 +4113,12 @@ static i64 SysMremap(struct Machine *m, i64 old_address, u64 old_size,
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
   END_NO_PAGE_FAULTS;
+#ifdef OWC_RUBY_DEBUG_DECODE
+  fprintf(stderr,
+          "OWC_RUBY_DEBUG_DECODE: mremap old=%#" PRIx64 " oldsz=%#" PRIx64
+          " newsz=%#" PRIx64 " flags=%#x new=%#" PRIx64 " -> %#" PRIx64 "\n",
+          old_address, old_size, (u64)new_size, flags, new_address, rc);
+#endif
   return rc;
 }
 
