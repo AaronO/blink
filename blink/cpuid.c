@@ -133,6 +133,9 @@ void OpCpuid(P) {
       cx |= 1 << 1;    // pclmulqdq
       cx |= 1 << 9;    // ssse3
       cx |= 1 << 23;   // popcnt
+      cx |= 1 << 26;   // xsave
+      cx |= 1 << 27;   // osxsave
+      cx |= 1 << 28;   // avx
       cx |= 1 << 30;   // rdrnd
       cx |= 0 << 25;   // aes
       cx |= 1 << 13;   // cmpxchg16b
@@ -162,6 +165,8 @@ void OpCpuid(P) {
       switch (Get32(m->cx)) {
         case 0:
           bx |= 1 << 0;   // fsgsbase
+          bx |= 1 << 3;   // bmi1
+          bx |= 1 << 5;   // avx2
           bx |= 1 << 9;   // erms
           bx |= 1 << 18;  // rdseed
           cx |= 1 << 22;  // rdpid

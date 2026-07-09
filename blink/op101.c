@@ -151,6 +151,19 @@ static void Lmsw(P) {
                    (Read16(GetModrmRegisterWordPointerRead2(A)) & 0xf);
 }
 
+static void Xgetbv(P) {
+  if (Get32(m->cx)) {
+    OpUdImpl(m);
+    return;
+  }
+  Put64(m->ax, 7);
+  Put64(m->dx, 0);
+}
+
+static void Xsetbv(P) {
+  OpUdImpl(m);
+}
+
 void Op101(P) {
   bool ismem;
   ismem = !IsModrmRegister(rde);
@@ -198,7 +211,16 @@ void Op101(P) {
       if (ismem) {
         LgdtMs(A);
       } else {
-        OpUdImpl(m);
+        switch (ModrmRm(rde)) {
+          case 0:
+            Xgetbv(A);
+            break;
+          case 1:
+            Xsetbv(A);
+            break;
+          default:
+            OpUdImpl(m);
+        }
       }
       break;
     case 3:

@@ -27,6 +27,7 @@ struct OwcJitMachineState {
   u32 flags;
   u8 weg[16][8];
   u8 xmm[16][16];
+  u8 ymmh[16][16];
   struct DescriptorCache seg[8];
   struct MachineFpu fpu;
   u32 mxcsr;
@@ -86,6 +87,7 @@ static void SnapshotMachineState(struct OwcJitMachineState *s,
   s->flags = m->flags;
   memcpy(s->weg, m->weg, sizeof(s->weg));
   memcpy(s->xmm, m->xmm, sizeof(s->xmm));
+  memcpy(s->ymmh, m->ymmh, sizeof(s->ymmh));
   memcpy(s->seg, m->seg, sizeof(s->seg));
   memcpy(&s->fpu, &m->fpu, sizeof(s->fpu));
   s->mxcsr = m->mxcsr;
@@ -97,6 +99,7 @@ static void RestoreMachineState(struct Machine *m,
   m->flags = s->flags;
   memcpy(m->weg, s->weg, sizeof(s->weg));
   memcpy(m->xmm, s->xmm, sizeof(s->xmm));
+  memcpy(m->ymmh, s->ymmh, sizeof(s->ymmh));
   memcpy(m->seg, s->seg, sizeof(s->seg));
   memcpy(&m->fpu, &s->fpu, sizeof(s->fpu));
   m->mxcsr = s->mxcsr;
@@ -110,6 +113,7 @@ static bool EqualMachineState(const struct OwcJitMachineState *a,
   return a->ip == b->ip && a->flags == b->flags &&
          !memcmp(a->weg, b->weg, sizeof(a->weg)) &&
          !memcmp(a->xmm, b->xmm, sizeof(a->xmm)) &&
+         !memcmp(a->ymmh, b->ymmh, sizeof(a->ymmh)) &&
          !memcmp(a->seg, b->seg, sizeof(a->seg)) &&
          !memcmp(&a->fpu, &b->fpu, sizeof(a->fpu)) && a->mxcsr == b->mxcsr;
 }

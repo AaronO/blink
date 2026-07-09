@@ -69,6 +69,16 @@ char *DisOpNqIbUdqIb(struct XedDecodedInst *x, char *p, const char *s) {
   return DisOp66(x, p, s, " %Nq Ib", " %Udq Ib");
 }
 
+char *DisOpFma(struct XedDecodedInst *x, char *p, const char *s) {
+  char *q = stpcpy(p, s);
+  if (Opcode(x->op.rde) & 1) {
+    stpcpy(q, Rexw(x->op.rde) ? "sd %Vsd Wsd" : "ss %Vss Wss");
+  } else {
+    stpcpy(q, Rexw(x->op.rde) ? "pd %Vpd Wpd" : "ps %Vps Wps");
+  }
+  return p;
+}
+
 char *DisOpVpsWpsVssWssVpdWpdVsdWsd(struct XedDecodedInst *x, char *p,
                                     const char *s) {
   char *q = stpcpy(p, s);
@@ -1212,6 +1222,7 @@ const char *DisSpecMap2(struct XedDecodedInst *x, char *p) {
     RCASE(0x14, "blendvps %Vps Wps");
     RCASE(0x15, "blendvpd %Vpd Wpd");
     RCASE(0x17, "ptest %Vdq Wdq");
+    RCASE(0x1A, "broadcastf128 %Vdq Mdq");
     RCASE(0x1C, DisOpPqQqVdqWdq(x, p, "pabsb"));
     RCASE(0x1D, DisOpPqQqVdqWdq(x, p, "pabsw"));
     RCASE(0x1E, DisOpPqQqVdqWdq(x, p, "pabsd"));
@@ -1242,6 +1253,36 @@ const char *DisSpecMap2(struct XedDecodedInst *x, char *p) {
     RCASE(0x3F, "pmaxud %Vdq Wdq");
     RCASE(0x40, "pmulld %Vdq Wdq");
     RCASE(0x41, "phminposuw %Vdq Wdq");
+    RCASE(0x45, Rexw(x->op.rde) ? "psrlvq %Vdq Wdq" : "psrlvd %Vdq Wdq");
+    RCASE(0x46, "psravd %Vdq Wdq");
+    RCASE(0x47, Rexw(x->op.rde) ? "psllvq %Vdq Wdq" : "psllvd %Vdq Wdq");
+    RCASE(0x5A, "broadcasti128 %Vdq Mdq");
+    RCASE(0x8C, Rexw(x->op.rde) ? "pmaskmovq %Vdq Wdq" : "pmaskmovd %Vdq Wdq");
+    RCASE(0x8E, Rexw(x->op.rde) ? "pmaskmovq Wdq %Vdq" : "pmaskmovd Wdq %Vdq");
+    RCASE(0x98, DisOpFma(x, p, "fmadd132"));
+    RCASE(0x99, DisOpFma(x, p, "fmadd132"));
+    RCASE(0x9A, DisOpFma(x, p, "fmsub132"));
+    RCASE(0x9B, DisOpFma(x, p, "fmsub132"));
+    RCASE(0x9C, DisOpFma(x, p, "fnmadd132"));
+    RCASE(0x9D, DisOpFma(x, p, "fnmadd132"));
+    RCASE(0x9E, DisOpFma(x, p, "fnmsub132"));
+    RCASE(0x9F, DisOpFma(x, p, "fnmsub132"));
+    RCASE(0xA8, DisOpFma(x, p, "fmadd213"));
+    RCASE(0xA9, DisOpFma(x, p, "fmadd213"));
+    RCASE(0xAA, DisOpFma(x, p, "fmsub213"));
+    RCASE(0xAB, DisOpFma(x, p, "fmsub213"));
+    RCASE(0xAC, DisOpFma(x, p, "fnmadd213"));
+    RCASE(0xAD, DisOpFma(x, p, "fnmadd213"));
+    RCASE(0xAE, DisOpFma(x, p, "fnmsub213"));
+    RCASE(0xAF, DisOpFma(x, p, "fnmsub213"));
+    RCASE(0xB8, DisOpFma(x, p, "fmadd231"));
+    RCASE(0xB9, DisOpFma(x, p, "fmadd231"));
+    RCASE(0xBA, DisOpFma(x, p, "fmsub231"));
+    RCASE(0xBB, DisOpFma(x, p, "fmsub231"));
+    RCASE(0xBC, DisOpFma(x, p, "fnmadd231"));
+    RCASE(0xBD, DisOpFma(x, p, "fnmadd231"));
+    RCASE(0xBE, DisOpFma(x, p, "fnmsub231"));
+    RCASE(0xBF, DisOpFma(x, p, "fnmsub231"));
     RCASE(0x80, "invept %Gq Mdq");
     RCASE(0x81, "invvpid %Gq Mdq");
     case 0xF0:
@@ -1258,6 +1299,27 @@ const char *DisSpecMap2(struct XedDecodedInst *x, char *p) {
         return "movbe M %Gvqp";
       }
       break;
+    case 0xF2:
+      if (!Osz(x->op.rde) && !Rep(x->op.rde)) {
+        return "andn %Gdqp %Bdqp Edqp";
+      } else {
+        return "wut";
+      }
+    case 0xF3:
+      if (!Osz(x->op.rde) && !Rep(x->op.rde)) {
+        switch (ModrmReg(x->op.rde)) {
+          case 1:
+            return "blsr %Bdqp Edqp";
+          case 2:
+            return "blsmsk %Bdqp Edqp";
+          case 3:
+            return "blsi %Bdqp Edqp";
+          default:
+            return "wut";
+        }
+      } else {
+        return "wut";
+      }
     case 0xF5:
       if (Rep(x->op.rde) == 2) {
         return "pdep %Gdqp %Bdqp Edqp";
@@ -1295,6 +1357,10 @@ const char *DisSpecMap2(struct XedDecodedInst *x, char *p) {
 
 const char *DisSpecMap3(struct XedDecodedInst *x, char *p) {
   switch (Opcode(x->op.rde)) {
+    case 0x00:
+      return Rexw(x->op.rde) ? "permq %Vdq Wdq Ib" : UNKNOWN;
+    RCASE(0x02, "pblendd %Vdq Wdq Ib");
+    RCASE(0x06, "vperm2f128");
     case 0x08:
       return Osz(x->op.rde) ? "roundps %Vps Wps Ib" : UNKNOWN;
     case 0x09:
@@ -1331,6 +1397,13 @@ const char *DisSpecMap3(struct XedDecodedInst *x, char *p) {
       } else {
         return "wut";
       }
+    RCASE(0x46, "vperm2i128");
+    case 0x4A:
+      return "blendvps %Vps Wps Ib";
+    case 0x4B:
+      return "blendvpd %Vpd Wpd Ib";
+    case 0x4C:
+      return "pblendvb %Vdq Wdq Ib";
     default:
       return UNKNOWN;
   }

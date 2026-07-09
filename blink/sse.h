@@ -26,6 +26,7 @@ void OpSsePavgb(P);
 void OpSsePavgw(P);
 void OpSsePcmpeqb(P);
 void OpSsePcmpeqd(P);
+void OpSsePcmpeqq(P);
 void OpSsePcmpeqw(P);
 void OpSsePcmpgtb(P);
 void OpSsePcmpgtd(P);
