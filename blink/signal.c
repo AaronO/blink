@@ -41,6 +41,16 @@ struct SignalFrame {
   struct siginfo_linux si;
   struct ucontext_linux uc;
   struct fpstate_linux fp;
+  // High 128 bits of the YMM register file (AVX/AVX2). This is blink
+  // internal state, not part of the real Linux fpstate/XSAVE ABI that's
+  // exposed to the guest -- it exists purely so DeliverSignal() /
+  // SigRestore() round-trip m->ymmh[] across a signal the same way they
+  // already round-trip m->xmm[] via sf.fp.xmm. Without this, any signal
+  // delivered while a guest has live YMM state (e.g. Go's SIGURG-based
+  // async goroutine preemption interrupting AVX2 code such as
+  // crypto/internal/fips140/sha256.blockAVX2) silently zeroes the upper
+  // half of every YMM register on return from the handler.
+  u8 ymmh[16][16];
 };
 
 bool IsSignalIgnoredByDefault(int sig) {
@@ -119,6 +129,7 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
   }
 #endif
   memcpy(sf.fp.xmm, m->xmm, sizeof(sf.fp.xmm));
+  memcpy(sf.ymmh, m->ymmh, sizeof(sf.ymmh));
   // set the thread signal mask to the one specified by the signal
   // handler. by default, the signal being delivered will be added
   // within the mask unless the guest program specifies SA_NODEFER
@@ -217,6 +228,7 @@ void SigRestore(struct Machine *m) {
   }
 #endif
   memcpy(m->xmm, sf.fp.xmm, sizeof(sf.fp.xmm));
+  memcpy(m->ymmh, sf.ymmh, sizeof(m->ymmh));
   m->restored = true;
   atomic_store_explicit(&m->attention, true, memory_order_release);
 }
