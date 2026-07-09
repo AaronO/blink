@@ -16,6 +16,8 @@ const harness = process.env.BLINK_PERF_HARNESS ||
   path.join(owcRoot, 'scripts/blink-node-harness.mjs');
 const outDir = path.join(root, 'o/perf');
 const perfBin = path.join(outDir, 'compute_sse');
+const mixBin = path.join(outDir, 'compute_mix');
+const mixHostBin = path.join(outDir, 'compute_mix_host');
 const busybox = path.join(root, 'o/coop/owc-threaded/busybox');
 const goHello = path.join(root, 'o/coop/owc-threaded/go_hello');
 const exit42 = path.join(owcRoot, 'src/tests/fixtures/elf/exit42');
@@ -68,6 +70,22 @@ function ensureFixtures() {
     '-o',
     perfBin,
   ]);
+  const mixSrc = path.join(root, 'test/owc-perf/compute_mix.c');
+  runChecked(zig, [
+    'cc',
+    '-target',
+    'x86_64-linux-musl',
+    '-static',
+    '-O2',
+    '-march=x86_64',
+    '-mno-sse4.1',
+    '-mno-avx',
+    mixSrc,
+    '-o',
+    mixBin,
+  ]);
+  // Host-native build of the same source: the true "no emulation" baseline.
+  runChecked(process.env.HOST_CC || 'cc', ['-O2', mixSrc, '-o', mixHostBin]);
   if (!fs.existsSync(busyboxInput)) {
     const lines = [];
     for (let i = 0; i < 6000; ++i) {
@@ -186,6 +204,7 @@ function taskMatrix() {
     { name: 'startup_exit42', elf: exit42, args: [], expect: 42 },
     { name: 'startup_hello', elf: hello, args: [] },
     { name: 'compute_sse', elf: perfBin, args: ['3000000'] },
+    { name: 'compute_mix', elf: mixBin, hostBin: mixHostBin, args: ['400'] },
     {
       name: 'busybox_grep_sort',
       elf: busybox,
@@ -205,6 +224,14 @@ function taskMatrix() {
 }
 
 function runOne(task, mode) {
+  if (mode.engine === 'host') {
+    return timed(task.hostBin, task.args, {
+      name: `${task.name}/${mode.name}`,
+      expect: task.expect,
+      env: mode.env,
+      input: task.input,
+    });
+  }
   if (mode.engine === 'native') {
     return timed(nativeBlink, nativeArgs(mode.jit, task.elf, task.args), {
       name: `${task.name}/${mode.name}`,
@@ -259,6 +286,7 @@ function summarize(samples) {
 function main() {
   ensureFixtures();
   const modes = [
+    { name: 'host_native', engine: 'host' },
     { name: 'native_jit_on', engine: 'native', jit: true },
     { name: 'native_jit_off', engine: 'native', jit: false },
     { name: 'wasm_jit_on', engine: 'wasm', jit: true },
@@ -268,6 +296,7 @@ function main() {
   for (const task of taskMatrix()) {
     for (const mode of modes) {
       if (task.skipNative && mode.engine === 'native') continue;
+      if (mode.engine === 'host' && !task.hostBin) continue;
       for (let i = 0; i < warmups; ++i) runOne(task, mode);
       const samples = [];
       for (let i = 0; i < runs; ++i) samples.push(runOne(task, mode));
