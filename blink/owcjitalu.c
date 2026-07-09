@@ -9,13 +9,24 @@
 // at all — but under OWC_JIT that machinery was inert because Jitter()
 // is a no-op and AddPath() always records the generic dispatch handler.
 //
-// OwcJitPickOp() runs at path-record time: for the ALU op families it
-// consults GetNeededFlags() and records one of the whole-instruction
-// variants below instead of the generic handler. The block-level
-// owc_flags_stale mask tracks which status flags a variant may leave
-// stale at block end so OWC_JIT_VERIFY can ignore exactly those bits
-// (guest-visible correctness is guaranteed by the liveness crawl:
-// a stale bit by construction has no reader before its next clobber).
+// OwcJitPickOp() runs at path-record time: for the pure-arithmetic ALU
+// op families (add/or/adc/sbb/and/sub/xor — never cmp/test) it consults
+// GetNeededFlags() and records one of the whole-instruction variants
+// below instead of the generic handler. The block-level owc_flags_stale
+// mask tracks which status flags a variant may leave stale at block end
+// so OWC_JIT_VERIFY can ignore exactly those bits (guest-visible
+// correctness is guaranteed by the liveness crawl: a stale bit by
+// construction has no reader before its next clobber).
+//
+// cmp/test opcodes are deliberately excluded and always fall through to
+// GetOp(Mopcode(rde)) (OpAluCmp/OpAluTest/OpAlui/OpTest in machine.c and
+// alui.c): those handlers already contain FuseBranchCmp/FuseBranchTest,
+// which fold a cmp/test immediately followed by a conditional jump into
+// a single compare-and-branch that never materializes flags at all —
+// strictly cheaper than any flags-computing variant here, and a much
+// more common pattern (every loop condition) than a bare cmp/test whose
+// flags are read some other way. Recording a flags-computing handler
+// for these ops would silently defeat that fusion.
 #include "blink/builtin.h"
 
 #if defined(HAVE_JIT) && defined(OWC_JIT)
@@ -75,25 +86,6 @@ static void AluImmRm(P, aluop_f f) {
   WriteRegisterOrMemoryBW(rde, p, f(m, ReadRegisterOrMemoryBW(rde, p), uimm0));
 }
 
-// read-only forms (cmp/test): compute flags, discard result
-static void AluRoRmR(P, aluop_f f) {
-  i64 x = ReadRegisterOrMemoryBW(rde, GetModrmReadBW(A));
-  f(m, x, ReadRegisterBW(rde, RexrRegPtr(m, rde)));
-}
-
-static void AluRoRegRm(P, aluop_f f) {
-  i64 y = ReadRegisterOrMemoryBW(rde, GetModrmReadBW(A));
-  f(m, ReadRegisterBW(rde, RexrRegPtr(m, rde)), y);
-}
-
-static void AluRoRmImm(P, aluop_f f) {
-  f(m, ReadRegisterOrMemoryBW(rde, GetModrmReadBW(A)), uimm0);
-}
-
-static void AluRoAcc(P, aluop_f f) {
-  f(m, ReadRegisterBW(rde, m->ax), uimm0);
-}
-
 // exported variants (recorded into OJIT blocks)
 
 static void OwcOpAluRmRFast(P) {
@@ -119,39 +111,6 @@ static void OwcOpAluiFast(P) {
 }
 static void OwcOpAluiJust(P) {
   AluImmRm(A, kJustAlu[ModrmReg(rde)]);
-}
-static void OwcOpCmpRmRFast(P) {
-  AluRoRmR(A, kAluFast[ALU_SUB][RegLog2(rde)]);
-}
-static void OwcOpCmpRegRmFast(P) {
-  AluRoRegRm(A, kAluFast[ALU_SUB][RegLog2(rde)]);
-}
-static void OwcOpCmpAccFast(P) {
-  AluRoAcc(A, kAluFast[ALU_SUB][RegLog2(rde)]);
-}
-static void OwcOpCmpiFast(P) {
-  AluRoRmImm(A, kAluFast[ALU_SUB][RegLog2(rde)]);
-}
-static void OwcOpTestRmRFast(P) {
-  AluRoRmR(A, kAluFast[ALU_AND][RegLog2(rde)]);
-}
-static void OwcOpTestAccFast(P) {
-  AluRoAcc(A, kAluFast[ALU_AND][RegLog2(rde)]);
-}
-static void OwcOpTestiFast(P) {
-  AluRoRmImm(A, kAluFast[ALU_AND][RegLog2(rde)]);
-}
-
-// flags fully dead: preserve only the fault semantics of the rm read
-static void OwcOpRoRmJust(P) {
-  if (!IsModrmRegister(rde)) {
-    ReadRegisterOrMemoryBW(rde, GetModrmReadBW(A));
-  }
-}
-
-// flags fully dead, register/immediate operands only: nothing to do
-static void OwcOpRoNopJust(P) {
-  (void)m;
 }
 
 static bool FlagElimDisabled(void) {
@@ -230,43 +189,14 @@ nexgen32e_f OwcJitPickOp(P) {
       fast = OwcOpAluAccFast;
       just = OwcOpAluAccJust;
       break;
-    case 0x038:  // cmp rm,r
-    case 0x039:
-      fast = OwcOpCmpRmRFast;
-      just = OwcOpRoRmJust;
-      break;
-    case 0x03A:  // cmp r,rm
-    case 0x03B:
-      fast = OwcOpCmpRegRmFast;
-      just = OwcOpRoRmJust;
-      break;
-    case 0x03C:  // cmp ax,imm
-    case 0x03D:
-      fast = OwcOpCmpAccFast;
-      just = OwcOpRoNopJust;
-      break;
-    case 0x080:  // alu rm,imm group
-    case 0x081:
+    case 0x080:  // alu rm,imm group (cmp handled by the generic OpAlui path,
+    case 0x081:  // see the note above OwcJitPickOp)
     case 0x082:
     case 0x083:
       if (Lock(rde) && !IsModrmRegister(rde)) break;
-      if (ModrmReg(rde) == ALU_CMP) {
-        fast = OwcOpCmpiFast;
-        just = OwcOpRoRmJust;
-      } else {
-        fast = OwcOpAluiFast;
-        just = OwcOpAluiJust;
-      }
-      break;
-    case 0x084:  // test rm,r
-    case 0x085:
-      fast = OwcOpTestRmRFast;
-      just = OwcOpRoRmJust;
-      break;
-    case 0x0A8:  // test ax,imm
-    case 0x0A9:
-      fast = OwcOpTestAccFast;
-      just = OwcOpRoNopJust;
+      if (ModrmReg(rde) == ALU_CMP) break;
+      fast = OwcOpAluiFast;
+      just = OwcOpAluiJust;
       break;
     default:
       break;
