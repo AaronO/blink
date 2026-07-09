@@ -24,6 +24,30 @@ static int OwcLen(const char *s) {
   return s ? strlen(s) : 0;
 }
 
+static const char *OwcDevfsPath(const char *path, char buf[PATH_MAX]) {
+  int len;
+  if (!path) return path;
+  if (!strcmp(path, "/null")) return "/dev/null";
+  if (!strcmp(path, "/zero")) return "/dev/zero";
+  if (!strcmp(path, "/random")) return "/dev/random";
+  if (!strcmp(path, "/urandom")) return "/dev/urandom";
+  if (!strcmp(path, "/tty")) return "/dev/tty";
+  if (!strcmp(path, "/console")) return "/dev/console";
+  if (!strcmp(path, "/stdin")) return "/dev/stdin";
+  if (!strcmp(path, "/stdout")) return "/dev/stdout";
+  if (!strcmp(path, "/stderr")) return "/dev/stderr";
+  if (!strcmp(path, "/fd")) return "/dev/fd";
+  if (!strncmp(path, "/fd/", 4)) {
+    len = OwcLen(path);
+    if (len + 4 < PATH_MAX) {
+      memcpy(buf, "/dev", 4);
+      memcpy(buf + 4, path, len + 1);
+      return buf;
+    }
+  }
+  return path;
+}
+
 static pid_t OwcPositivePid(void) {
   pid_t pid;
   pid = OwcImportGetpid();
@@ -250,8 +274,10 @@ void OwcStatToHost(struct stat *st, const u8 *buf) {
 
 int OwcStatPath(const char *path, struct stat *st, bool follow) {
   u8 buf[OWC_STAT_SIZE];
-  int rc = follow ? OwcImportStat(path, OwcLen(path), buf)
-                  : OwcImportLstat(path, OwcLen(path), buf);
+  char pathbuf[PATH_MAX];
+  const char *hostpath = OwcDevfsPath(path, pathbuf);
+  int rc = follow ? OwcImportStat(hostpath, OwcLen(hostpath), buf)
+                  : OwcImportLstat(hostpath, OwcLen(hostpath), buf);
   if (rc < 0) return OwcErrno(rc);
   OwcStatToHost(st, buf);
   return 0;
@@ -266,7 +292,9 @@ int OwcFstat(int fd, struct stat *st) {
 }
 
 int OwcOpen(const char *path, int flags, int mode) {
-  return OwcReturn(OwcImportOpen(path, OwcLen(path), flags, mode));
+  char pathbuf[PATH_MAX];
+  const char *hostpath = OwcDevfsPath(path, pathbuf);
+  return OwcReturn(OwcImportOpen(hostpath, OwcLen(hostpath), flags, mode));
 }
 
 int OwcClose(int fd) {
@@ -327,12 +355,16 @@ int OwcSymlink(const char *target, const char *linkpath) {
 }
 
 ssize_t OwcReadlink(const char *path, char *buf, size_t buflen) {
+  char pathbuf[PATH_MAX];
+  const char *hostpath = OwcDevfsPath(path, pathbuf);
   return OwcReturnSsize(
-      OwcImportReadlink(path, OwcLen(path), buf, buflen));
+      OwcImportReadlink(hostpath, OwcLen(hostpath), buf, buflen));
 }
 
 int OwcAccess(const char *path, int amode) {
-  return OwcReturn(OwcImportAccess(path, OwcLen(path), amode));
+  char pathbuf[PATH_MAX];
+  const char *hostpath = OwcDevfsPath(path, pathbuf);
+  return OwcReturn(OwcImportAccess(hostpath, OwcLen(hostpath), amode));
 }
 
 int OwcChmod(const char *path, mode_t mode) {
@@ -385,7 +417,13 @@ int OwcPoll(struct pollfd *fds, nfds_t nfds, int timeout) {
 
 int OwcTtyWinsize(int fd, struct winsize *ws) {
   u8 out[4];
-  int rc = OwcImportTtyWinsize(fd, out);
+  int rc;
+  if (!ws) {
+    errno = EFAULT;
+    return -1;
+  }
+  if ((rc = OwcTtyIsatty(fd)) <= 0) return -1;
+  rc = OwcImportTtyWinsize(fd, out);
   if (rc < 0) return OwcErrno(rc);
   memset(ws, 0, sizeof(*ws));
   ws->ws_row = Read16(out);

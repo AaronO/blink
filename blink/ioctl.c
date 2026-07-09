@@ -263,6 +263,26 @@ static int IoctlTiocnotty(int fildes) {
 }
 #endif
 
+#ifdef OWC_WASM
+static int IsOwcTtyIoctl(u64 request) {
+  switch (request) {
+    case TIOCGWINSZ_LINUX:
+    case TCGETS_LINUX:
+    case TCSETS_LINUX:
+    case TCSETSW_LINUX:
+    case TCSETSF_LINUX:
+    case TIOCGPGRP_LINUX:
+    case TIOCSPGRP_LINUX:
+    case TIOCGSID_LINUX:
+    case TIOCSCTTY_LINUX:
+    case TIOCNOTTY_LINUX:
+      return 1;
+    default:
+      return 0;
+  }
+}
+#endif
+
 static int XlatFlushQueue(int queue) {
   switch (queue) {
     case TCIFLUSH_LINUX:
@@ -324,10 +344,16 @@ static int IoctlTiocsti(struct Machine *m, int fildes, i64 addr) {
 
 int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
   struct Fd *fd;
+#ifdef OWC_WASM
+  int ttyfildes;
+#endif
   int (*tcgetattr_impl)(int, struct termios *);
   int (*tcsetattr_impl)(int, int, const struct termios *);
   int (*tcgetwinsize_impl)(int, struct winsize *);
   int (*tcsetwinsize_impl)(int, const struct winsize *);
+#ifdef OWC_WASM
+  ttyfildes = fildes;
+#endif
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
@@ -335,6 +361,9 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
     unassert(tcsetattr_impl = fd->cb->tcsetattr);
     unassert(tcgetwinsize_impl = fd->cb->tcgetwinsize);
     unassert(tcsetwinsize_impl = fd->cb->tcsetwinsize);
+#ifdef OWC_WASM
+    ttyfildes = fd->fildes;
+#endif
   } else {
     tcsetattr_impl = 0;
     tcgetattr_impl = 0;
@@ -342,24 +371,63 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
     tcsetwinsize_impl = 0;
   }
   UNLOCK(&m->system->fds.lock);
+#ifdef OWC_WASM
+  if (!fd &&
+      (!IsOwcTtyIoctl(request) || OwcTtyIsatty(ttyfildes) <= 0)) {
+    return -1;
+  }
+#else
   if (!fd) return -1;
+#endif
   switch (request) {
     case TIOCGWINSZ_LINUX:
+#ifdef OWC_WASM
+      return IoctlTiocgwinsz(m, ttyfildes, addr, OwcTtyWinsize);
+#else
       return IoctlTiocgwinsz(m, fildes, addr, tcgetwinsize_impl);
+#endif
     case TIOCSWINSZ_LINUX:
+#ifdef OWC_WASM
+      return IoctlTiocswinsz(m, ttyfildes, addr, tcsetwinsize_impl);
+#else
       return IoctlTiocswinsz(m, fildes, addr, tcsetwinsize_impl);
+#endif
     case TCGETS_LINUX:
+#ifdef OWC_WASM
+      return IoctlTcgets(m, ttyfildes, addr, tcgetattr_impl);
+#else
       return IoctlTcgets(m, fildes, addr, tcgetattr_impl);
+#endif
     case TCSETS_LINUX:
+#ifdef OWC_WASM
+      return IoctlTcsets(m, ttyfildes, TCSANOW, addr, tcsetattr_impl);
+#else
       return IoctlTcsets(m, fildes, TCSANOW, addr, tcsetattr_impl);
+#endif
     case TCSETSW_LINUX:
+#ifdef OWC_WASM
+      return IoctlTcsets(m, ttyfildes, TCSADRAIN, addr, tcsetattr_impl);
+#else
       return IoctlTcsets(m, fildes, TCSADRAIN, addr, tcsetattr_impl);
+#endif
     case TCSETSF_LINUX:
+#ifdef OWC_WASM
+      return IoctlTcsets(m, ttyfildes, TCSAFLUSH, addr, tcsetattr_impl);
+#else
       return IoctlTcsets(m, fildes, TCSAFLUSH, addr, tcsetattr_impl);
+#endif
     case TIOCGPGRP_LINUX:
+#ifdef OWC_WASM
+      return IoctlTiocgpgrp(m, ttyfildes, addr);
+#else
       return IoctlTiocgpgrp(m, fildes, addr);
+#endif
     case TIOCSPGRP_LINUX:
+#ifdef OWC_WASM
+      return IoctlTiocspgrp(m, ttyfildes, addr);
+#else
       return IoctlTiocspgrp(m, fildes, addr);
+#endif
 #ifndef DISABLE_NONPOSIX
     case FIONBIO_LINUX:
       return IoctlFionbio(m, fildes);
@@ -373,12 +441,16 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
     case TCXONC_LINUX:
       return IoctlTcxonc(m, fildes, addr);
     case TIOCGSID_LINUX:
+#ifdef OWC_WASM
+      return IoctlTiocgsid(m, ttyfildes, addr);
+#else
       return IoctlTiocgsid(m, fildes, addr);
+#endif
 #ifdef OWC_WASM
     case TIOCSCTTY_LINUX:
-      return IoctlTiocsctty(fildes);
+      return IoctlTiocsctty(ttyfildes);
     case TIOCNOTTY_LINUX:
-      return IoctlTiocnotty(fildes);
+      return IoctlTiocnotty(ttyfildes);
 #endif
     case TCFLSH_LINUX:
       return IoctlTcflsh(m, fildes, addr);

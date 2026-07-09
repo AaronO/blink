@@ -20,19 +20,44 @@ static void check(int cond, const char *what) {
   }
 }
 
-int main(void) {
-  int fd;
+static void die_fd(const char *call, const char *name) {
+  fprintf(stderr, "%s on %s: %s\n", call, name, strerror(errno));
+  exit(1);
+}
+
+static void check_fd(int fd, const char *name) {
   pid_t pgrp;
   pid_t sid;
+  struct termios tio;
+
+  pgrp = tcgetpgrp(fd);
+  if (pgrp == -1) die_fd("tcgetpgrp", name);
+  check(pgrp > 0, "foreground pgrp is positive");
+
+  if (tcgetattr(fd, &tio) == -1) die_fd("tcgetattr", name);
+
+  sid = tcgetsid(fd);
+  if (sid == -1) die_fd("tcgetsid", name);
+  check(sid > 0, "session id is positive");
+}
+
+int main(void) {
+  int fd;
+  int i;
+  pid_t pgrp;
   pid_t self_pgrp;
+  const char *stdio_name[3] = {"fd 0", "fd 1", "fd 2"};
   struct termios tio;
   struct termios raw;
   struct termios got;
 
-  fd = open("/dev/tty", O_RDWR | O_NOCTTY);
-  if (fd == -1) {
-    fd = 0;
+  for (i = 0; i < 3; ++i) {
+    check_fd(i, stdio_name[i]);
   }
+
+  fd = open("/dev/tty", O_RDWR | O_NOCTTY);
+  if (fd == -1) die("open /dev/tty");
+  check_fd(fd, "/dev/tty");
 
   pgrp = tcgetpgrp(fd);
   if (pgrp == -1) die("tcgetpgrp");
@@ -46,9 +71,6 @@ int main(void) {
   pgrp = tcgetpgrp(fd);
   if (pgrp == -1) die("tcgetpgrp after tcsetpgrp");
   check(pgrp == self_pgrp, "foreground pgrp follows tcsetpgrp");
-
-  if (ioctl(fd, TIOCGSID, &sid) == -1) die("ioctl TIOCGSID");
-  check(sid > 0, "session id is positive");
 
   if (tcgetattr(fd, &tio) == -1) die("tcgetattr");
   check(tio.c_iflag & ICRNL, "default ICRNL");

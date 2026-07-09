@@ -2688,52 +2688,56 @@ int VfsMsync(void *addr, size_t len, int flags) {
 }
 
 int VfsTcgetattr(int fd, struct termios *termios_p) {
+#ifndef OWC_WASM
   struct VfsInfo *info;
   int ret;
+#endif
   VFS_LOGF("VfsTcgetattr(%d, %p)", fd, termios_p);
   if (termios_p == NULL) {
     return efault();
   }
+#ifdef OWC_WASM
+  return OwcTtyGetattr(fd, termios_p);
+#else
   if (VfsGetFd(fd, &info) == -1) {
     return -1;
   }
-#ifdef OWC_WASM
-  ret = OwcTtyGetattr(fd, termios_p);
-#else
   if (info->device->ops->Tcgetattr) {
     ret = info->device->ops->Tcgetattr(info, termios_p);
   } else {
     errno = ENOTTY;
     ret = -1;
   }
-#endif
   unassert(!VfsFreeInfo(info));
   return ret;
+#endif
 }
 
 int VfsTcsetattr(int fd, int optional_actions,
                  const struct termios *termios_p) {
+#ifndef OWC_WASM
   struct VfsInfo *info;
   int ret;
+#endif
   VFS_LOGF("VfsTcsetattr(%d, %d, %p)", fd, optional_actions, termios_p);
   if (termios_p == NULL) {
     return efault();
   }
+#ifdef OWC_WASM
+  return OwcTtySetattr(fd, optional_actions, termios_p);
+#else
   if (VfsGetFd(fd, &info) == -1) {
     return -1;
   }
-#ifdef OWC_WASM
-  ret = OwcTtySetattr(fd, optional_actions, termios_p);
-#else
   if (info->device->ops->Tcsetattr) {
     ret = info->device->ops->Tcsetattr(info, optional_actions, termios_p);
   } else {
     errno = ENOTTY;
     ret = -1;
   }
-#endif
   unassert(!VfsFreeInfo(info));
   return ret;
+#endif
 }
 
 int VfsTcflush(int fd, int queue_selector) {
@@ -2805,66 +2809,72 @@ int VfsTcflow(int fd, int action) {
 }
 
 pid_t VfsTcgetsid(int fd) {
+#ifndef OWC_WASM
   struct VfsInfo *info;
   int ret;
+#endif
   VFS_LOGF("VfsTcgetsid(%d)", fd);
+#ifdef OWC_WASM
+  return OwcTtyGetsid(fd);
+#else
   if (VfsGetFd(fd, &info) == -1) {
     return -1;
   }
-#ifdef OWC_WASM
-  ret = OwcTtyGetsid(fd);
-#else
   if (info->device->ops->Tcgetsid) {
     ret = info->device->ops->Tcgetsid(info);
   } else {
     errno = ENOTTY;
     ret = -1;
   }
-#endif
   unassert(!VfsFreeInfo(info));
   return ret;
+#endif
 }
 
 pid_t VfsTcgetpgrp(int fd) {
+#ifndef OWC_WASM
   struct VfsInfo *info;
   int ret;
+#endif
   VFS_LOGF("VfsTcgetpgrp(%d)", fd);
+#ifdef OWC_WASM
+  return OwcTtyGetpgrp(fd);
+#else
   if (VfsGetFd(fd, &info) == -1) {
     return -1;
   }
-#ifdef OWC_WASM
-  ret = OwcTtyGetpgrp(fd);
-#else
   if (info->device->ops->Tcgetpgrp) {
     ret = info->device->ops->Tcgetpgrp(info);
   } else {
     errno = ENOTTY;
     ret = -1;
   }
-#endif
   unassert(!VfsFreeInfo(info));
   return ret;
+#endif
 }
 
 int VfsTcsetpgrp(int fd, pid_t pgrp_id) {
+#ifndef OWC_WASM
   struct VfsInfo *info;
   int ret;
+#endif
   VFS_LOGF("VfsTcsetpgrp(%d, %d)", fd, pgrp_id);
+#ifdef OWC_WASM
+  return OwcTtySetpgrp(fd, pgrp_id);
+#else
   if (VfsGetFd(fd, &info) == -1) {
     return -1;
   }
-#ifdef OWC_WASM
-  ret = OwcTtySetpgrp(fd, pgrp_id);
-#else
   if (info->device->ops->Tcsetpgrp) {
     ret = info->device->ops->Tcsetpgrp(info, pgrp_id);
   } else {
     errno = ENOTTY;
     ret = -1;
   }
-#endif
   unassert(!VfsFreeInfo(info));
   return ret;
+#endif
 }
 
 #ifdef HAVE_SOCKATMARK
