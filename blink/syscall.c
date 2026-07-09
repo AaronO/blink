@@ -2802,12 +2802,30 @@ static int SysMprotect(struct Machine *m, i64 addr, u64 size, int prot) {
   return rc;
 }
 
+extern int AdviseDontneedVirtual(struct System *, i64, i64);
+
 static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
-  return 0;
+  static const int MADV_DONTNEED_LINUX = 4;
+  int rc;
+  u64 size;
+  if (addr & 4095) return einval();
+  if (!len) return 0;
+  if (len > 0x1000000000000) return einval();
+  if (len > UINT64_MAX - 4095) return einval();
+  size = ROUNDUP(len, 4096);
+  if (size > NUMERIC_MAX(i64)) return einval();
+  if (advice != MADV_DONTNEED_LINUX) return 0;
+  BEGIN_NO_PAGE_FAULTS;
+  LOCK(&m->system->mmap_lock);
+  rc = AdviseDontneedVirtual(m->system, addr, size);
+  unassert(CheckMemoryInvariants(m->system));
+  UNLOCK(&m->system->mmap_lock);
+  END_NO_PAGE_FAULTS;
+  return rc;
 }
 
 static i64 SysBrk(struct Machine *m, i64 addr) {
-  i64 rc, size;
+  i64 rc, size, oldbrk;
   long pagesize;
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
@@ -2817,20 +2835,21 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
   if (addr >= kNullSize) {
     if (addr > m->system->brk) {
       size = addr - m->system->brk;
+      oldbrk = m->system->brk;
       CleanseMemory(m->system, size);
       if (m->system->rss < GetMaxRss(m->system)) {
         if (size / 4096 + m->system->vss < GetMaxVss(m->system)) {
-          if (ReserveVirtual(m->system, m->system->brk, addr - m->system->brk,
+          if (ReserveVirtual(m->system, oldbrk, size,
                              PAGE_FILE | PAGE_RW | PAGE_U | PAGE_XD, -1, 0, 0,
                              0) != -1) {
-            if (!m->system->brkchanged) {
-              unassert(AddFileMap(m->system, m->system->brk,
-                                  addr - m->system->brk, "[heap]", -1));
+            if (AddFileMap(m->system, oldbrk, size, "[heap]", -1)) {
               m->system->brkchanged = true;
+              MEM_LOGF("increased break %" PRIx64 " -> %" PRIx64, oldbrk,
+                       addr);
+              m->system->brk = addr;
+            } else {
+              FreeVirtual(m->system, oldbrk, size);
             }
-            MEM_LOGF("increased break %" PRIx64 " -> %" PRIx64, m->system->brk,
-                     addr);
-            m->system->brk = addr;
           }
         } else {
           LOGF("not enough virtual memory (%lx / %#lx pages) to map size "
