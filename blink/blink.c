@@ -448,6 +448,9 @@ int main(int argc, char *argv[]) {
   LogInit(FLAG_logpath);
 #endif
   optind_ = 0;
+#ifndef DISABLE_STRACE
+  if (getenv("BLINK_STRACE")) FLAG_strace = atoi(getenv("BLINK_STRACE"));
+#endif
   if (argc < 1 || !argv[0]) {
     WriteErrorString("error: missing guest ELF path\n");
     exit(EXIT_FAILURE);
