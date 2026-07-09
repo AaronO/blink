@@ -411,6 +411,8 @@ __attribute__((import_module("owc"), import_name("socket_close"))) int32_t
 OwcImportSocketClose(int32_t);
 __attribute__((import_module("owc"), import_name("dns_resolve"))) int32_t
 OwcImportDnsResolve(const char *, int32_t, void *, int32_t);
+__attribute__((import_module("owc"), import_name("napi"))) int32_t
+OwcImportNapi(int32_t, int32_t, int32_t, const void *, int32_t);
 
 struct OwcSpawnResult {
   int exit_code;
@@ -474,6 +476,9 @@ ssize_t OwcSocketSend(int, const void *, size_t, int);
 ssize_t OwcSocketRecv(int, void *, size_t, int);
 int OwcSocketClose(int);
 int OwcDnsResolve(const char *, size_t, void *, size_t);
+int32_t __owc_napi_host_call(int32_t, uintptr_t, uint32_t, const void *);
+int32_t owc_napi_host_call(int32_t, uintptr_t, uint32_t, const void *);
+uintptr_t owc_napi_call_guest_function(uintptr_t, uintptr_t, uintptr_t);
 
 void *__wasm_alloc(size_t);
 
