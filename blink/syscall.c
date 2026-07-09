@@ -3114,78 +3114,12 @@ static i64 SysMmap(struct Machine *m, i64 virt, u64 size, int prot, int flags,
   return res;
 }
 
-static bool MremapRangesOverlap(i64 a, u64 asize, i64 b, u64 bsize) {
-  i64 ae, be;
-  if (asize > INT64_MAX || bsize > INT64_MAX) return true;
-  if (ckd_add(&ae, a, (i64)asize) || ckd_add(&be, b, (i64)bsize)) return true;
-  return a < be && b < ae;
-}
-
-static int MremapGetAnonKey(struct Machine *m, i64 addr, u64 size, u64 *key) {
-  i64 p, end;
-  u64 entry, pagekey;
-  bool once, nofault, insyscall;
-  nofault = m->nofault;
-  insyscall = m->insyscall;
-  m->nofault = false;
-  m->insyscall = false;
-  once = false;
-  pagekey = 0;
-  for (p = addr, end = addr + size; p < end; p += 4096) {
-    if (!(entry = FindPageTableEntry(m, p))) {
-      m->nofault = nofault;
-      m->insyscall = insyscall;
-      return -1;
-    }
-    if (entry & PAGE_FILE) {
-      m->nofault = nofault;
-      m->insyscall = insyscall;
-      return enomem();
-    }
-    if (!once) {
-      pagekey = entry & (PAGE_U | PAGE_RW | PAGE_XD | PAGE_GROW);
-      once = true;
-    } else if (pagekey != (entry & (PAGE_U | PAGE_RW | PAGE_XD | PAGE_GROW))) {
-      m->nofault = nofault;
-      m->insyscall = insyscall;
-      return enomem();
-    }
-  }
-  m->nofault = nofault;
-  m->insyscall = insyscall;
-  *key = pagekey;
-  return 0;
-}
-
-static int MremapCopy(struct Machine *m, i64 dst, i64 src, u64 size) {
-  char buf[4096];
-  u64 chunk, done;
-  bool nofault, insyscall;
-  nofault = m->nofault;
-  insyscall = m->insyscall;
-  m->nofault = false;
-  m->insyscall = false;
-  for (done = 0; done < size; done += chunk) {
-    chunk = MIN(size - done, sizeof(buf));
-    if (CopyFromUser(m, buf, src + done, chunk) == -1 ||
-        CopyToUser(m, dst + done, buf, chunk) == -1) {
-      m->nofault = nofault;
-      m->insyscall = insyscall;
-      return -1;
-    }
-  }
-  m->nofault = nofault;
-  m->insyscall = insyscall;
-  return 0;
-}
-
 static i64 SysMremap(struct Machine *m, i64 old_address, u64 old_size,
                      u64 new_size, int flags, i64 new_address) {
   const int MREMAP_MAYMOVE_LINUX = 1;
   const int MREMAP_FIXED_LINUX = 2;
   const int MREMAP_DONTUNMAP_LINUX = 4;
   i64 rc;
-  u64 key;
   if ((old_address & 4095) ||
       ((flags & MREMAP_FIXED_LINUX) && (new_address & 4095))) {
     return einval();
@@ -3206,10 +3140,6 @@ static i64 SysMremap(struct Machine *m, i64 old_address, u64 old_size,
       !IsValidAddrSize(new_address, new_size)) {
     return einval();
   }
-  if ((flags & MREMAP_FIXED_LINUX) &&
-      MremapRangesOverlap(old_address, old_size, new_address, new_size)) {
-    return einval();
-  }
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
   if (!IsFullyMapped(m->system, old_address, old_size)) {
@@ -3221,42 +3151,9 @@ static i64 SysMremap(struct Machine *m, i64 old_address, u64 old_size,
                      old_size - new_size) != -1
              ? old_address
              : -1;
-  } else if (MremapGetAnonKey(m, old_address, old_size, &key) == -1) {
-    rc = -1;
-  } else if (IsFullyUnmapped(m->system, old_address + old_size,
-                             new_size - old_size)) {
-    rc = ReserveVirtual(m->system, old_address + old_size,
-                        new_size - old_size, key, -1, 0, false,
-                        false) != -1
-             ? old_address
-             : -1;
-  } else if (!(flags & MREMAP_MAYMOVE_LINUX)) {
-    rc = enomem();
   } else {
-    i64 newautomap;
-    if (!(flags & MREMAP_FIXED_LINUX)) {
-      if ((new_address = FindVirtual(m->system, m->system->automap,
-                                     new_size)) != -1) {
-        newautomap = ROUNDUP(new_address + new_size, FLAG_pagesize);
-        if (newautomap >= FLAG_automapend) newautomap = FLAG_automapstart;
-        m->system->automap = newautomap;
-      }
-    }
-    if (new_address == -1) {
-      rc = -1;
-    } else if (ReserveVirtual(m->system, new_address, new_size, key, -1, 0,
-                              false,
-                              !!(flags & MREMAP_FIXED_LINUX)) == -1) {
-      rc = -1;
-    } else if (MremapCopy(m, new_address, old_address, old_size) == -1) {
-      FreeVirtual(m->system, new_address, new_size);
-      rc = -1;
-    } else if ((flags & MREMAP_DONTUNMAP_LINUX) ||
-               FreeVirtual(m->system, old_address, old_size) != -1) {
-      rc = new_address;
-    } else {
-      rc = -1;
-    }
+    LOG_ONCE(MEM_LOGF("mremap() growth not supported yet"));
+    rc = enomem();
   }
   unassert(CheckMemoryInvariants(m->system));
   UNLOCK(&m->system->mmap_lock);
