@@ -604,6 +604,18 @@ struct JitBlock *StartJit(struct Jit *jit, i64 opt_virt) {
   return jb;
 }
 
+// When set, blocks containing ops that cannot be verified (memory side
+// effects make a double-run unsafe) are blacklisted instead of compiled.
+// This was the historical default; it restricted the JIT to pure-register
+// blocks. Unverifiable blocks call the same C handlers the interpreter
+// uses, in the same order, so they now compile by default and simply skip
+// the first-run differential check.
+static bool StrictVerifyPolicy(void) {
+  static int strict = -1;
+  if (strict < 0) strict = EnvFlag(getenv("OWC_JIT_STRICT_VERIFY"));
+  return strict;
+}
+
 bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
   intptr_t func;
   bool ok = false;
@@ -613,7 +625,8 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
     return AbandonJit(jit, jb);
   }
 #if OWC_JIT_VERIFY
-  if (jb->virt && !jb->owc_failed && jb->owc_records && !jb->owc_verify_safe) {
+  if (jb->virt && !jb->owc_failed && jb->owc_records && !jb->owc_verify_safe &&
+      StrictVerifyPolicy()) {
     STATISTIC(++owc_jit_verify_skipped);
     STATISTIC(++owc_jit_blacklists);
     SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0);
