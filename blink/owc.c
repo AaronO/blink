@@ -10,6 +10,7 @@
 
 #include "blink/endian.h"
 #include "blink/linux.h"
+#include "blink/machine.h"
 #include "blink/macros.h"
 
 #define OWC_STAT_SIZE 128
@@ -1096,5 +1097,118 @@ int setegid(gid_t gid) {
 void *__wasm_alloc(size_t n) {
   return malloc(n);
 }
+
+/* OWC N-API bridge. */
+
+#if defined(__wasm__) || defined(__wasm32__) || defined(__wasm64__)
+#define OWC_EXPORT(name) __attribute__((export_name(name)))
+#else
+#define OWC_EXPORT(name)
+#endif
+
+#define OWC_NAPI_CALLBACK_MAX_STEPS 1000000u
+
+struct OwcNapiMachineState {
+  u64 ip;
+  u32 flags;
+  u8 weg[16][8];
+  u8 xmm[16][16];
+  struct DescriptorCache seg[8];
+  struct MachineFpu fpu;
+  u32 mxcsr;
+};
+
+static void OwcNapiSnapshotMachine(struct OwcNapiMachineState *s,
+                                   const struct Machine *m) {
+  s->ip = m->ip;
+  s->flags = m->flags;
+  memcpy(s->weg, m->weg, sizeof(s->weg));
+  memcpy(s->xmm, m->xmm, sizeof(s->xmm));
+  memcpy(s->seg, m->seg, sizeof(s->seg));
+  memcpy(&s->fpu, &m->fpu, sizeof(s->fpu));
+  s->mxcsr = m->mxcsr;
+}
+
+static void OwcNapiRestoreMachine(struct Machine *m,
+                                  const struct OwcNapiMachineState *s) {
+  m->ip = s->ip;
+  m->flags = s->flags;
+  memcpy(m->weg, s->weg, sizeof(s->weg));
+  memcpy(m->xmm, s->xmm, sizeof(s->xmm));
+  memcpy(m->seg, s->seg, sizeof(s->seg));
+  memcpy(&m->fpu, &s->fpu, sizeof(s->fpu));
+  m->mxcsr = s->mxcsr;
+  m->oplen = 0;
+  m->stashaddr = 0;
+  m->reserving = false;
+}
+
+OWC_EXPORT("__owc_napi_host_call")
+int32_t __owc_napi_host_call(int32_t op, uintptr_t env, uint32_t argc,
+                             const void *argv) {
+  return OwcImportNapi(op, (int32_t)env, (int32_t)argc, argv, 0);
+}
+
+OWC_EXPORT("owc_napi_host_call")
+int32_t owc_napi_host_call(int32_t op, uintptr_t env, uint32_t argc,
+                           const void *argv) {
+  return __owc_napi_host_call(op, env, argc, argv);
+}
+
+/*
+ * Host JS may call a napi_create_function wrapper while Blink is otherwise
+ * paused. This re-enters the x86-64 guest callback synchronously using the
+ * SysV ABI: rdi = napi_env, rsi = napi_callback_info, rax = napi_value return.
+ *
+ * The callback must be pure guest computation for the MVP. It must not perform
+ * operations that can block on OWC's SAB synchronization channel, because this
+ * export is invoked mid-host-tick from the JS function call path.
+ */
+OWC_EXPORT("owc_napi_call_guest_function")
+uintptr_t owc_napi_call_guest_function(uintptr_t function_ptr, uintptr_t env,
+                                       uintptr_t callback_info) {
+  struct Machine *m = g_machine;
+  struct OwcNapiMachineState saved;
+  sigjmp_buf saved_onhalt;
+  uintptr_t result = 0;
+  unsigned steps = 0;
+  u64 sp, retaddr = 0;
+  bool canhalt;
+  int trap;
+
+  if (!m || !function_ptr) return 0;
+  OwcNapiSnapshotMachine(&saved, m);
+  memcpy(saved_onhalt, m->onhalt, sizeof(saved_onhalt));
+  canhalt = m->canhalt;
+
+  sp = (Get64(m->sp) & ~(u64)15) - 8;
+  if (CopyToUserWrite(m, sp, &retaddr, sizeof(retaddr)) == -1) {
+    goto Restore;
+  }
+
+  m->ip = function_ptr;
+  Put64(m->sp, sp);
+  Put64(m->di, env);
+  Put64(m->si, callback_info);
+  m->canhalt = true;
+
+  if (!(trap = sigsetjmp(m->onhalt, 1))) {
+    while (m->ip && steps++ < OWC_NAPI_CALLBACK_MAX_STEPS) {
+      ExecuteInstruction(m);
+    }
+    if (!m->ip) result = Get64(m->ax);
+  } else {
+    (void)trap;
+    result = 0;
+  }
+
+Restore:
+  memcpy(m->onhalt, saved_onhalt, sizeof(saved_onhalt));
+  m->canhalt = canhalt;
+  OwcNapiRestoreMachine(m, &saved);
+  return result;
+}
+
+#undef OWC_EXPORT
 
 #endif /* OWC_WASM */
