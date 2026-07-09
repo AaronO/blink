@@ -260,3 +260,18 @@ $(INCS):
 	rm -f o/$(MODE)/depend $(DEPENDS)
 
 -include o/$(MODE)/depend
+
+# Header-dependency fallback. mkdeps.com is an x86-64 APE binary that non-x86
+# hosts run under $(VM) = o/$(MODE)/blink/blink; with MODE=owc-wasm that "VM"
+# is the freshly built *wasm* blink, which the host cannot execute, so
+# o/$(MODE)/depend is never generated and the -include above silently skips
+# it. Without header deps, an incremental build after a header layout change
+# (e.g. adding ymmh[] to struct Machine in machine.h) recompiles only the .c
+# files whose own mtime changed and links them against stale objects that
+# still use the OLD struct offsets — producing a corrupt binary that
+# SIGSEGVs on basic guest execution (this shipped three broken AVX wasms).
+# When the depend file is unavailable, conservatively treat every header as
+# a prerequisite of every object so header edits force a full recompile.
+ifeq ($(wildcard o/$(MODE)/depend),)
+$(BLINK_OBJS) $(BLINK_OWCRT_OBJS): $(BLINK_HDRS)
+endif
