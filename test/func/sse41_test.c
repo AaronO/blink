@@ -214,11 +214,59 @@ static int TestPmovzx(void) {
          Eq(gotdq, wantdq, sizeof(gotdq));
 }
 
+static int TestPextr(void) {
+  uint64_t gotb, gotw, gotd, gotq, gotbm;
+  uint8_t gotmemb;
+  uint16_t gotmemw;
+  uint32_t gotmemd;
+  uint64_t gotmemq;
+  const uint8_t v[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                         0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+  // register destinations must be zero-extended to 64 bits
+  asm volatile("movdqu\t%4,%%xmm1\n\t"
+               "mov\t$-1,%%rax\n\t"
+               "pextrb\t$5,%%xmm1,%%eax\n\t"
+               "mov\t%%rax,%0\n\t"
+               "mov\t$-1,%%rax\n\t"
+               "pextrw\t$3,%%xmm1,%%eax\n\t"
+               "mov\t%%rax,%1\n\t"
+               "mov\t$-1,%%rax\n\t"
+               "pextrd\t$2,%%xmm1,%%eax\n\t"
+               "mov\t%%rax,%2\n\t"
+               "pextrq\t$1,%%xmm1,%%rax\n\t"
+               "mov\t%%rax,%3"
+               : "=m"(gotb), "=m"(gotw), "=m"(gotd), "=m"(gotq)
+               : "m"(v)
+               : "rax", "xmm1", "memory");
+  // imm8 index is taken modulo the element count (21 & 15 == 5)
+  asm volatile("movdqu\t%1,%%xmm1\n\t"
+               "mov\t$-1,%%rax\n\t"
+               "pextrb\t$21,%%xmm1,%%eax\n\t"
+               "mov\t%%rax,%0"
+               : "=m"(gotbm)
+               : "m"(v)
+               : "rax", "xmm1", "memory");
+  // memory destinations store exactly 1/2/4/8 bytes
+  asm volatile("movdqu\t%4,%%xmm1\n\t"
+               "pextrb\t$15,%%xmm1,%0\n\t"
+               "pextrw\t$1,%%xmm1,%1\n\t"
+               "pextrd\t$1,%%xmm1,%2\n\t"
+               "pextrq\t$0,%%xmm1,%3"
+               : "=m"(gotmemb), "=m"(gotmemw), "=m"(gotmemd), "=m"(gotmemq)
+               : "m"(v)
+               : "xmm1", "memory");
+  return gotb == 0x05 && gotw == 0x0706 && gotd == 0x0b0a0908 &&
+         gotq == 0x0f0e0d0c0b0a0908 && gotbm == 0x05 && gotmemb == 0x0f &&
+         gotmemw == 0x0302 && gotmemd == 0x07060504 &&
+         gotmemq == 0x0706050403020100;
+}
+
 int main(int argc, char *argv[]) {
   if (!IsBlink()) return 0;
   if (!TestPinsr()) return 1;
   if (!TestRound()) return 2;
   if (!TestBlend()) return 3;
   if (!TestPmovzx()) return 4;
+  if (!TestPextr()) return 5;
   return 0;
 }

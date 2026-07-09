@@ -122,7 +122,8 @@ void OpPextrwGdqpUdqIb(P) {
   u8 i;
   i = uimm0;
   i &= Osz(rde) ? 7 : 3;
-  Put16(RegRexrReg(m, rde), Get16(XmmRexbRm(m, rde) + i * 2));
+  // the word is zero-extended into the full destination register
+  Put64(RegRexrReg(m, rde), Get16(XmmRexbRm(m, rde) + i * 2));
 }
 
 void OpPinsrwVdqEwIb(P) {
@@ -154,6 +155,61 @@ void OpPinsrdqVdqEdqIb(P) {
           Read32(GetModrmRegisterWordPointerRead4(A)));
   }
   IGNORE_RACES_END();
+}
+
+void OpSsePextr(P) {
+  u64 v;
+  u8 *p;
+  unsigned n;
+  const u8 *x;
+  if (!Osz(rde)) OpUdImpl(m);
+  x = XmmRexrReg(m, rde);
+  v = 0;
+  n = 0;
+  switch (Mopcode(rde)) {
+    case 0x314:  // pextrb
+      v = Get8(x + (uimm0 & 15));
+      n = 1;
+      break;
+    case 0x315:  // pextrw
+      v = Get16(x + (uimm0 & 7) * 2);
+      n = 2;
+      break;
+    case 0x316:  // pextrd/pextrq
+      if (Rexw(rde)) {
+        v = Get64(x + (uimm0 & 1) * 8);
+        n = 8;
+      } else {
+        v = Get32(x + (uimm0 & 3) * 4);
+        n = 4;
+      }
+      break;
+    default:
+      OpUdImpl(m);
+  }
+  if (IsModrmRegister(rde)) {
+    Put64(RegRexbRm(m, rde), v);
+  } else {
+    p = ComputeReserveAddressWrite(A, n);
+    IGNORE_RACES_START();
+    switch (n) {
+      case 1:
+        Write8(p, v);
+        break;
+      case 2:
+        Write16(p, v);
+        break;
+      case 4:
+        Write32(p, v);
+        break;
+      case 8:
+        Write64(p, v);
+        break;
+      default:
+        __builtin_unreachable();
+    }
+    IGNORE_RACES_END();
+  }
 }
 
 void OpBlendv(P) {

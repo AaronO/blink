@@ -81,6 +81,7 @@ void OpSsePunpcklqdq(P);
 void OpSsePunpcklwd(P);
 void OpSsePxor(P);
 void OpBlend(P);
+void OpSsePextr(P);
 
 void MmxPcmpgtb(u8[8], const u8[8]);
 void MmxPcmpgtw(u8[8], const u8[8]);

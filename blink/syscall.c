@@ -8769,6 +8769,23 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
     return -1;
   }
 #else
+#ifdef OWC_COOP_SCHED
+  struct Machine *m2;
+  if (tid < 0) return einval();
+  if (!(0 <= sig && sig <= 64)) return einval();
+  if (tid == m->tid) {
+    // thread-directed signal to self: enqueue it on this machine so
+    // it's consumed when execution resumes, same as SysKill does for
+    // a process-directed self signal under OWC_WASM.
+    if (sig) EnqueueSignal(m, sig);
+    return 0;
+  }
+  if (OwcSchedIsActive() &&
+      (m2 = OwcSchedFindTid(m->system, tid))) {
+    if (sig) EnqueueSignal(m2, sig);
+    return 0;
+  }
+#endif
   return SysKill(m, tid, sig);
 #endif /* HAVE_THREADS */
 }
@@ -8776,7 +8793,7 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
 static int SysTgkill(struct Machine *m, int pid, int tid, int sig) {
   if (pid < 1 || tid < 1) return einval();
   if (pid != m->system->pid) return eperm();
-#ifdef HAVE_THREADS
+#if defined(HAVE_THREADS) || defined(OWC_COOP_SCHED)
   return SysTkill(m, tid, sig);
 #else
   if (tid != pid) return esrch();

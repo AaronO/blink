@@ -275,6 +275,26 @@ void EnqueueSignal(struct Machine *m, int sig) {
   }
 }
 
+// returns true if m has a pending unmasked signal whose disposition
+// would actually do something (run a handler or terminate), i.e. it
+// isn't ignored. used by the cooperative scheduler to decide whether
+// a blocked task should be woken with EINTR so the signal can act.
+bool HasPendingDeliverableSignal(struct Machine *m) {
+  int sig;
+  u64 signals;
+  i64 handler;
+  signals = m->signals & ~m->sigmask;
+  while (signals) {
+    sig = bsr(signals) + 1;
+    signals &= ~((u64)1 << (sig - 1));
+    handler = Read64(m->system->hands[sig - 1].handler);
+    if (handler == SIG_IGN_LINUX) continue;
+    if (handler == SIG_DFL_LINUX && IsSignalIgnoredByDefault(sig)) continue;
+    return true;
+  }
+  return false;
+}
+
 void CheckForSignals(struct Machine *m) {
   int sig;
   if (atomic_load_explicit(&m->killed, memory_order_acquire)) {

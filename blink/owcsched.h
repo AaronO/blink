@@ -17,6 +17,7 @@ struct System;
 _Noreturn void OwcSchedStart(struct Machine *);
 bool OwcSchedIsActive(void);
 int OwcSchedAddMachine(struct Machine *);
+struct Machine *OwcSchedFindTid(struct System *, int);
 void OwcSchedAfterSyscall(struct Machine *);
 int OwcSchedGetPpid(struct System *);
 int OwcSchedSetPpid(struct System *, int);

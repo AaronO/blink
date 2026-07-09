@@ -17,6 +17,7 @@
 #include "blink/linux.h"
 #include "blink/log.h"
 #include "blink/machine.h"
+#include "blink/signal.h"
 #include "blink/stats.h"
 #include "blink/timespec.h"
 #include "blink/x86.h"
@@ -200,6 +201,20 @@ int OwcSchedAddMachine(struct Machine *m) {
   return 0;
 }
 
+// finds the machine for a live task with the given thread id inside
+// the given thread group (system). used by tkill/tgkill to direct a
+// signal at one specific thread under the cooperative scheduler.
+struct Machine *OwcSchedFindTid(struct System *s, int tid) {
+  struct OwcTask *t;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->state != kOwcTaskExited && t->machine->system == s &&
+        t->machine->tid == tid) {
+      return t->machine;
+    }
+  }
+  return 0;
+}
+
 static void OwcSchedMakeRunnable(struct OwcTask *t, int rc) {
   if (t->restore_sigmask) {
     t->machine->sigmask = t->old_sigmask;
@@ -324,10 +339,30 @@ static void OwcSchedRecordProcessExit(struct System *s, int rc) {
   OwcSchedWakeWaiters();
 }
 
+static bool OwcSchedIsBlocked(const struct OwcTask *t) {
+  switch (t->state) {
+    case kOwcTaskFutex:
+    case kOwcTaskEpoll:
+    case kOwcTaskEventfdRead:
+    case kOwcTaskSleep:
+    case kOwcTaskWait:
+      return true;
+    default:
+      return false;
+  }
+}
+
 static void OwcSchedWakeExpired(void) {
   int rc;
   struct OwcTask *t;
   for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (OwcSchedIsBlocked(t) && HasPendingDeliverableSignal(t->machine)) {
+      // a signal such as tgkill() is pending on a blocked task; wake it
+      // with EINTR so the handler runs, mirroring linux syscall interrupt
+      // semantics. ignored signals never wake (linux doesn't EINTR them).
+      OwcSchedMakeRunnable(t, -EINTR_LINUX);
+      continue;
+    }
     if (t->state == kOwcTaskEpoll) {
       rc = OwcEpollFinishWait(t->machine, t->epfd, t->epoll_eventsaddr,
                               t->epoll_maxevents);
