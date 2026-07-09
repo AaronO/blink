@@ -20,6 +20,15 @@
 #include "blink/endian.h"
 #include "blink/machine.h"
 
+#ifdef OWC_WASM
+#include <stdlib.h>
+
+static bool OwcAdvertiseExperimentalAvx2(void) {
+  const char *value = getenv("OWC_EXPERIMENTAL_AVX2");
+  return value && value[0] == '1' && !value[1];
+}
+#endif
+
 #define INTEL    "GenuineIntel"
 #define BLINK    "GenuineBlink"
 #define LINUX_   "Linux\0\0\0\0\0\0\0"
@@ -166,7 +175,16 @@ void OpCpuid(P) {
         case 0:
           bx |= 1 << 0;   // fsgsbase
           bx |= 1 << 3;   // bmi1
-          bx |= 1 << 5;   // avx2
+#ifdef OWC_WASM
+          // The instruction surface remains available for differential
+          // conformance testing, but real Go 1.26 toolchain workloads still
+          // expose a wider runtime-state corruption with AVX2 auto-selection.
+          // Do not advertise the feature to guests until that workload gate
+          // passes; explicit test binaries may opt in while the gap is closed.
+          if (OwcAdvertiseExperimentalAvx2()) bx |= 1 << 5;  // avx2
+#else
+          bx |= 1 << 5;  // avx2
+#endif
           bx |= 1 << 9;   // erms
           bx |= 1 << 18;  // rdseed
           cx |= 1 << 22;  // rdpid
