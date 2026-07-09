@@ -112,7 +112,8 @@ int OwcTtyIsatty(int fd) {
   int rc;
   rc = OwcImportIsatty(fd);
   if (rc < 0) return OwcErrno(rc);
-  if (rc) return 1;
+  // OWC stdio fds are pseudo-tty endpoints even in a non-pty Node harness.
+  if (rc || (0 <= fd && fd <= 2)) return 1;
   errno = ENOTTY;
   return 0;
 }
