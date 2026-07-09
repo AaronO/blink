@@ -99,6 +99,63 @@ static void OpBzhi(P) {
   m->flags = SetFlag(m->flags, FLAGS_OF, false);
 }
 
+void Op2f2(P) {
+  u64 x, y, z;
+#ifndef TINY
+  if (Ymm(rde) || Osz(rde) || Rep(rde)) OpUdImpl(m);
+#endif
+  if (Rexw(rde)) {
+    x = Get64(RegVreg(m, rde));
+    y = Load64(GetModrmRegisterWordPointerRead8(A));
+    z = ~x & y;
+  } else {
+    x = Get32(RegVreg(m, rde));
+    y = Load32(GetModrmRegisterWordPointerRead4(A));
+    z = (u32)(~x & y);
+  }
+  Put64(RegRexrReg(m, rde), z);
+  m->flags = SetFlag(m->flags, FLAGS_ZF, !z);
+  m->flags = SetFlag(m->flags, FLAGS_SF, Rexw(rde) ? (i64)z < 0 : (i32)z < 0);
+  m->flags = SetFlag(m->flags, FLAGS_CF, false);
+  m->flags = SetFlag(m->flags, FLAGS_OF, false);
+}
+
+void Op2f3(P) {
+  u64 x, z;
+  bool cf;
+#ifndef TINY
+  if (Ymm(rde) || Osz(rde) || Rep(rde)) OpUdImpl(m);
+#endif
+  if (Rexw(rde)) {
+    x = Load64(GetModrmRegisterWordPointerRead8(A));
+  } else {
+    x = Load32(GetModrmRegisterWordPointerRead4(A));
+  }
+  switch (ModrmReg(rde)) {
+    case 1:  // blsr
+      z = x & (x - 1);
+      cf = !x;
+      break;
+    case 2:  // blsmsk
+      z = x ^ (x - 1);
+      cf = !x;
+      break;
+    case 3:  // blsi
+      z = x & -x;
+      cf = !!x;
+      break;
+    default:
+      OpUdImpl(m);
+      return;
+  }
+  if (!Rexw(rde)) z = (u32)z;
+  Put64(RegVreg(m, rde), z);
+  m->flags = SetFlag(m->flags, FLAGS_ZF, !z);
+  m->flags = SetFlag(m->flags, FLAGS_SF, Rexw(rde) ? (i64)z < 0 : (i32)z < 0);
+  m->flags = SetFlag(m->flags, FLAGS_CF, cf);
+  m->flags = SetFlag(m->flags, FLAGS_OF, false);
+}
+
 void Op2f5(P) {
   if (Rep(rde) == 2) {
     OpPbit(A, Pdep);

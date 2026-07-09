@@ -1114,6 +1114,7 @@ struct OwcNapiMachineState {
   u32 flags;
   u8 weg[16][8];
   u8 xmm[16][16];
+  u8 ymmh[16][16];
   struct DescriptorCache seg[8];
   struct MachineFpu fpu;
   u32 mxcsr;
@@ -1125,6 +1126,7 @@ static void OwcNapiSnapshotMachine(struct OwcNapiMachineState *s,
   s->flags = m->flags;
   memcpy(s->weg, m->weg, sizeof(s->weg));
   memcpy(s->xmm, m->xmm, sizeof(s->xmm));
+  memcpy(s->ymmh, m->ymmh, sizeof(s->ymmh));
   memcpy(s->seg, m->seg, sizeof(s->seg));
   memcpy(&s->fpu, &m->fpu, sizeof(s->fpu));
   s->mxcsr = m->mxcsr;
@@ -1136,6 +1138,7 @@ static void OwcNapiRestoreMachine(struct Machine *m,
   m->flags = s->flags;
   memcpy(m->weg, s->weg, sizeof(s->weg));
   memcpy(m->xmm, s->xmm, sizeof(s->xmm));
+  memcpy(m->ymmh, s->ymmh, sizeof(s->ymmh));
   memcpy(m->seg, s->seg, sizeof(s->seg));
   memcpy(&m->fpu, &s->fpu, sizeof(s->fpu));
   m->mxcsr = s->mxcsr;

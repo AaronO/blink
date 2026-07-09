@@ -30,6 +30,36 @@
 #include "blink/stats.h"
 #include "blink/tsan.h"
 
+#define RDE_VEX (1ull << 59)
+
+static void GetAvxReg(struct Machine *m, int reg, bool ymm, u8 p[32]) {
+  memcpy(p, m->xmm[reg], 16);
+  if (ymm) {
+    memcpy(p + 16, m->ymmh[reg], 16);
+  } else {
+    memset(p + 16, 0, 16);
+  }
+}
+
+static void PutAvxReg(struct Machine *m, int reg, bool ymm, const u8 p[32]) {
+  memcpy(m->xmm[reg], p, 16);
+  if (ymm) {
+    memcpy(m->ymmh[reg], p + 16, 16);
+  } else {
+    memset(m->ymmh[reg], 0, 16);
+  }
+}
+
+static void GetAvxRm(P, u8 p[32]) {
+  unsigned n = Ymm(rde) ? 32 : 16;
+  if (IsModrmRegister(rde)) {
+    GetAvxReg(m, RexbRm(rde), Ymm(rde), p);
+  } else {
+    memcpy(p, ComputeReserveAddressRead(A, n), n);
+    if (n < 32) memset(p + n, 0, 32 - n);
+  }
+}
+
 static void pshufw(i16 b[4], const i16 a[4], int m) {
   i16 t[4];
   t[0] = a[(m & 0003) >> 0];
@@ -88,6 +118,26 @@ static void pshufhw(i16 b[8], const i16 a[8], int m) {
 
 void OpUnpcklpsd(P) {
   u8 *a, *b;
+  if (rde & RDE_VEX) {
+    u8 x[32], y[32], z[32];
+    unsigned i, n;
+    n = Ymm(rde) ? 32 : 16;
+    GetAvxReg(m, Vreg(rde), Ymm(rde), x);
+    GetAvxRm(A, y);
+    for (i = 0; i < n; i += 16) {
+      if (Osz(rde)) {
+        memcpy(z + i + 0, x + i + 0, 8);
+        memcpy(z + i + 8, y + i + 0, 8);
+      } else {
+        memcpy(z + i + 0, x + i + 0, 4);
+        memcpy(z + i + 4, y + i + 0, 4);
+        memcpy(z + i + 8, x + i + 4, 4);
+        memcpy(z + i + 12, y + i + 4, 4);
+      }
+    }
+    PutAvxReg(m, RexrReg(rde), Ymm(rde), z);
+    return;
+  }
   a = XmmRexrReg(m, rde);
   b = GetModrmRegisterXmmPointerRead8(A);
   IGNORE_RACES_START();
@@ -103,6 +153,26 @@ void OpUnpcklpsd(P) {
 
 void OpUnpckhpsd(P) {
   u8 *a, *b;
+  if (rde & RDE_VEX) {
+    u8 x[32], y[32], z[32];
+    unsigned i, n;
+    n = Ymm(rde) ? 32 : 16;
+    GetAvxReg(m, Vreg(rde), Ymm(rde), x);
+    GetAvxRm(A, y);
+    for (i = 0; i < n; i += 16) {
+      if (Osz(rde)) {
+        memcpy(z + i + 0, x + i + 8, 8);
+        memcpy(z + i + 8, y + i + 8, 8);
+      } else {
+        memcpy(z + i + 0, x + i + 8, 4);
+        memcpy(z + i + 4, y + i + 8, 4);
+        memcpy(z + i + 8, x + i + 12, 4);
+        memcpy(z + i + 12, y + i + 12, 4);
+      }
+    }
+    PutAvxReg(m, RexrReg(rde), Ymm(rde), z);
+    return;
+  }
   a = XmmRexrReg(m, rde);
   b = GetModrmRegisterXmmPointerRead16(A);
   IGNORE_RACES_START();
@@ -275,6 +345,175 @@ void OpBlend(P) {
   IGNORE_RACES_END();
 }
 
+void OpAvxBlendv(P) {
+  u8 x[32], y[32], mask[32], z[32];
+  unsigned i, n;
+  n = Ymm(rde) ? 32 : 16;
+  GetAvxReg(m, Vreg(rde), Ymm(rde), x);
+  GetAvxRm(A, y);
+  GetAvxReg(m, uimm0 >> 4, Ymm(rde), mask);
+  switch (Mopcode(rde)) {
+    case 0x34a:  // vblendvps
+      for (i = 0; i < n; i += 4) {
+        memcpy(z + i, Read32(mask + i) & 0x80000000 ? y + i : x + i, 4);
+      }
+      break;
+    case 0x34b:  // vblendvpd
+      for (i = 0; i < n; i += 8) {
+        memcpy(z + i,
+               Read64(mask + i) & 0x8000000000000000 ? y + i : x + i, 8);
+      }
+      break;
+    case 0x34c:  // vpblendvb
+      for (i = 0; i < n; ++i) {
+        z[i] = mask[i] & 0x80 ? y[i] : x[i];
+      }
+      break;
+    default:
+      OpUdImpl(m);
+      return;
+  }
+  PutAvxReg(m, RexrReg(rde), Ymm(rde), z);
+}
+
+static float ReadFloat(u8 p[4]) {
+  union FloatPun u;
+  u.i = Read32(p);
+  return u.f;
+}
+
+static double ReadDouble(u8 p[8]) {
+  union DoublePun u;
+  u.i = Read64(p);
+  return u.f;
+}
+
+static void WriteFloat(u8 p[4], float f) {
+  union FloatPun u;
+  u.f = f;
+  Write32(p, u.i);
+}
+
+static void WriteDouble(u8 p[8], double f) {
+  union DoublePun u;
+  u.f = f;
+  Write64(p, u.i);
+}
+
+void OpFma(P) {
+  u8 a[32], b[32], c[32], z[32];
+  unsigned i, n, op, form, kind;
+  double da, db, dc, mul1d, mul2d, addd;
+  float fa, fb, fc, mul1f, mul2f, addf;
+  op = Mopcode(rde) & 0xff;
+  form = op & 0xf0;
+  kind = (op & 6) >> 1;
+  GetAvxReg(m, RexrReg(rde), Ymm(rde), a);
+  GetAvxReg(m, Vreg(rde), Ymm(rde), b);
+  GetAvxRm(A, c);
+  memcpy(z, a, 32);
+  if (op & 1) {
+    if (Ymm(rde)) {
+      OpUdImpl(m);
+      return;
+    }
+    if (Rexw(rde)) {
+      da = ReadDouble(a);
+      db = ReadDouble(b);
+      dc = ReadDouble(c);
+      switch (form) {
+        case 0x90:
+          mul1d = da, mul2d = dc, addd = db;
+          break;
+        case 0xa0:
+          mul1d = db, mul2d = da, addd = dc;
+          break;
+        case 0xb0:
+          mul1d = db, mul2d = dc, addd = da;
+          break;
+        default:
+          OpUdImpl(m);
+          return;
+      }
+      if (kind & 2) mul1d = -mul1d;
+      if (kind & 1) addd = -addd;
+      WriteDouble(z, fma(mul1d, mul2d, addd));
+    } else {
+      fa = ReadFloat(a);
+      fb = ReadFloat(b);
+      fc = ReadFloat(c);
+      switch (form) {
+        case 0x90:
+          mul1f = fa, mul2f = fc, addf = fb;
+          break;
+        case 0xa0:
+          mul1f = fb, mul2f = fa, addf = fc;
+          break;
+        case 0xb0:
+          mul1f = fb, mul2f = fc, addf = fa;
+          break;
+        default:
+          OpUdImpl(m);
+          return;
+      }
+      if (kind & 2) mul1f = -mul1f;
+      if (kind & 1) addf = -addf;
+      WriteFloat(z, fmaf(mul1f, mul2f, addf));
+    }
+    PutAvxReg(m, RexrReg(rde), false, z);
+  } else if (Rexw(rde)) {
+    n = Ymm(rde) ? 32 : 16;
+    for (i = 0; i < n; i += 8) {
+      da = ReadDouble(a + i);
+      db = ReadDouble(b + i);
+      dc = ReadDouble(c + i);
+      switch (form) {
+        case 0x90:
+          mul1d = da, mul2d = dc, addd = db;
+          break;
+        case 0xa0:
+          mul1d = db, mul2d = da, addd = dc;
+          break;
+        case 0xb0:
+          mul1d = db, mul2d = dc, addd = da;
+          break;
+        default:
+          OpUdImpl(m);
+          return;
+      }
+      if (kind & 2) mul1d = -mul1d;
+      if (kind & 1) addd = -addd;
+      WriteDouble(z + i, fma(mul1d, mul2d, addd));
+    }
+    PutAvxReg(m, RexrReg(rde), Ymm(rde), z);
+  } else {
+    n = Ymm(rde) ? 32 : 16;
+    for (i = 0; i < n; i += 4) {
+      fa = ReadFloat(a + i);
+      fb = ReadFloat(b + i);
+      fc = ReadFloat(c + i);
+      switch (form) {
+        case 0x90:
+          mul1f = fa, mul2f = fc, addf = fb;
+          break;
+        case 0xa0:
+          mul1f = fb, mul2f = fa, addf = fc;
+          break;
+        case 0xb0:
+          mul1f = fb, mul2f = fc, addf = fa;
+          break;
+        default:
+          OpUdImpl(m);
+          return;
+      }
+      if (kind & 2) mul1f = -mul1f;
+      if (kind & 1) addf = -addf;
+      WriteFloat(z + i, fmaf(mul1f, mul2f, addf));
+    }
+    PutAvxReg(m, RexrReg(rde), Ymm(rde), z);
+  }
+}
+
 static int GetSseRoundMode(struct Machine *m, u8 imm) {
   if (imm & 4) {
     return (m->mxcsr & kMxcsrRc) >> 13;
@@ -394,6 +633,29 @@ void OpRoundpsd(P) {
 void OpShuffle(P) {
   i16 q16[4];
   void *kernel;
+  if (rde & RDE_VEX) {
+    u8 x[32], y[32];
+    unsigned i, n;
+    n = Ymm(rde) ? 32 : 16;
+    GetAvxRm(A, y);
+    for (i = 0; i < n; i += 16) {
+      switch (Rep(rde) | Osz(rde)) {
+        case 1:
+          pshufd((i32 *)(x + i), (const i32 *)(y + i), uimm0);
+          break;
+        case 2:
+          pshuflw((i16 *)(x + i), (const i16 *)(y + i), uimm0);
+          break;
+        case 3:
+          pshufhw((i16 *)(x + i), (const i16 *)(y + i), uimm0);
+          break;
+        default:
+          OpUdImpl(m);
+      }
+    }
+    PutAvxReg(m, RexrReg(rde), Ymm(rde), x);
+    return;
+  }
   IGNORE_RACES_START();
   switch (Rep(rde) | Osz(rde)) {
     case 0:
@@ -477,6 +739,26 @@ static void Shufpd(P) {
 }
 
 void OpShufpsd(P) {
+  if (rde & RDE_VEX) {
+    u8 x[32], y[32], z[32];
+    unsigned i, n;
+    n = Ymm(rde) ? 32 : 16;
+    GetAvxReg(m, Vreg(rde), Ymm(rde), x);
+    GetAvxRm(A, y);
+    for (i = 0; i < n; i += 16) {
+      if (Osz(rde)) {
+        Put64(z + i + 0, Get64(x + i + ((uimm0 >> 0) & 1) * 8));
+        Put64(z + i + 8, Get64(y + i + ((uimm0 >> 1) & 1) * 8));
+      } else {
+        Put32(z + i + 0, Get32(x + i + ((uimm0 >> 0) & 3) * 4));
+        Put32(z + i + 4, Get32(x + i + ((uimm0 >> 2) & 3) * 4));
+        Put32(z + i + 8, Get32(y + i + ((uimm0 >> 4) & 3) * 4));
+        Put32(z + i + 12, Get32(y + i + ((uimm0 >> 6) & 3) * 4));
+      }
+    }
+    PutAvxReg(m, RexrReg(rde), Ymm(rde), z);
+    return;
+  }
   if (Osz(rde)) {
     Shufpd(A);
   } else {
@@ -485,17 +767,42 @@ void OpShufpsd(P) {
 }
 
 static void Movmskps(P) {
-  u8 *p = GetModrmRegisterXmmPointerRead16(A);
+  u8 tmp[32];
+  unsigned i, n, mask;
+  u8 *p;
+  if ((rde & RDE_VEX) && Ymm(rde)) {
+    GetAvxRm(A, tmp);
+    p = tmp;
+    n = 8;
+  } else {
+    p = GetModrmRegisterXmmPointerRead16(A);
+    n = 4;
+  }
   IGNORE_RACES_START();
-  Put64(RegRexrReg(m, rde), (!!(p[15] & 0x80) << 3 | !!(p[11] & 0x80) << 2 |
-                             !!(p[7] & 0x80) << 1 | !!(p[3] & 0x80)));
+  for (mask = i = 0; i < n; ++i) {
+    mask |= !!(p[i * 4 + 3] & 0x80) << i;
+  }
+  Put64(RegRexrReg(m, rde), mask);
   IGNORE_RACES_END();
 }
 
 static void Movmskpd(P) {
-  u8 *p = GetModrmRegisterXmmPointerRead16(A);
+  u8 tmp[32];
+  unsigned i, n, mask;
+  u8 *p;
+  if ((rde & RDE_VEX) && Ymm(rde)) {
+    GetAvxRm(A, tmp);
+    p = tmp;
+    n = 4;
+  } else {
+    p = GetModrmRegisterXmmPointerRead16(A);
+    n = 2;
+  }
   IGNORE_RACES_START();
-  Put64(RegRexrReg(m, rde), !!(p[15] & 0x80) << 1 | !!(p[7] & 0x80));
+  for (mask = i = 0; i < n; ++i) {
+    mask |= !!(p[i * 8 + 7] & 0x80) << i;
+  }
+  Put64(RegRexrReg(m, rde), mask);
   IGNORE_RACES_END();
 }
 
@@ -505,6 +812,31 @@ void OpMovmskpsd(P) {
   } else {
     Movmskps(A);
   }
+}
+
+void OpAvxPermilps(P) {
+  u8 ctl[32], src[32], dst[32];
+  unsigned i, j, n;
+  n = Ymm(rde) ? 32 : 16;
+  if (Mopcode(rde) == 0x20c) {
+    GetAvxReg(m, Vreg(rde), Ymm(rde), src);
+    GetAvxRm(A, ctl);
+    for (i = 0; i < n; i += 16) {
+      for (j = 0; j < 4; ++j) {
+        Put32(dst + i + j * 4,
+              Get32(src + i + (Get32(ctl + i + j * 4) & 3) * 4));
+      }
+    }
+  } else {
+    GetAvxRm(A, src);
+    for (i = 0; i < n; i += 16) {
+      for (j = 0; j < 4; ++j) {
+        Put32(dst + i + j * 4,
+              Get32(src + i + ((uimm0 >> (j * 2)) & 3) * 4));
+      }
+    }
+  }
+  PutAvxReg(m, RexrReg(rde), Ymm(rde), dst);
 }
 
 void OpSqrtpsd(P) {
@@ -701,7 +1033,56 @@ static void OpPsd(P, float fs(float x, float y), double fd(double x, double y),
                   void s1(u8 *, struct Machine *, long),
                   void d1(u8 *, struct Machine *, long)) {
   IGNORE_RACES_START();
-  if (Rep(rde) == 2) {
+  if (rde & RDE_VEX) {
+    u8 x[32], y[32];
+    unsigned i, n;
+    GetAvxReg(m, Vreg(rde), Ymm(rde), x);
+    if (Rep(rde) == 2) {
+      union DoublePun a, b;
+      if (IsModrmRegister(rde)) {
+        b.i = Read64(m->xmm[RexbRm(rde)]);
+      } else {
+        b.i = Read64(ComputeReserveAddressRead8(A));
+      }
+      a.i = Read64(x);
+      a.f = fd(a.f, b.f);
+      Write64(x, a.i);
+      PutAvxReg(m, RexrReg(rde), false, x);
+    } else if (Rep(rde) == 3) {
+      union FloatPun a, b;
+      if (IsModrmRegister(rde)) {
+        b.i = Read32(m->xmm[RexbRm(rde)]);
+      } else {
+        b.i = Read32(ComputeReserveAddressRead4(A));
+      }
+      a.i = Read32(x);
+      a.f = fs(a.f, b.f);
+      Write32(x, a.i);
+      PutAvxReg(m, RexrReg(rde), false, x);
+    } else if (Osz(rde)) {
+      union DoublePun a, b;
+      n = Ymm(rde) ? 32 : 16;
+      GetAvxRm(A, y);
+      for (i = 0; i < n; i += 8) {
+        a.i = Read64(x + i);
+        b.i = Read64(y + i);
+        a.f = fd(a.f, b.f);
+        Write64(x + i, a.i);
+      }
+      PutAvxReg(m, RexrReg(rde), Ymm(rde), x);
+    } else {
+      union FloatPun a, b;
+      n = Ymm(rde) ? 32 : 16;
+      GetAvxRm(A, y);
+      for (i = 0; i < n; i += 4) {
+        a.i = Read32(x + i);
+        b.i = Read32(y + i);
+        a.f = fs(a.f, b.f);
+        Write32(x + i, a.i);
+      }
+      PutAvxReg(m, RexrReg(rde), Ymm(rde), x);
+    }
+  } else if (Rep(rde) == 2) {
     d1(GetModrmRegisterXmmPointerRead8(A), m, RexrReg(rde));
     if (IsMakingPath(m)) {
       Jitter(A,
@@ -886,7 +1267,56 @@ static i32 Cmpd(int imm, double x, double y) {
 void OpCmppsd(P) {
   IGNORE_RACES_START();
   int imm = uimm0;
-  if (Rep(rde) == 2) {
+  if (rde & RDE_VEX) {
+    u8 x[32], y[32];
+    unsigned i, n;
+    GetAvxReg(m, Vreg(rde), Ymm(rde), x);
+    if (Rep(rde) == 2) {
+      union DoublePun a, b;
+      if (IsModrmRegister(rde)) {
+        b.i = Read64(m->xmm[RexbRm(rde)]);
+      } else {
+        b.i = Read64(ComputeReserveAddressRead8(A));
+      }
+      a.i = Read64(x);
+      a.f = Cmpd(imm, a.f, b.f);
+      Write64(x, a.i);
+      PutAvxReg(m, RexrReg(rde), false, x);
+    } else if (Rep(rde) == 3) {
+      union FloatPun a, b;
+      if (IsModrmRegister(rde)) {
+        b.i = Read32(m->xmm[RexbRm(rde)]);
+      } else {
+        b.i = Read32(ComputeReserveAddressRead4(A));
+      }
+      a.i = Read32(x);
+      a.f = Cmps(imm, a.f, b.f);
+      Write32(x, a.i);
+      PutAvxReg(m, RexrReg(rde), false, x);
+    } else if (Osz(rde)) {
+      union DoublePun a, b;
+      n = Ymm(rde) ? 32 : 16;
+      GetAvxRm(A, y);
+      for (i = 0; i < n; i += 8) {
+        a.i = Read64(x + i);
+        b.i = Read64(y + i);
+        a.f = Cmpd(imm, a.f, b.f);
+        Write64(x + i, a.i);
+      }
+      PutAvxReg(m, RexrReg(rde), Ymm(rde), x);
+    } else {
+      union FloatPun a, b;
+      n = Ymm(rde) ? 32 : 16;
+      GetAvxRm(A, y);
+      for (i = 0; i < n; i += 4) {
+        a.i = Read32(x + i);
+        b.i = Read32(y + i);
+        a.f = Cmps(imm, a.f, b.f);
+        Write32(x + i, a.i);
+      }
+      PutAvxReg(m, RexrReg(rde), Ymm(rde), x);
+    }
+  } else if (Rep(rde) == 2) {
     union DoublePun x, y;
     y.i = Read64(GetModrmRegisterXmmPointerRead8(A));
     x.i = Read64(XmmRexrReg(m, rde));
@@ -936,47 +1366,88 @@ void OpCmppsd(P) {
   IGNORE_RACES_END();
 }
 
+static void OpAvxBit(P, int op) {
+  u8 x[32], y[32];
+  unsigned i, n;
+  n = Ymm(rde) ? 32 : 16;
+  GetAvxReg(m, Vreg(rde), Ymm(rde), x);
+  GetAvxRm(A, y);
+  for (i = 0; i < n; ++i) {
+    switch (op) {
+      case 0:
+        x[i] &= y[i];
+        break;
+      case 1:
+        x[i] = ~x[i] & y[i];
+        break;
+      case 2:
+        x[i] |= y[i];
+        break;
+      case 3:
+        x[i] ^= y[i];
+        break;
+    }
+  }
+  PutAvxReg(m, RexrReg(rde), Ymm(rde), x);
+}
+
 void OpAndpsd(P) {
   IGNORE_RACES_START();
-  u64 x[2], y[2];
-  memcpy(x, XmmRexrReg(m, rde), 16);
-  memcpy(y, GetModrmRegisterXmmPointerRead16(A), 16);
-  x[0] &= y[0];
-  x[1] &= y[1];
-  memcpy(XmmRexrReg(m, rde), x, 16);
+  if (rde & RDE_VEX) {
+    OpAvxBit(A, 0);
+  } else {
+    u64 x[2], y[2];
+    memcpy(x, XmmRexrReg(m, rde), 16);
+    memcpy(y, GetModrmRegisterXmmPointerRead16(A), 16);
+    x[0] &= y[0];
+    x[1] &= y[1];
+    memcpy(XmmRexrReg(m, rde), x, 16);
+  }
   IGNORE_RACES_END();
 }
 
 void OpAndnpsd(P) {
   IGNORE_RACES_START();
-  u64 x[2], y[2];
-  memcpy(x, XmmRexrReg(m, rde), 16);
-  memcpy(y, GetModrmRegisterXmmPointerRead16(A), 16);
-  x[0] = ~x[0] & y[0];
-  x[1] = ~x[1] & y[1];
-  memcpy(XmmRexrReg(m, rde), x, 16);
+  if (rde & RDE_VEX) {
+    OpAvxBit(A, 1);
+  } else {
+    u64 x[2], y[2];
+    memcpy(x, XmmRexrReg(m, rde), 16);
+    memcpy(y, GetModrmRegisterXmmPointerRead16(A), 16);
+    x[0] = ~x[0] & y[0];
+    x[1] = ~x[1] & y[1];
+    memcpy(XmmRexrReg(m, rde), x, 16);
+  }
   IGNORE_RACES_END();
 }
 
 void OpOrpsd(P) {
   IGNORE_RACES_START();
-  u64 x[2], y[2];
-  memcpy(x, XmmRexrReg(m, rde), 16);
-  memcpy(y, GetModrmRegisterXmmPointerRead16(A), 16);
-  x[0] |= y[0];
-  x[1] |= y[1];
-  memcpy(XmmRexrReg(m, rde), x, 16);
+  if (rde & RDE_VEX) {
+    OpAvxBit(A, 2);
+  } else {
+    u64 x[2], y[2];
+    memcpy(x, XmmRexrReg(m, rde), 16);
+    memcpy(y, GetModrmRegisterXmmPointerRead16(A), 16);
+    x[0] |= y[0];
+    x[1] |= y[1];
+    memcpy(XmmRexrReg(m, rde), x, 16);
+  }
   IGNORE_RACES_END();
 }
 
 void OpXorpsd(P) {
   IGNORE_RACES_START();
-  u64 x[2], y[2];
-  memcpy(x, XmmRexrReg(m, rde), 16);
-  memcpy(y, GetModrmRegisterXmmPointerRead16(A), 16);
-  x[0] ^= y[0];
-  x[1] ^= y[1];
-  memcpy(XmmRexrReg(m, rde), x, 16);
+  if (rde & RDE_VEX) {
+    OpAvxBit(A, 3);
+  } else {
+    u64 x[2], y[2];
+    memcpy(x, XmmRexrReg(m, rde), 16);
+    memcpy(y, GetModrmRegisterXmmPointerRead16(A), 16);
+    x[0] ^= y[0];
+    x[1] ^= y[1];
+    memcpy(XmmRexrReg(m, rde), x, 16);
+  }
   IGNORE_RACES_END();
 }
 

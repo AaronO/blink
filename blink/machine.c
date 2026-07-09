@@ -59,6 +59,8 @@
 #include "blink/x86.h"
 #include "blink/xlat.h"
 
+#define RDE_VEX (1ull << 59)
+
 _Thread_local siginfo_t g_siginfo;
 _Thread_local struct Machine *g_machine;
 
@@ -1275,7 +1277,74 @@ static void OpFxrstor(P) {
   m->mxcsr = Load32(buf + 24);
 }
 
+static void SaveX87Sse(P, i64 v) {
+  u8 buf[32];
+  memset(buf, 0, 32);
+  Write16(buf + 0, m->fpu.cw);
+#ifndef DISABLE_X87
+  Write16(buf + 2, m->fpu.sw);
+  Write8(buf + 4, m->fpu.tw);
+  Write16(buf + 6, m->fpu.op);
+  Write32(buf + 8, m->fpu.ip);
+#endif
+  Write32(buf + 24, m->mxcsr);
+  CopyToUser(m, v + 0, buf, 32);
+#ifndef DISABLE_X87
+  CopyToUser(m, v + 32, m->fpu.st, 128);
+#endif
+  CopyToUser(m, v + 160, m->xmm, 256);
+}
+
+static void RestoreX87Sse(P, i64 v) {
+  u8 buf[32];
+  CopyFromUser(m, buf, v + 0, 32);
+#ifndef DISABLE_X87
+  CopyFromUser(m, m->fpu.st, v + 32, 128);
+#endif
+  CopyFromUser(m, m->xmm, v + 160, 256);
+  m->fpu.cw = Load16(buf + 0);
+#ifndef DISABLE_X87
+  m->fpu.sw = Load16(buf + 2);
+  m->fpu.tw = Load8(buf + 4);
+  m->fpu.op = Load16(buf + 6);
+  m->fpu.ip = Load32(buf + 8);
+#endif
+  m->mxcsr = Load32(buf + 24);
+}
+
 static void OpXsave(P) {
+  i64 v;
+  u64 mask, xstate_bv;
+  u8 hdr[64];
+  v = ComputeAddress(A);
+  mask = Get32(m->ax) | (u64)Get32(m->dx) << 32;
+  xstate_bv = 0;
+  if (mask & 3) {
+    SaveX87Sse(A, v);
+    xstate_bv |= 3;
+  }
+  memset(hdr, 0, sizeof(hdr));
+  if (mask & 4) {
+    CopyToUser(m, v + 576, m->ymmh, 256);
+    xstate_bv |= 4;
+  }
+  Write64(hdr + 0, xstate_bv);
+  CopyToUser(m, v + 512, hdr, sizeof(hdr));
+  SetWriteAddr(m, v, 832);
+}
+
+static void OpXrstor(P) {
+  i64 v;
+  u64 mask;
+  v = ComputeAddress(A);
+  mask = Get32(m->ax) | (u64)Get32(m->dx) << 32;
+  SetReadAddr(m, v, 832);
+  if (mask & 3) {
+    RestoreX87Sse(A, v);
+  }
+  if (mask & 4) {
+    CopyFromUser(m, m->ymmh, v + 576, 256);
+  }
 }
 
 static void OpLdmxcsr(P) {
@@ -1362,7 +1431,11 @@ static void Op1ae(P) {
       }
       break;
     case 5:
-      OpLfence(A);
+      if (ismem) {
+        OpXrstor(A);
+      } else {
+        OpLfence(A);
+      }
       break;
     case 6:
       OpMfence(A);
@@ -1482,6 +1555,13 @@ static void OpNop(P) {
 }
 
 static void OpEmms(P) {
+  if (rde & RDE_VEX) {
+    if (Ymm(rde)) {
+      memset(m->xmm, 0, sizeof(m->xmm));
+    }
+    memset(m->ymmh, 0, sizeof(m->ymmh));
+    return;
+  }
 #ifndef DISABLE_X87
   m->fpu.tw = -1;
 #endif
@@ -1527,6 +1607,8 @@ static void OpEmms(P) {
 #endif
 
 #ifdef DISABLE_BMI2
+#define Op2f2  OpUd
+#define Op2f3  OpUd
 #define Op2f5  OpUd
 #define Op2f6  OpUd
 #define OpShx  OpUd
@@ -2078,21 +2160,74 @@ nexgen32e_f GetOp(long op) {
       XLAT(0x21d, OpSsePabsw);
       XLAT(0x21e, OpSsePabsd);
       XLAT(0x22a, OpMovntdqaVdqMdq);
-      XLAT(0x230, OpSsePmovzx);
-      XLAT(0x231, OpSsePmovzx);
-      XLAT(0x232, OpSsePmovzx);
-      XLAT(0x233, OpSsePmovzx);
-      XLAT(0x234, OpSsePmovzx);
-      XLAT(0x235, OpSsePmovzx);
       XLAT(0x240, OpSsePmulld);
       XLAT(0x210, OpBlendv);
       XLAT(0x214, OpBlendv);
       XLAT(0x215, OpBlendv);
+      XLAT(0x20c, OpAvxPermilps);
+      XLAT(0x217, OpSsePtest);
+      XLAT(0x218, OpAvxBroadcast);
+      XLAT(0x21a, OpAvxBroadcast);
+      XLAT(0x220, OpAvxPmovsx);
+      XLAT(0x221, OpAvxPmovsx);
+      XLAT(0x222, OpAvxPmovsx);
+      XLAT(0x223, OpAvxPmovsx);
+      XLAT(0x224, OpAvxPmovsx);
+      XLAT(0x225, OpAvxPmovsx);
+      XLAT(0x229, OpSsePcmpeqq);
+      XLAT(0x230, OpAvxPmovsx);
+      XLAT(0x231, OpAvxPmovsx);
+      XLAT(0x232, OpAvxPmovsx);
+      XLAT(0x233, OpAvxPmovsx);
+      XLAT(0x234, OpAvxPmovsx);
+      XLAT(0x235, OpAvxPmovsx);
+      XLAT(0x236, OpAvxPermd);
+      XLAT(0x237, OpSsePcmpgtq);
+      XLAT(0x245, OpAvxVarShift);
+      XLAT(0x246, OpAvxVarShift);
+      XLAT(0x247, OpAvxVarShift);
+      XLAT(0x258, OpAvxBroadcast);
+      XLAT(0x259, OpAvxBroadcast);
+      XLAT(0x25a, OpAvxBroadcast);
+      XLAT(0x278, OpAvxBroadcast);
+      XLAT(0x279, OpAvxBroadcast);
+      XLAT(0x28c, OpAvxMaskMov);
+      XLAT(0x28e, OpAvxMaskMov);
+      XLAT(0x298, OpFma);
+      XLAT(0x299, OpFma);
+      XLAT(0x29a, OpFma);
+      XLAT(0x29b, OpFma);
+      XLAT(0x29c, OpFma);
+      XLAT(0x29d, OpFma);
+      XLAT(0x29e, OpFma);
+      XLAT(0x29f, OpFma);
+      XLAT(0x2a8, OpFma);
+      XLAT(0x2a9, OpFma);
+      XLAT(0x2aa, OpFma);
+      XLAT(0x2ab, OpFma);
+      XLAT(0x2ac, OpFma);
+      XLAT(0x2ad, OpFma);
+      XLAT(0x2ae, OpFma);
+      XLAT(0x2af, OpFma);
+      XLAT(0x2b8, OpFma);
+      XLAT(0x2b9, OpFma);
+      XLAT(0x2ba, OpFma);
+      XLAT(0x2bb, OpFma);
+      XLAT(0x2bc, OpFma);
+      XLAT(0x2bd, OpFma);
+      XLAT(0x2be, OpFma);
+      XLAT(0x2bf, OpFma);
       XLAT(0x2f0, Op2f01);
       XLAT(0x2f1, Op2f01);
+      XLAT(0x2f2, Op2f2);
+      XLAT(0x2f3, Op2f3);
       XLAT(0x2f5, Op2f5);
       XLAT(0x2f6, Op2f6);
       XLAT(0x2f7, OpShx);
+      XLAT(0x300, OpAvxPermq);
+      XLAT(0x302, OpAvxBlendd);
+      XLAT(0x304, OpAvxPermilps);
+      XLAT(0x306, OpAvxPerm2x128);
       XLAT(0x308, OpRoundpsd);
       XLAT(0x309, OpRoundpsd);
       XLAT(0x30a, OpRoundpsd);
@@ -2104,8 +2239,16 @@ nexgen32e_f GetOp(long op) {
       XLAT(0x314, OpSsePextr);
       XLAT(0x315, OpSsePextr);
       XLAT(0x316, OpSsePextr);
+      XLAT(0x318, OpAvxInsertExtract128);
+      XLAT(0x319, OpAvxInsertExtract128);
       XLAT(0x320, OpPinsrbVdqEbIb);
       XLAT(0x322, OpPinsrdqVdqEdqIb);
+      XLAT(0x338, OpAvxInsertExtract128);
+      XLAT(0x339, OpAvxInsertExtract128);
+      XLAT(0x346, OpAvxPerm2x128);
+      XLAT(0x34a, OpAvxBlendv);
+      XLAT(0x34b, OpAvxBlendv);
+      XLAT(0x34c, OpAvxBlendv);
       XLAT(0x344, OpSsePclmulqdq);
       XLAT(0x3f0, OpRorx);
       default:

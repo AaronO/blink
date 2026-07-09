@@ -234,6 +234,7 @@ struct MachineState {
   struct DescriptorCache gs;
   u8 weg[16][8];
   u8 xmm[16][16];
+  u8 ymmh[16][16];
   u32 mxcsr;
   struct MachineFpu fpu;
   struct MachineMemstat memstat;
@@ -395,7 +396,8 @@ struct Machine {               //
       u8 r15[8];  // [sav]
     };  //
   };  //
-  _Alignas(16) u8 xmm[16][16];      // 128-BIT VECTOR REGISTER FILE
+  _Alignas(16) u8 xmm[16][16];      // LOW 128 BITS OF VECTOR REGISTER FILE
+  _Alignas(16) u8 ymmh[16][16];     // HIGH 128 BITS OF YMM REGISTER FILE
   struct XedDecodedInst *xedd;      // ->opcache->icache if non-jit
   i64 readaddr;                     // so tui can show memory reads
   i64 writeaddr;                    // so tui can show memory write
@@ -658,11 +660,21 @@ void OpRet(P);
 void OpRetf(P);
 void OpRetIw(P);
 void OpSsePclmulqdq(P);
+void OpSsePcmpeqq(P);
+void OpSsePcmpgtq(P);
+void OpSsePtest(P);
+void OpAvxPermd(P);
+void OpAvxVarShift(P);
+void OpAvxBlendd(P);
+void OpAvxBlendv(P);
+void OpAvxPermq(P);
 void OpXaddEbGb(P);
 void OpXaddEvqpGvqp(P);
 void OpXchgGbEb(P);
 void OpXchgGvqpEvqp(P);
 void Op2f5(P);
+void Op2f2(P);
+void Op2f3(P);
 void Op2f6(P);
 void OpShx(P);
 void OpRorx(P);
@@ -699,6 +711,11 @@ void OpMov0f7f(P);
 void OpMov0fD6(P);
 void OpMov0fE7(P);
 void OpMovWpsVps(P);
+void OpAvxPmovsx(P);
+void OpAvxMaskMov(P);
+void OpAvxBroadcast(P);
+void OpAvxInsertExtract128(P);
+void OpAvxPerm2x128(P);
 void OpMovntdqaVdqMdq(P);
 void OpMovntiMdqpGdqp(P);
 void OpPmovmskbGdqpNqUdq(P);
@@ -706,6 +723,7 @@ void OpPmovmskbGdqpNqUdq(P);
 void OpUnpcklpsd(P);
 void OpUnpckhpsd(P);
 void OpBlendv(P);
+void OpFma(P);
 void OpPinsrbVdqEbIb(P);
 void OpPinsrdqVdqEdqIb(P);
 void OpPextrwGdqpUdqIb(P);
@@ -732,6 +750,7 @@ void OpHaddpsd(P);
 void OpHsubpsd(P);
 void OpAddsubpsd(P);
 void OpMovmskpsd(P);
+void OpAvxPermilps(P);
 
 void OpIncZv(P);
 void OpDecZv(P);

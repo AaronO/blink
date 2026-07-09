@@ -37,6 +37,7 @@ Copyright 2022 Justine Alexandra Roberts Tunney\n\
 Modifications: Removed as much code and functionality as possible";
 
 #define XED_ILD_HASMODRM_IGNORE_MOD 2
+#define XED_RDE_VEX (1ull << 59)
 
 static const u32 xed_prefix_table_bit[8] = {
     0x00000000, 0x40404040, 0x0000ffff, 0x000000f0,
@@ -446,8 +447,8 @@ static int xed_vex_c4_scanner(struct XedDecodedInst *x, int *imm_width,
     if ((b1 & 3) == XED_ILD_MAP3) {
       *imm_width = xed_bytes2bits(1);
     }
-    x->op.rde |= (u64)vrex << 63 | rexx << 17 | rexb << 15 | rexb << 10 |
-                 rexw << 6 | rexr << 3;
+    x->op.rde |= XED_RDE_VEX | (u64)vrex << 63 | rexx << 17 |
+                 rexb << 15 | rexb << 10 | rexw << 6 | rexr << 3;
     x->op.rde |= ymm << 30;
     x->op.rde |= (u64)vexdest210 << 60;
     *vexvalid = 1;
@@ -474,11 +475,11 @@ static int xed_vex_c5_scanner(struct XedDecodedInst *x, int *vexvalid) {
     // rex.r:         1-bit
     b = x->bytes[length];
     rexr = !(b & 128);
-    vrex = !!(b & 64);
+    vrex = !(b & 64);
     vexdest210 = (~b >> 3) & 7;
     ymm = (b >> 2) & 1;
     xed_set_vex_prefix(x, b & 3);
-    x->op.rde |= (u64)vrex << 63 | rexr << 3;
+    x->op.rde |= XED_RDE_VEX | (u64)vrex << 63 | rexr << 3;
     x->op.rde |= ymm << 30;
     x->op.rde |= (u64)vexdest210 << 60;
     *vexvalid = 1;
