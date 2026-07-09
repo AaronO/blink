@@ -179,6 +179,7 @@ struct PageLock {
 };
 
 struct SmcQueue {
+  int len;  // number of occupied entries, always a prefix of p[]
   i64 p[kSmcQueueSize];
 };
 

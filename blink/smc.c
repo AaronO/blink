@@ -52,12 +52,14 @@ static int UnprotectSelfModifyingCode(struct System *s, i64 vaddr, i64 size) {
 }
 
 // @asyncsignalsafe
+// @asyncsignalsafe
 bool IsPageInSmcQueue(struct Machine *m, i64 page) {
-  int i;
+  int i, n;
   i64 tmp;
   page &= -4096;
   STATISTIC(++smc_checks);
-  for (i = 0; i < kSmcQueueSize; ++i) {
+  n = m->smcqueue.len;
+  for (i = 0; i < n; ++i) {
     if ((tmp = m->smcqueue.p[i]) == page) {
       if (i) {
         m->smcqueue.p[i - 0] = m->smcqueue.p[i - 1];
@@ -71,38 +73,36 @@ bool IsPageInSmcQueue(struct Machine *m, i64 page) {
 
 // @asyncsignalsafe
 void AddPageToSmcQueue(struct Machine *m, i64 page) {
-  int i;
   page &= -4096;
-  for (i = 0; i < kSmcQueueSize; ++i) {
-    if (!m->smcqueue.p[i]) {
-      STATISTIC(++smc_enqueued);
-      m->smcqueue.p[i] = page;
-      m->selfmodifying = true;
-      atomic_store_explicit(&m->attention, true, memory_order_release);
-      return;
-    }
+  if (m->smcqueue.len < kSmcQueueSize) {
+    STATISTIC(++smc_enqueued);
+    m->smcqueue.p[m->smcqueue.len++] = page;
+    m->selfmodifying = true;
+    atomic_store_explicit(&m->attention, true, memory_order_release);
+    return;
   }
   ERRF("self-modifying code page queue exhausted");
   Abort();
 }
 
 void FlushSmcQueue(struct Machine *m) {
-  int i;
+  int i, n;
   i64 page;
   unassert(m->selfmodifying);
   STATISTIC(++smc_flushes);
-  for (i = 0; i < kSmcQueueSize; ++i) {
-    if ((page = m->smcqueue.p[i])) {
-      m->smcqueue.p[i] = 0;
-      if (!IsJitDisabled(&m->system->jit)) {
-        if (HasLinearMapping()) {
-          unassert(!ProtectSelfModifyingCode(m->system, page, 1));
-        }
-        ResetJitPage(&m->system->jit, page);
+  n = m->smcqueue.len;
+  m->smcqueue.len = 0;
+  for (i = 0; i < n; ++i) {
+    page = m->smcqueue.p[i];
+    m->smcqueue.p[i] = 0;
+    if (!IsJitDisabled(&m->system->jit)) {
+      if (HasLinearMapping()) {
+        unassert(!ProtectSelfModifyingCode(m->system, page, 1));
       }
-      if (IsMakingPath(m) && (m->path.start & -4096) == (page & -4096)) {
-        AbandonPath(m);
-      }
+      ResetJitPage(&m->system->jit, page);
+    }
+    if (IsMakingPath(m) && (m->path.start & -4096) == (page & -4096)) {
+      AbandonPath(m);
     }
   }
 }
