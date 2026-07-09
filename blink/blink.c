@@ -400,6 +400,13 @@ int main(int argc, char *argv[]) {
 #else
   FLAG_nojit = true;
 #endif
+#if LOG_ENABLED
+  {
+    const char *strace_env = getenv("BLINK_STRACE");
+    if (strace_env) FLAG_strace = atoi(strace_env);
+    if (getenv("BLINK_ALSOLOG_STDERR")) FLAG_alsologtostderr = true;
+  }
+#endif
 #ifndef DISABLE_VFS
   FLAG_prefix = getenv("BLINK_PREFIX");
 #endif
@@ -429,6 +436,19 @@ int main(int argc, char *argv[]) {
     WriteErrorString("error: vfs initialization failed\n");
     exit(EXIT_FAILURE);
   }
+#ifdef OWC_WASM
+  // owc.boot_info()'s "cwd" field is the *sole* delivery mechanism for
+  // the guest's initial working directory (see blink-host.ts), but
+  // nothing ever applied it: every process silently booted at VFS "/"
+  // regardless of what the host asked for. This must happen before
+  // Commandv() below, since a bare (non-absolute) argv[0] is resolved
+  // relative to cwd too.
+  if (__owc_cwd && strcmp(__owc_cwd, "/") && VfsChdir(__owc_cwd) == -1) {
+    WriteErrorString("warning: failed to chdir to boot cwd: ");
+    WriteErrorString(__owc_cwd);
+    WriteErrorString("\n");
+  }
+#endif
 #endif
   HandleSigs();
   InitBus();

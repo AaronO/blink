@@ -990,15 +990,49 @@ static int ProcfsFutime(struct VfsInfo *info, const struct timespec times[2]) {
 
 struct VfsInfo *g_selfexeinfo = NULL;
 
-int ProcfsRegisterExe(i32 pid, const char *path) {
+// Same bug class as VfsCwdInfoSlot() in vfs.c: OWC's cooperative
+// scheduler runs many `struct System`s (guest processes forked off a
+// single blink.wasm instance, e.g. go's compile/link/telemetry
+// children) concurrently, so a single global g_selfexeinfo means
+// whichever process most recently exec'd wins /proc/self/exe for
+// EVERY process. Route through the loading process's own System
+// instead. Takes `m` explicitly (rather than reading the coop
+// scheduler's "current machine" global) because OwcExecveCoop calls
+// LoadProgram() on the new child Machine/System *before* switching the
+// scheduler's current-task pointer over to it.
+int ProcfsRegisterExe(struct Machine *m, const char *path) {
   struct VfsInfo *newinfo, *tmp;
-  unassert(pid == getpid());
   unassert(!VfsTraverse(path, &newinfo, true));
+#ifdef OWC_WASM
+  if (m && m->system) {
+    struct VfsInfo **slot = &m->system->owc_selfexeinfo;
+    tmp = *slot;
+    *slot = newinfo;
+    unassert(!VfsFreeInfo(tmp));
+    return 0;
+  }
+#endif
+  (void)m;
   tmp = g_selfexeinfo;
   g_selfexeinfo = newinfo;
   unassert(!VfsFreeInfo(tmp));
   return 0;
 }
+
+#ifdef OWC_WASM
+static struct VfsInfo *CurrentSelfexeInfo(void) {
+  // every process (including pid 1) calls LoadProgram exactly once for
+  // itself before running guest code, so owc_selfexeinfo is always set
+  // by the time this can be reached from a real guest syscall; the
+  // g_selfexeinfo fallback only covers callers with no current Machine.
+  if (g_machine && g_machine->system && g_machine->system->owc_selfexeinfo) {
+    return g_machine->system->owc_selfexeinfo;
+  }
+  return g_selfexeinfo;
+}
+#else
+#define CurrentSelfexeInfo() (g_selfexeinfo)
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1125,7 +1159,7 @@ static ssize_t ProcfsPiddirExeReadlink(struct VfsInfo *info, char **buf) {
   char *tmp;
   struct stat st;
   VFS_LOGF("ProcfsPiddirExeReadlink(%p (%s), %p)", info, info->name, buf);
-  if ((len = VfsPathBuildFull(g_selfexeinfo, NULL, buf)) == -1) {
+  if ((len = VfsPathBuildFull(CurrentSelfexeInfo(), NULL, buf)) == -1) {
     return -1;
   }
   if (VfsStat(AT_FDCWD, *buf, &st, 0) == -1) {

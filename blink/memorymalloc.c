@@ -42,6 +42,7 @@
 #include "blink/timespec.h"
 #include "blink/types.h"
 #include "blink/util.h"
+#include "blink/vfs.h"
 #include "blink/x86.h"
 
 struct Allocator {
@@ -373,6 +374,13 @@ void FreeSystem(struct System *s) {
   FreeFileMaps(s);
 #ifdef HAVE_JIT
   DestroyJit(&s->jit);
+#endif
+#ifdef OWC_WASM
+  VfsForgetCwd(s);
+  if (s->owc_selfexeinfo) {
+    unassert(!VfsFreeInfo(s->owc_selfexeinfo));
+    s->owc_selfexeinfo = NULL;
+  }
 #endif
   free(s);
 }

@@ -40,6 +40,8 @@
 #define kMaxThreadIds 32768
 #define kMinThreadId  262144
 
+struct VfsInfo;  // blink/vfs.h
+
 #define kInstructionBytes 40
 
 #define kMachineExit                 256
@@ -323,6 +325,18 @@ struct System {
   void (*onromwriteattempt)(struct Machine *, u8 *);
   int (*exec)(char *, char *, char **, char **);
   void (*redraw)(bool);
+#ifdef OWC_WASM
+  // per-process cwd, since OwcSchedCoop runs many `struct System`s
+  // (guest processes) concurrently in one address space; VfsChdir()
+  // must not clobber a global shared by every process. Lazily
+  // populated (see VfsCwdInfoSlot in vfs.c); propagated explicitly on
+  // fork (OwcCopySystemProcessState) and exec (OwcExecveCoop).
+  struct VfsInfo *owc_cwdinfo;
+  // per-process /proc/self/exe target; same "one shared global instead
+  // of per-System state" bug as owc_cwdinfo above (see ProcfsRegisterExe
+  // in procfs.c). Set unconditionally by LoadProgram for every process.
+  struct VfsInfo *owc_selfexeinfo;
+#endif
 };
 
 // Default segment selector values in non-metal mode, per Linux 5.9

@@ -184,6 +184,19 @@ extern struct VfsInfo *g_cwdinfo;
 extern struct VfsInfo *g_rootinfo;
 extern struct VfsInfo *g_actualrootinfo;
 
+#ifdef OWC_WASM
+struct System;  // blink/machine.h
+// Propagates `src`'s current working directory to `dst` (a fresh
+// `struct System`, i.e. dst->owc_cwdinfo == NULL), acquiring a
+// reference. Used by fork (child inherits parent's cwd) and exec
+// (cwd survives exec). `src` may be NULL to mean "the bootstrap/root
+// cwd" (e.g. the very first process).
+void VfsInheritCwd(struct System *dst, struct System *src);
+// Releases a `struct System`'s owc_cwdinfo reference. Called from
+// FreeSystem().
+void VfsForgetCwd(struct System *s);
+#endif
+
 #define VFS_SYSTEM_CONTAINER(e) DLL_CONTAINER(struct VfsSystem, elem, (e))
 #define VFS_MOUNT_CONTAINER(e)  DLL_CONTAINER(struct VfsMount, elem, (e))
 #define VFS_DEVICE_CONTAINER(e) DLL_CONTAINER(struct VfsDevice, elem, (e))

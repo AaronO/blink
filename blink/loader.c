@@ -832,7 +832,7 @@ error: unsupported executable; we need:\n\
   unassert(!VfsClose(fd));
   m->system->loaded = true;
 #ifndef DISABLE_VFS
-  unassert(!ProcfsRegisterExe(getpid(), elf->prog));
+  unassert(!ProcfsRegisterExe(m, elf->prog));
 #endif
 }
 

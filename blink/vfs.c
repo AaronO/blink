@@ -33,6 +33,7 @@
 #include "blink/hostfs.h"
 #include "blink/linux.h"
 #include "blink/log.h"
+#include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/map.h"
 #include "blink/procfs.h"
@@ -81,9 +82,39 @@ static struct VfsInfo g_initialrootinfo = {
     .refcount = 1u,
 };
 
+// g_cwdinfo is the bootstrap/fallback cwd: it's what VfsInit() sets up
+// before any `struct System` exists, and it seeds the lazily-populated
+// per-System cwd below. Outside of OWC_WASM there is exactly one guest
+// process per blink instance (other guest processes are real, separate
+// host OS processes via fork()), so a single global is correct there.
 struct VfsInfo *g_cwdinfo;
 struct VfsInfo *g_rootinfo;
 struct VfsInfo *g_actualrootinfo;
+
+#ifdef OWC_WASM
+// Under OWC's cooperative scheduler, many `struct System`s (guest
+// processes) run concurrently in one address space/one blink instance,
+// so `g_cwdinfo` being a single global means one process's chdir()
+// clobbers every other process's cwd. Route all cwd reads/writes
+// through the *currently running* System's own slot instead.
+// `g_machine` is the coop scheduler's "current task" pointer (set in
+// OwcSchedRun / owcsched.c), so this is always correct while a guest
+// syscall is executing. Falls back to the bootstrap global when no
+// Machine is current yet (VfsInit(), before the first process exists).
+static struct VfsInfo **VfsCwdInfoSlot(void) {
+  struct System *s;
+  if (g_machine && (s = g_machine->system)) {
+    if (!s->owc_cwdinfo) {
+      unassert(!VfsAcquireInfo(g_cwdinfo, &s->owc_cwdinfo));
+    }
+    return &s->owc_cwdinfo;
+  }
+  return &g_cwdinfo;
+}
+#define G_CWDINFO (*VfsCwdInfoSlot())
+#else
+#define G_CWDINFO g_cwdinfo
+#endif
 
 struct Vfs g_vfs = {
     .devices = NULL,
@@ -633,7 +664,7 @@ int VfsTraverse(const char *path, struct VfsInfo **output, bool follow) {
   }
   root = NULL;
   if (path[0] != '/') {
-    unassert(!VfsAcquireInfo(g_cwdinfo, output));
+    unassert(!VfsAcquireInfo(G_CWDINFO, output));
   } else {
     unassert(!VfsAcquireInfo(g_rootinfo, output));
   }
@@ -849,6 +880,21 @@ int VfsSetFd(int fd, struct VfsInfo *data) {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+#ifdef OWC_WASM
+void VfsInheritCwd(struct System *dst, struct System *src) {
+  struct VfsInfo *cur = (src && src->owc_cwdinfo) ? src->owc_cwdinfo : g_cwdinfo;
+  unassert(!dst->owc_cwdinfo);
+  unassert(!VfsAcquireInfo(cur, &dst->owc_cwdinfo));
+}
+
+void VfsForgetCwd(struct System *s) {
+  if (s->owc_cwdinfo) {
+    unassert(!VfsFreeInfo(s->owc_cwdinfo));
+    s->owc_cwdinfo = NULL;
+  }
+}
+#endif
+
 int VfsChdir(const char *path) {
   struct VfsInfo *info, *tmp;
   int ret = 0;
@@ -865,8 +911,8 @@ int VfsChdir(const char *path) {
   if (!S_ISDIR(info->mode)) {
     ret = enotdir();
   } else {
-    tmp = g_cwdinfo;
-    g_cwdinfo = info;
+    tmp = G_CWDINFO;
+    G_CWDINFO = info;
     info = tmp;
   }
   unassert(!VfsFreeInfo(info));
@@ -883,8 +929,8 @@ int VfsFchdir(int fd) {
   if (!S_ISDIR(info->mode)) {
     ret = enotdir();
   } else {
-    tmp = g_cwdinfo;
-    g_cwdinfo = info;
+    tmp = G_CWDINFO;
+    G_CWDINFO = info;
     info = tmp;
   }
   unassert(!VfsFreeInfo(info));
@@ -924,7 +970,7 @@ char *VfsGetcwd(char *buf, size_t size) {
   if (size == 0) {
     return buf;
   }
-  if (VfsPathBuild(g_cwdinfo, NULL, true, cwd) == -1) {
+  if (VfsPathBuild(G_CWDINFO, NULL, true, cwd) == -1) {
     return NULL;
   }
   strncpy(buf, cwd, size);
@@ -941,7 +987,7 @@ static int VfsHandleDirfdName(int dirfd, const char *name,
   if (name[0] == '/') {
     unassert(!VfsAcquireInfo(g_rootinfo, &dir));
   } else if (dirfd == AT_FDCWD) {
-    unassert(!VfsAcquireInfo(g_cwdinfo, &dir));
+    unassert(!VfsAcquireInfo(G_CWDINFO, &dir));
   } else {
     if (VfsGetFd(dirfd, &dir) == -1) {
       goto cleananddie;

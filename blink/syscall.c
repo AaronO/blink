@@ -96,6 +96,23 @@
 #define OWC_SYNTH_FDS 1
 #endif
 
+#ifdef OWC_WASM
+// temporary diagnostic tracing for the go-toolchain fork/exec + *at
+// anchoring investigation; gated behind OWC_DBG so it costs nothing
+// unless the env var is set. does not depend on LOG_ENABLED/NDEBUG.
+static int OwcDbgEnabled(void) {
+  static int cached = -1;
+  if (cached < 0) cached = getenv("OWC_DBG") ? 1 : 0;
+  return cached;
+}
+#define OWC_DBG(...)                              \
+  do {                                             \
+    if (__builtin_expect(OwcDbgEnabled(), 0)) {    \
+      fprintf(stderr, __VA_ARGS__);                \
+    }                                              \
+  } while (0)
+#endif
+
 #ifdef __HAIKU__
 #include <OS.h>
 #include <sys/sockio.h>
@@ -859,6 +876,13 @@ static void OwcCopySystemProcessState(struct System *dst, struct System *src,
   memcpy(dst->hands, src->hands, sizeof(dst->hands));
   dst->blinksigs = src->blinksigs;
   memcpy(dst->rlim, src->rlim, sizeof(dst->rlim));
+  // fork() preserves both cwd and the running executable identity; see
+  // VfsInheritCwd / owc_cwdinfo / owc_selfexeinfo comments in
+  // vfs.c/machine.h for why these can't just be process-wide globals
+  // under the coop scheduler.
+  VfsInheritCwd(dst, src);
+  unassert(!dst->owc_selfexeinfo);
+  unassert(!VfsAcquireInfo(src->owc_selfexeinfo, &dst->owc_selfexeinfo));
 }
 
 static void OwcCopyMachineForFork(struct Machine *dst, struct Machine *src,
@@ -1239,7 +1263,10 @@ static int OwcRealFork(struct Machine *m, u64 flags, u64 stack, u64 ptid,
     return efault();
   }
   pid = g_owc_next_spawn_pid++;
-  if (!(child = OwcForkMachine(m, pid))) return eagain();
+  if (!(child = OwcForkMachine(m, pid))) {
+    OWC_DBG("OwcRealFork: OwcForkMachine failed (address space / fd table clone)\n");
+    return eagain();
+  }
   if (stack) Put64(child->sp, stack);
   if (flags & CLONE_CHILD_CLEARTID_LINUX) child->ctid = ctid;
   if (flags & CLONE_CHILD_SETTID_LINUX) {
@@ -1252,12 +1279,14 @@ static int OwcRealFork(struct Machine *m, u64 flags, u64 stack, u64 ptid,
   }
   if (OwcSchedSetPpid(child->system, m->system->pid) == -1) {
     FreeMachine(child);
+    OWC_DBG("OwcRealFork: OwcSchedSetPpid failed\n");
     return eagain();
   }
   Put64(child->ax, 0);
   if (OwcSchedAddMachine(child) == -1) {
     OwcSchedForgetSystem(child->system);
     FreeMachine(child);
+    OWC_DBG("OwcRealFork: OwcSchedAddMachine failed (sched inactive?)\n");
     return eagain();
   }
   if (flags & CLONE_PARENT_SETTID_LINUX) {
@@ -1647,8 +1676,14 @@ static bool IsForkOrVfork(u64 flags) {
 static int SysClone(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
                     u64 tls, u64 func) {
 #ifdef OWC_WASM
+  OWC_DBG("clone(flags=%#llx stack=%#llx ptid=%#llx ctid=%#llx tls=%#llx) pid=%d tid=%d\n",
+          (unsigned long long)flags, (unsigned long long)stack,
+          (unsigned long long)ptid, (unsigned long long)ctid,
+          (unsigned long long)tls, m->system->pid, m->tid);
   if (!(flags & CLONE_THREAD_LINUX)) {
-    return Fork(m, flags, stack, ptid, ctid);
+    int rc = Fork(m, flags, stack, ptid, ctid);
+    OWC_DBG("clone() -> %d errno=%d\n", rc, rc == -1 ? errno : 0);
+    return rc;
   }
 #endif
   if (IsForkOrVfork(flags)) {
@@ -7231,6 +7266,9 @@ static void OwcCopyExecSystemState(struct System *dst, struct System *src) {
       Write64(dst->hands[i - 1].handler, SIG_IGN_LINUX);
     }
   }
+  // execve() preserves cwd (unlike the executable identity, which
+  // LoadProgram()/ProcfsRegisterExe() will register fresh for dst).
+  VfsInheritCwd(dst, src);
 }
 
 static void OwcOwnLoadedElfStrings(struct System *s) {
@@ -7276,11 +7314,15 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
   if (!(argv = CopyStrList(m, aa))) return -1;
   if (!(envp = CopyStrList(m, ea))) return -1;
 #ifdef OWC_WASM
+  OWC_DBG("execve(prog=%s) pid=%d tid=%d sched_active=%d\n", prog ? prog : "(null)",
+          m->system->pid, m->tid, OwcSchedIsActive());
   if (OwcSpawnProbeIsActive(m)) {
     OwcSpawnProbeExecve(m, prog, argv, envp);
   }
   if (OwcSchedIsActive()) {
-    return OwcExecveCoop(m, prog, argv, envp);
+    int rc = OwcExecveCoop(m, prog, argv, envp);
+    OWC_DBG("execve() OwcExecveCoop -> %d errno=%d\n", rc, rc == -1 ? errno : 0);
+    return rc;
   }
 #endif
   LOCK(&m->system->exec_lock);

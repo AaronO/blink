@@ -482,5 +482,14 @@ uintptr_t owc_napi_call_guest_function(uintptr_t, uintptr_t, uintptr_t);
 
 void *__wasm_alloc(size_t);
 
+// the process's initial working directory, as delivered by the host's
+// owc.boot_info() call and parsed by owcrt/crt0.c's ParseBootInfo().
+// It's the *sole* delivery mechanism for the boot-time cwd (see
+// blink-host.ts), but historically nothing ever consumed it after
+// parsing: every guest process silently booted at VFS "/" regardless
+// of what the host asked for. main() applies it once, right after
+// VfsInit(), before the first program is loaded.
+extern char *__owc_cwd;
+
 #endif /* OWC_WASM */
 #endif /* BLINK_OWC_H_ */
