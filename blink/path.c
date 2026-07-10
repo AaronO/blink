@@ -702,6 +702,13 @@ bool CreatePath(P) {
     }
 #endif
     if ((m->path.jb = StartJit(&m->system->jit, pc))) {
+#ifdef OWC_JIT
+      // Tier-2: a promoted head (region == WANTED) rebuilds in region mode —
+      // the path's terminal Jcc set widens to all non-parity ccs and the
+      // self-loop back edge closes with a kind-15 record instead of chaining.
+      m->path.region = OwcJitRegionWanted(&m->system->jit, pc);
+      m->path.jb->owc_region = m->path.region;
+#endif
       JIP_LOGF("starting new path jit_pc:%" PRIxPTR " at pc:%" PRIx64,
                GetJitPc(m->path.jb), pc);
       FlushCod(m->path.jb);
@@ -747,7 +754,8 @@ void CompletePath(P) {
   // m->ip at the already-hooked address. Absorbed terminal JE/JNE blocks
   // captured their two successors in OwcJitAppendTerminalJcc instead (their
   // CompletePath runs after the branch may have moved m->ip).
-  if (m->path.jb && !m->path.jb->owc_terminal_jcc) {
+  if (m->path.jb && !m->path.jb->owc_terminal_jcc &&
+      !m->path.jb->owc_region_closed) {
     m->path.jb->owc_chain_next = m->ip;
   }
 #endif
@@ -774,6 +782,9 @@ void FinishPath(struct Machine *m) {
              m->path.start);
   }
   m->path.jb = 0;
+#ifdef OWC_JIT
+  m->path.region = false;
+#endif
 }
 
 void AbandonPath(struct Machine *m) {
@@ -784,6 +795,9 @@ void AbandonPath(struct Machine *m) {
   AbandonJit(&m->system->jit, m->path.jb);
   m->path.skew = 0;
   m->path.jb = 0;
+#ifdef OWC_JIT
+  m->path.region = false;
+#endif
 }
 
 void FlushSkew(P) {
@@ -806,7 +820,7 @@ void FlushSkew(P) {
 
 void AddPath_StartOp(P) {
 #ifdef OWC_JIT
-  if (OwcJitIsTerminalJcc(rde)) {
+  if (OwcJitIsTerminalJccForPath(m, rde)) {
     FlushSkew(A);
     m->reserving = false;
     return;

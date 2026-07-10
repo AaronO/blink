@@ -205,6 +205,8 @@ struct JitBlock {
   bool owc_needs_end_op;
   bool owc_has_layout;
   bool owc_terminal_jcc;  // block ends in an absorbed terminal JE/JNE
+  bool owc_region;        // path is being rebuilt in tier-2 region mode
+  bool owc_region_closed;  // region path ended with the kind-15 loop-back
   u64 owc_chain_next;     // static fall-through successor virt (0 = none)
   u64 owc_chain_taken;    // static taken-branch successor virt (terminal Jcc)
   void *owc_chain_cells;  // calloc'd chain exit cells; ownership moves to the
@@ -218,6 +220,12 @@ struct OwcJitHook {
   uintptr_t func;
   unsigned hits;
   unsigned steps;
+  // Tier-2 region heat: Actor re-entries of this compiled block with
+  // m->ip back at its own head (self-loop back edges). At
+  // OWC_JIT_REGION_THRESHOLD the tier-1 func is deleted, region is set to
+  // WANTED, and the next entry rebuilds the path in region mode.
+  unsigned loop_hits;
+  u8 region;  // OWC_JIT_REGION_{NONE,WANTED,INSTALLED,REJECTED}
   u32 flags_stale;
   bool verify;
   bool verify_safe;

@@ -36,6 +36,8 @@ struct OwcJitMachineState {
 };
 
 static unsigned g_owc_jit_hot_threshold;
+static unsigned g_owc_jit_region_threshold;
+static u32 g_owc_jit_region_budget;
 
 // OJIT's direct IP-update kinds are a tiny Machine ABI. Keep the build from
 // silently producing descriptors a v0 host would lower at the wrong offsets.
@@ -89,6 +91,49 @@ static unsigned GetOwcJitHotThreshold(void) {
   }
   if (!x) return UINT_MAX;
   return x > UINT_MAX ? UINT_MAX : (unsigned)x;
+}
+
+// OWC_JIT_REGION_THRESHOLD: back-edge executions before a self-loop head is
+// promoted to a tier-2 region. Parsed exactly like OWC_JIT_HOT_THRESHOLD;
+// 0/off/disable/… (or OWC_JIT_DISABLE) turns tier-2 off (UINT_MAX).
+static unsigned GetOwcJitRegionThreshold(void) {
+  char *end;
+  unsigned long x;
+  const char *s;
+  if (EnvFlag(getenv("OWC_JIT_DISABLE"))) return UINT_MAX;
+  if (!(s = getenv("OWC_JIT_REGION_THRESHOLD")) || !*s) {
+    x = OWC_JIT_REGION_THRESHOLD_DEFAULT;
+  } else if (IsOffThreshold(s)) {
+    return UINT_MAX;
+  } else {
+    errno = 0;
+    x = strtoul(s, &end, 0);
+    if (!errno && end != s && !*end && !x) return UINT_MAX;
+    if (errno || end == s || *end) x = OWC_JIT_REGION_THRESHOLD_DEFAULT;
+  }
+  if (!x) return UINT_MAX;
+  return x > UINT_MAX ? UINT_MAX : (unsigned)x;
+}
+
+// OWC_JIT_REGION_BUDGET: per-entry loop iteration budget the generated
+// region loads from m->owc_region_budget. Bad values fall back to default.
+static u32 GetOwcJitRegionBudget(void) {
+  char *end;
+  unsigned long x;
+  const char *s;
+  if (!(s = getenv("OWC_JIT_REGION_BUDGET")) || !*s) {
+    return OWC_JIT_REGION_BUDGET_DEFAULT;
+  }
+  errno = 0;
+  x = strtoul(s, &end, 0);
+  if (errno || end == s || *end || !x || x > UINT32_MAX) {
+    return OWC_JIT_REGION_BUDGET_DEFAULT;
+  }
+  return (u32)x;
+}
+
+bool OwcJitRegionEnabled(void) {
+  return g_owc_jit_region_threshold != UINT_MAX;
 }
 
 static void SnapshotMachineState(struct OwcJitMachineState *s,
@@ -213,8 +258,8 @@ static bool OwcJitCanLowerMovReg(u64 rde, i64 disp, u64 uimm0) {
 }
 
 static bool OwcJitAppendLayout(struct JitBlock *jb) {
-  u32 words[OWC_JIT_LAYOUT_WORDS];
-  size_t i, n, off;
+  u32 words[OWC_JIT_REGION_LAYOUT_WORDS];
+  size_t i, nwords, n, off;
   if (!jb || jb->owc_failed || jb->owc_records == 0xffff) {
     return FailJitBlock(jb);
   }
@@ -231,18 +276,30 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
   words[kOwcJitLayoutTlbPage] = offsetof(struct MachineTlb, page);
   words[kOwcJitLayoutTlbEntry] = offsetof(struct MachineTlb, entry);
   words[kOwcJitLayoutHostPagesPointer] = (u32)(uintptr_t)&g_hostpages.p;
-  n = 6 + sizeof(words);
+  // Region paths carry the extended (v2) 15-word layout: the loop back edge
+  // needs flags (condition), attention (side-exit poll), and the per-entry
+  // iteration budget appended at the tail of struct Machine.
+  if (jb->owc_region) {
+    words[kOwcJitLayoutFlags] = offsetof(struct Machine, flags);
+    words[kOwcJitLayoutAttention] = offsetof(struct Machine, attention);
+    words[kOwcJitLayoutRegionBudget] = offsetof(struct Machine, owc_region_budget);
+    nwords = OWC_JIT_REGION_LAYOUT_WORDS;
+  } else {
+    nwords = OWC_JIT_LAYOUT_WORDS;
+  }
+  n = 6 + nwords * 4;
   off = jb->index;
   if (!GrowJitBuf(jb, off + n)) return FailJitBlock(jb);
   jb->addr[off + 0] = kOwcJitSigLayout;
   jb->addr[off + 1] = 0;
   Write32(jb->addr + off + 2, 0);
-  for (i = 0; i < ARRAYLEN(words); ++i) {
+  for (i = 0; i < nwords; ++i) {
     Write32(jb->addr + off + 6 + i * 4, words[i]);
   }
   jb->index += n;
   jb->owc_has_layout = true;
-  Write16(jb->addr + 4, OWC_JIT_VERSION);
+  Write16(jb->addr + 4,
+          jb->owc_region ? OWC_JIT_VERSION_REGION : OWC_JIT_VERSION);
   Write16(jb->addr + 6, ++jb->owc_records);
   STATISTIC(++owc_jit_records);
   return true;
@@ -331,6 +388,23 @@ void OwcJitEndOpLayout(struct Machine *m, u64 stashaddr_offset,
   }
 }
 
+// M3 fallback for the kind-15 region loop-back record: ONE conditional
+// branch state transition (OwcJitRunTerminalJcc generalized to every
+// non-parity cc). Hosts that lower v2 wrap the whole record stream in a
+// wasm loop instead of calling this per iteration.
+void OwcJitLoopBackLayout(struct Machine *m, u64 layout0, u64 attn_cc,
+                          u64 branch) {
+  i64 disp;
+  unsigned oplen, cc;
+  (void)layout0;
+  if (atomic_load_explicit(&m->attention, memory_order_acquire)) return;
+  disp = (i32)(u32)branch;
+  oplen = (branch >> 32) & 0xff;
+  cc = (attn_cc >> 32) & 15;
+  m->ip += oplen;
+  if (OwcJitEvalCc(m->flags, cc)) m->ip += disp;
+}
+
 void OwcJitMovRegLayout(struct Machine *m, u64 weg_offset, u64 weg_stride,
                         u64 regs) {
   unsigned src = regs & 15;
@@ -398,6 +472,17 @@ bool OwcJitAppendChain(struct JitBlock *jb) {
   if (!jb || jb->owc_failed || !jb->owc_records || !jb->virt) return true;
   if (!jb->owc_terminal_jcc && !jb->owc_chain_next) return true;
   if (OwcJitChainDisabled()) return true;
+  // Region blocks never chain: the loop back edge lives INSIDE the wasm
+  // function (kind 15) and every exit returns to the Actor.
+  if (jb->owc_region_closed) return true;
+  // With tier-2 armed, a JE/JNE self-loop must not self-chain either — its
+  // back edge has to return to the Actor so OwcJitEnter can count loop_hits
+  // and promote the head to a region. Both kinds 13+14 are skipped (a lone
+  // kind 13 on a terminal-Jcc block would mislead the host's epilogue pick).
+  if (jb->owc_terminal_jcc && jb->owc_chain_taken == (u64)jb->virt &&
+      OwcJitRegionEnabled()) {
+    return true;
+  }
   unassert(!jb->owc_chain_cells);
   ncells = jb->owc_terminal_jcc ? 2 : 1;
   if (!(cells = (u32 *)calloc(ncells, sizeof(u32)))) return true;
@@ -425,27 +510,49 @@ bool OwcJitIsTerminalJcc(u64 rde) {
   return op == 0x074 || op == 0x075 || op == 0x184 || op == 0x185;
 }
 
+// Region paths absorb EVERY non-parity Jcc as the loop back edge: stage-1
+// regions keep eager flags, so each cc is a pure function of m->flags.
+// Parity (JP/JNP) is a lazy byte in blink, not a flags bit — excluded the
+// same way kind 11 (cmov) excludes it.
+static bool OwcJitIsRegionJcc(u64 rde) {
+  int op = Mopcode(rde);
+  if (op >= 0x070 && op <= 0x07F) return op != 0x07A && op != 0x07B;
+  if (op >= 0x180 && op <= 0x18F) return op != 0x18A && op != 0x18B;
+  return false;
+}
+
+// Path-aware terminal-Jcc predicate: tier-1 paths absorb JE/JNE only;
+// region paths additionally absorb the widened cc set (loop back edge).
+bool OwcJitIsTerminalJccForPath(struct Machine *m, u64 rde) {
+  if (OwcJitIsTerminalJcc(rde)) return true;
+  return m->path.region && OwcJitIsRegionJcc(rde);
+}
+
 bool OwcJitCanAbsorbTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
   int op;
   u64 ip, next, target, page;
   unsigned oplen;
   if (!m || !m->path.jb || !m->path.elements ||
-      m->mode.omode != XED_MODE_LONG || !OwcJitIsTerminalJcc(rde)) {
+      m->mode.omode != XED_MODE_LONG ||
+      !OwcJitIsTerminalJccForPath(m, rde)) {
     return false;
   }
   op = Mopcode(rde);
   oplen = Oplength(rde);
-  if ((op == 0x074 || op == 0x075) &&
-      (oplen != 2 || disp != (i64)(i8)disp)) {
+  if (op >= 0x070 && op <= 0x07F && (oplen != 2 || disp != (i64)(i8)disp)) {
     return false;
   }
-  if ((op == 0x184 || op == 0x185) &&
-      (oplen != 6 || disp != (i64)(i32)disp)) {
+  if (op >= 0x180 && op <= 0x18F && (oplen != 6 || disp != (i64)(i32)disp)) {
     return false;
   }
   ip = m->ip;
   next = ip + oplen;
   target = next + disp;
+  // Widened (non-JE/JNE) conditions are only ever absorbed as a region
+  // loop back edge — the taken target must be the path head.
+  if (!OwcJitIsTerminalJcc(rde) && target != (u64)m->path.start) {
+    return false;
+  }
   page = m->path.start & -4096;
   return (ip & -4096) == page && ((next - 1) & -4096) == page &&
          (next & -4096) == page && (target & -4096) == page;
@@ -461,10 +568,34 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
                  "OJIT terminal Jcc Machine.flags offset");
   _Static_assert(offsetof(struct Machine, attention) <= UINT32_MAX,
                  "OJIT terminal Jcc Machine.attention offset");
-  if (!m || !(jb = m->path.jb) || !OwcJitIsTerminalJcc(rde)) return false;
+  if (!m || !(jb = m->path.jb) || !OwcJitIsTerminalJccForPath(m, rde)) {
+    return false;
+  }
   if (!OwcJitAppendEndOpIfNeeded(jb)) return false;
   OwcJitMarkPathOp(jb, rde);
   op = Mopcode(rde);
+  // Region loop back edge (kind 15): this append site runs inside OpJcc
+  // after GeneralDispatch advanced m->ip past the branch, so the taken
+  // target is m->ip + disp; when it equals the path head, close the region.
+  // The kind-15 record replaces BOTH the kind-6 terminal and the chain
+  // trailer (exits return to the Actor).
+  if (m->path.region && m->ip + disp == (u64)m->path.start) {
+    if (!OwcJitAppendLayout(jb)) return false;
+    layout0 = OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER |
+              (u32)offsetof(struct Machine, ip) |
+              (u64)(u32)offsetof(struct Machine, flags) << 32;
+    layout1 = (u32)offsetof(struct Machine, attention) |
+              (u64)(unsigned)(op & 15) << 32;
+    branch = (u32)(i32)disp | (u64)(u8)Oplength(rde) << 32;
+    if (!OwcJitAppendRecordKind(jb, kOwcJitKindLoopBack, kOwcJitSigM3,
+                                (void *)OwcJitLoopBackLayout, layout0, layout1,
+                                branch)) {
+      return false;
+    }
+    jb->owc_region_closed = true;
+    return true;
+  }
+  if (!OwcJitIsTerminalJcc(rde)) return false;
   layout0 = OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER |
             (u32)offsetof(struct Machine, ip) |
             (u64)(u32)offsetof(struct Machine, flags) << 32;
@@ -488,10 +619,13 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
 
 static bool OwcJitCanVerifyOp(u64 rde) {
   switch (Mopcode(rde)) {
-    case 0x074:  // je Jbs
-    case 0x075:  // jne Jbs
-    case 0x184:  // je Jvds
-    case 0x185:  // jne Jvds
+    // Jcc: pure register/flags state transitions. Only absorbed terminals
+    // ever reach a path (JE/JNE for tier-1; all non-parity ccs for region
+    // back edges). JP/JNP (0x07A/0x07B/0x18A/0x18B) are never absorbed.
+    case 0x070 ... 0x079:  // jcc Jbs
+    case 0x07C ... 0x07F:  // jcc Jbs
+    case 0x180 ... 0x189:  // jcc Jvds
+    case 0x18C ... 0x18F:  // jcc Jvds
     case 0x004:  // add al,Ib
     case 0x005:  // add rax,Ivds
     case 0x00C:  // or al,Ib
@@ -801,8 +935,57 @@ static void DeleteHookUnlocked(struct Jit *jit, u64 virt) {
     h->verify = false;
     h->verify_safe = false;
     h->blacklisted = false;
+    // Region state dies with the hook (SMC/mprotect resets must forget the
+    // promotion). Promotion/rejection sites re-set h->region right after.
+    h->loop_hits = 0;
+    h->region = OWC_JIT_REGION_NONE;
     STATISTIC(++jit_hooks_deleted);
   }
+}
+
+bool OwcJitRegionWanted(struct Jit *jit, u64 virt) {
+  bool wanted = false;
+  struct OwcJitHook *h;
+  if (g_owc_jit_region_threshold == UINT_MAX) return false;
+  LockJit(jit);
+  if ((h = FindHook(jit, virt))) wanted = h->region == OWC_JIT_REGION_WANTED;
+  UnlockJit(jit);
+  return wanted;
+}
+
+// Tier-2 heat: called after every compiled-block execution that entered via
+// the Actor. A self-loop block whose back edge returned to the Actor lands
+// with m->ip back at its own head; at OWC_JIT_REGION_THRESHOLD such returns
+// the tier-1 func is deleted and the head is marked for a region rebuild
+// (h->hits survives DeleteHookUnlocked, keeping the head immediately hot).
+static void OwcJitNoteBlockReturn(struct Machine *m, u64 virt,
+                                  uintptr_t func) {
+  struct Jit *jit;
+  struct OwcJitHook *h;
+  if (g_owc_jit_region_threshold == UINT_MAX) return;
+  if (m->ip != virt) return;
+  jit = &m->system->jit;
+  LockJit(jit);
+  if ((h = FindHook(jit, virt)) && h->func == func && !h->blacklisted &&
+      h->region == OWC_JIT_REGION_NONE &&
+      ++h->loop_hits >= g_owc_jit_region_threshold) {
+    DeleteHookUnlocked(jit, virt);
+    h->region = OWC_JIT_REGION_WANTED;
+  }
+  UnlockJit(jit);
+}
+
+// Region failure demotion (host -EINVAL, or a budget-1 verify mismatch):
+// NEVER blacklist — drop the hook and mark the head rejected so the next
+// entry rebuilds the identical records as a plain tier-1 block.
+static void RejectRegion(struct Jit *jit, u64 virt) {
+  struct OwcJitHook *h;
+  LockJit(jit);
+  DeleteHookUnlocked(jit, virt);
+  if ((h = GetOrCreateHookUnlocked(jit, virt))) {
+    h->region = OWC_JIT_REGION_REJECTED;
+  }
+  UnlockJit(jit);
 }
 
 int InitJit(struct Jit *jit, uintptr_t opt_staging_function) {
@@ -810,6 +993,8 @@ int InitJit(struct Jit *jit, uintptr_t opt_staging_function) {
   memset(jit, 0, sizeof(*jit));
   jit->staging = (int)(uintptr_t)opt_staging_function;
   g_owc_jit_hot_threshold = GetOwcJitHotThreshold();
+  g_owc_jit_region_threshold = GetOwcJitRegionThreshold();
+  g_owc_jit_region_budget = GetOwcJitRegionBudget();
   jit->hooks.n = n = RoundupTwoPow(kJitInitialHooks);
   unassert(jit->hooks.p = (struct OwcJitHook *)calloc(n, sizeof(*jit->hooks.p)));
   unassert(!pthread_mutex_init(&jit->lock, 0));
@@ -947,16 +1132,39 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
       if (ok) {
         jb->owc_chain_cells = 0;  // ownership moved to the hook
         STATISTIC(++jit_hooks_installed);
+        if (jb->owc_region) {
+          // Region-mode attempt compiled: INSTALLED when the path actually
+          // closed with the kind-15 loop back edge; otherwise the path shape
+          // changed (no self-loop terminal) — stop retrying region form.
+          struct OwcJitHook *h;
+          LockJit(jit);
+          if ((h = FindHook(jit, jb->virt)) && h->func == (uintptr_t)func) {
+            h->region = jb->owc_region_closed ? OWC_JIT_REGION_INSTALLED
+                                              : OWC_JIT_REGION_REJECTED;
+          }
+          UnlockJit(jit);
+        }
         // Chain-ready NOW iff OwcJitEnter would clear verify on the first
         // Actor entry anyway (mirror its skip conditions); otherwise the
         // verify-success path reports it, preserving the invariant that a
         // block is never chain-entered before its differential check ran.
-        if (!OWC_JIT_VERIFY || !jb->owc_steps || !jb->owc_verify_safe) {
+        // Regions never chain-ready: every entry must pass OwcJitEnter
+        // (budget init) and their exits return to the Actor by design.
+        if (!jb->owc_region_closed &&
+            (!OWC_JIT_VERIFY || !jb->owc_steps || !jb->owc_verify_safe)) {
           OwcJitHostChainReady(jb->virt, (uintptr_t)func);
         }
       } else {
         FreeCompiled((uintptr_t)func);
       }
+    } else if (jb->owc_region && jb->virt) {
+      // Tier-2 fallback (plan §1 "fallback safety"): an old host returns
+      // -EINVAL for the v2 descriptor. Never blacklist — mark the head
+      // rejected so the next entry rebuilds the same records as plain v1.
+      // Cost is one extra failed compile per hot loop head, cached out by
+      // region == REJECTED.
+      STATISTIC(++owc_jit_compile_fails);
+      RejectRegion(jit, jb->virt);
     } else {
       STATISTIC(++owc_jit_compile_fails);
       STATISTIC(++owc_jit_blacklists);
@@ -1102,7 +1310,7 @@ static void BlacklistVerifiedPath(struct Jit *jit, u64 virt, uintptr_t func) {
 
 static bool GetVerifyInfo(struct Jit *jit, u64 virt, uintptr_t func,
                           unsigned *steps, bool *verify_safe,
-                          u32 *flags_stale) {
+                          u32 *flags_stale, u8 *region) {
   bool verify = false;
   struct OwcJitHook *h;
   LockJit(jit);
@@ -1111,6 +1319,7 @@ static bool GetVerifyInfo(struct Jit *jit, u64 virt, uintptr_t func,
     *steps = h->steps;
     *verify_safe = h->verify_safe;
     *flags_stale = h->flags_stale;
+    *region = h->region;
   }
   UnlockJit(jit);
   return verify;
@@ -1127,27 +1336,38 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
   u64 virt;
   u32 flags_stale = 0;
   bool verify_safe;
+  u8 region = OWC_JIT_REGION_NONE;
   unsigned i, steps;
   struct Machine interp, compiled;
   struct OwcJitMachineState si, sj;
   void (*f)(struct Machine *);
   virt = m->ip;
   f = (void (*)(struct Machine *))func;
+  // Region loop budget: generated region code loads (never writes) this at
+  // entry; a fresh Machine is zeroed, so arm it lazily with the default.
+  if (!m->owc_region_budget) m->owc_region_budget = g_owc_jit_region_budget;
   if (!GetVerifyInfo(&m->system->jit, virt, func, &steps, &verify_safe,
-                     &flags_stale)) {
+                     &flags_stale, &region)) {
     f(m);
+    OwcJitNoteBlockReturn(m, virt, func);
     return;
   }
   if (!steps || !verify_safe) {
     STATISTIC(++owc_jit_verify_skipped);
     ClearVerify(&m->system->jit, virt, func);
     f(m);
+    OwcJitNoteBlockReturn(m, virt, func);
     return;
   }
   interp = *m;
   compiled = *m;
   ClearPathState(&interp);
   ClearPathState(&compiled);
+  // Region budget-1 verify (plan §4): the compiled region runs exactly ONE
+  // iteration (back edge taken → budget exhausts → exit at the head, or the
+  // exit condition fires first), which is exactly the `steps` recorded ops
+  // the interpreter copy replays.
+  if (region == OWC_JIT_REGION_INSTALLED) compiled.owc_region_budget = 1;
   for (i = 0; i < steps; ++i) {
     JitlessDispatch(&interp, 0, 0, 0);
   }
@@ -1159,12 +1379,19 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
     ClearVerify(&m->system->jit, virt, func);
     // The differential check passed on an Actor entry — the block may now be
     // entered via chained tail calls that bypass OwcJitEnter entirely.
-    OwcJitHostChainReady(virt, func);
+    // (Regions never chain: every entry stays on the Actor path.)
+    if (region != OWC_JIT_REGION_INSTALLED) OwcJitHostChainReady(virt, func);
     RestoreMachineState(m, &sj);
   } else {
     STATISTIC(++owc_jit_verify_mismatch);
     LOGF("OWC_JIT_VERIFY mismatch at %#" PRIx64 " after %u ops", virt, steps);
-    BlacklistVerifiedPath(&m->system->jit, virt, func);
+    if (region == OWC_JIT_REGION_INSTALLED) {
+      // Region mismatch: reject the region form and rebuild plain tier-1
+      // (which had itself been verified before promotion) — never blacklist.
+      RejectRegion(&m->system->jit, virt);
+    } else {
+      BlacklistVerifiedPath(&m->system->jit, virt, func);
+    }
     JitlessDispatch(m, 0, 0, 0);
   }
 }

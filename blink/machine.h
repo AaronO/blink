@@ -355,6 +355,9 @@ struct JitPath {
   u64 skew;
   i64 start;
   struct JitBlock *jb;
+#ifdef OWC_JIT
+  bool region;  // tier-2: this path is being captured as a loop region
+#endif
 };
 
 struct MachineTlb {
@@ -482,6 +485,13 @@ struct Machine {               //
   u64 owc_spawn_probe_stack;             //
   u64 owc_spawn_probe_ptid;              //
   u64 owc_spawn_probe_ctid;              //
+#endif
+#ifdef OWC_JIT
+  // Tier-2 region loop budget: generated region code loads this at entry and
+  // exits back to the Actor after that many back edges (never written by the
+  // generated code). MUST stay the LAST field — the OJIT layout ABI pins only
+  // ip/oplen/weg, and appending at the tail keeps every other offset stable.
+  u32 owc_region_budget;                 //
 #endif
 };  //
 

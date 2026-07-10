@@ -8,12 +8,39 @@
 #define OWC_JIT_MAGIC          0x4F4A4954u
 #define OWC_JIT_VERSION_LEGACY 0
 #define OWC_JIT_VERSION        1
+// Tier-2 loop-region descriptor. Old hosts reject unknown versions with
+// -EINVAL; FinishJit then re-marks the head `region = rejected` and the next
+// entry rebuilds a plain v1 tier-1 block (never blacklist a region failure).
+#define OWC_JIT_VERSION_REGION 2
 #define OWC_JIT_LAYOUT_WORDS   12
+// v2 layout appends flags/attention/region-budget offsets (words 12..14).
+#define OWC_JIT_REGION_LAYOUT_WORDS 15
 #define OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER (1ull << 63)
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
 #define OWC_JIT_HOT_THRESHOLD_DEFAULT 500
 #endif
+
+// Back-edge executions of an installed tier-1 self-loop block before the head
+// is promoted to a region rebuild (OWC_JIT_REGION_THRESHOLD; 0/off disables
+// tier-2 entirely).
+#ifndef OWC_JIT_REGION_THRESHOLD_DEFAULT
+#define OWC_JIT_REGION_THRESHOLD_DEFAULT 50
+#endif
+
+// Default per-entry loop iteration budget the generated region loads from
+// m->owc_region_budget (OWC_JIT_REGION_BUDGET). Bounds the time between
+// Actor round-trips when attention is never raised (scheduling fairness);
+// signal latency itself is bounded by the per-back-edge attention poll.
+#ifndef OWC_JIT_REGION_BUDGET_DEFAULT
+#define OWC_JIT_REGION_BUDGET_DEFAULT 4096
+#endif
+
+// OwcJitHook.region lifecycle (u8).
+#define OWC_JIT_REGION_NONE      0
+#define OWC_JIT_REGION_WANTED    1  // tier-1 func deleted; rebuild as region
+#define OWC_JIT_REGION_INSTALLED 2  // compiled v2 region hook is live
+#define OWC_JIT_REGION_REJECTED  3  // host/verify rejected; stay plain tier-1
 
 #ifndef OWC_JIT_VERIFY
 #define OWC_JIT_VERIFY 1
@@ -135,6 +162,21 @@ enum OwcJitKind {
   // OWC_JIT_CHAIN=0 in the guest env suppresses these records entirely.
   kOwcJitKindChain = 13,
   kOwcJitKindChainTaken = 14,
+  // Tier-2 region loop-back edge (sig M3, MUST be the final record of a v2
+  // descriptor). The whole record stream before it is one loop iteration;
+  // the host wraps it in a wasm loop whose back edge re-enters the head
+  // when the condition holds, the attention byte is clear, and the
+  // per-entry budget (m->owc_region_budget) has not run out. Payload
+  // mirrors kind 6 with a condition-code nibble instead of the ZF mask:
+  //   args[0] = MARKER | offsetof(Machine, ip) | offsetof(Machine, flags)<<32
+  //   args[1] = offsetof(Machine, attention) | (u64)cc << 32
+  //             (cc = Jcc low nibble; parity ccs A/B never emitted)
+  //   args[2] = (u32)(i32)disp | (u64)oplen << 32
+  // taken target == the block head by construction (disp = head - next).
+  // The carried helper performs ONE conditional-branch transition, so the
+  // record stays individually executable by hosts that lower v2 headers but
+  // punt on the loop construct.
+  kOwcJitKindLoopBack = 15,
 };
 
 enum OwcJitLayoutWord {
@@ -150,6 +192,10 @@ enum OwcJitLayoutWord {
   kOwcJitLayoutTlbPage,
   kOwcJitLayoutTlbEntry,
   kOwcJitLayoutHostPagesPointer,
+  // v2 (region) extension words — only present in the 15-word layout form.
+  kOwcJitLayoutFlags,
+  kOwcJitLayoutAttention,
+  kOwcJitLayoutRegionBudget,
 };
 
 #ifdef OWC_JIT_MOCK
@@ -181,6 +227,12 @@ void OwcJitXmmRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitChainInfo(struct Machine *, u64, u64, u64);
 void OwcJitChainTakenInfo(struct Machine *, u64);
 bool OwcJitAppendChain(struct JitBlock *);
+void OwcJitLoopBackLayout(struct Machine *, u64, u64, u64);
+// Tier-2 region plumbing.
+bool OwcJitRegionWanted(struct Jit *, u64);
+bool OwcJitRegionEnabled(void);
+bool OwcJitIsTerminalJccForPath(struct Machine *, u64);
+bool OwcJitEvalCc(u32, unsigned);  // owcjitalu.c
 // Returns 1 if the op was appended as a lowered flag-dead register-ALU or
 // shift record, -1 if appending failed, 0 if the op does not qualify.
 int OwcJitTryAppendAluReg(struct Machine *, u64 rde, i64 disp, u64 uimm0);

@@ -271,7 +271,8 @@ void OwcJitImulRegLayout(struct Machine *m, u64 ctl, u64 imm, u64 reserved) {
 
 // Evaluate a (non-parity) x86 condition code nibble against m->flags —
 // bit-for-bit the same logic as blink's kConditionCode helpers (flags.h).
-static bool OwcJitEvalCc(u32 f, unsigned cc) {
+// Shared with the kind-15 region loop-back fallback in owcjit.c.
+bool OwcJitEvalCc(u32 f, unsigned cc) {
   bool r;
   switch (cc >> 1) {
     case 0:  // O / NO
