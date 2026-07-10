@@ -132,13 +132,47 @@ static bool OwcMmapRangeInSlab(uintptr_t a, uintptr_t b) {
   return false;
 }
 
+// Inserts [r->a, r->b) into the sorted disjoint range list, coalescing
+// with abutting neighbors. Coalescing cannot change any placement decision:
+//
+//   - OwcMmapRangeOverlaps depends only on the union of allocated bytes,
+//     which merging adjacent ranges leaves unchanged.
+//   - OwcMmapFindFree scans the gaps between ranges; the boundary between
+//     two abutting ranges is a zero-length gap that can never satisfy
+//     `length <= r->a - cursor` (length >= pagesize > 0), so removing it by
+//     merging leaves the set of choosable gaps — and thus first-fit
+//     placement — byte-identical.
+//   - OwcMmapRemoveRanges operates by byte-set intersection and already
+//     splits ranges on interior removal, so unmapping part of a merged
+//     range yields the same surviving byte-set as before.
+//
+// Without coalescing, a guest that mmaps one page at a time grows the list
+// by one node per call and every insert/choose walks it: O(n^2) overall
+// (the "bun --version" 77%-of-wall mmap storm). With coalescing, n is
+// bounded by the number of DISJOINT allocated regions, which stays small
+// because sequential first-fit allocations abut their predecessor.
 static void OwcMmapInsertRange(struct OwcMmapRange *r) {
   struct OwcMmapRange **p;
+  struct OwcMmapRange *prev, *next;
+  prev = 0;
   for (p = &g_owc_mmap_ranges; *p && (*p)->a < r->a; p = &(*p)->next) {
+    prev = *p;
   }
   unassert(!*p || r->b <= (*p)->a);
-  r->next = *p;
-  *p = r;
+  unassert(!prev || prev->b <= r->a);
+  if (prev && prev->b == r->a) {
+    prev->b = r->b;
+    free(r);
+    r = prev;
+  } else {
+    r->next = *p;
+    *p = r;
+  }
+  if ((next = r->next) && r->b == next->a) {
+    r->b = next->b;
+    r->next = next->next;
+    free(next);
+  }
 }
 
 static void OwcMmapRemoveRanges(uintptr_t a, uintptr_t b) {
