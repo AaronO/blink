@@ -210,6 +210,24 @@ static void RepMovsbEnhanced(P) {
   if ((cx = ReadCx(A))) {
     diactual = AddressDi(A);
     siactual = AddressSi(A);
+    if (diactual == siactual) {
+      // OWC fix (task #33 audit): real REP MOVSB with RSI == RDI still
+      // executes architecturally — RSI/RDI advance by RCX (respecting DF)
+      // and RCX becomes 0. This case previously skipped the register
+      // updates entirely (RCX left = count, pointers unadvanced),
+      // desyncing guest code that inspects them afterwards. The data
+      // copy itself is a no-op (src == dst byte-by-byte).
+      long sgn = GetFlag(m->flags, FLAGS_DF) ? -1 : 1;
+      if (sgn > 0) {
+        SetWriteAddr(m, diactual, cx);
+      } else {
+        SetWriteAddr(m, diactual - cx + 1, cx);
+      }
+      AddDi(A, (u64)((i64)cx * sgn));
+      AddSi(A, (u64)((i64)cx * sgn));
+      SubtractCx(A, cx);
+      return;
+    }
     if (diactual != siactual) {
       if (!GetFlag(m->flags, FLAGS_DF)) {
         SetWriteAddr(m, diactual, cx);
