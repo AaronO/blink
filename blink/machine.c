@@ -926,6 +926,9 @@ static cc_f GetCc(P) {
 static void OpJcc(P) {
   cc_f cc;
   cc = GetCc(A);
+#ifdef OWC_JIT
+  if (IsMakingPath(m)) OwcJitAppendTerminalJcc(m, rde, disp);
+#else
   if (IsMakingPath(m)) {
     FlushSkew(A);
 #ifdef __x86_64__
@@ -956,6 +959,7 @@ static void OpJcc(P) {
     Connect(A, m->ip + disp, false);
     FinishPath(m);
   }
+#endif
   if (cc(m)) {
     m->ip += disp;
   }
@@ -2280,6 +2284,9 @@ static void GeneralDispatch(P) {
 #ifdef HAVE_JIT
   int opclass;
   uintptr_t jitpc = 0;
+#ifdef OWC_JIT
+  bool absorb_terminal_jcc;
+#endif
   bool op_overlaps_page_boundary;
   bool path_would_overlap_page_boundary;
   ASM_LOGF("decoding [%s] at address %" PRIx64, DescribeOp(m, GetPc(m)),
@@ -2295,10 +2302,14 @@ static void GeneralDispatch(P) {
       (m->ip & -4096) != ((m->ip + Oplength(rde) - 1) & -4096);
   path_would_overlap_page_boundary =
       IsMakingPath(m) && (m->ip & -4096) != (m->path.start & -4096);
+#ifdef OWC_JIT
+  absorb_terminal_jcc =
+      IsMakingPath(m) && OwcJitCanAbsorbTerminalJcc(m, rde, disp);
+#endif
   if (IsMakingPath(m) &&
       (opclass == kOpPrecious || opclass == kOpSerializing ||
 #ifdef OWC_JIT
-       opclass == kOpBranching ||
+       (opclass == kOpBranching && !absorb_terminal_jcc) ||
 #endif
        op_overlaps_page_boundary || path_would_overlap_page_boundary)) {
     // complete path where last instruction in path is previously run op

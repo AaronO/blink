@@ -14,6 +14,7 @@
 #include "blink/dll.h"
 #include "blink/endian.h"
 #include "blink/errno.h"
+#include "blink/flags.h"
 #include "blink/jit.h"
 #include "blink/log.h"
 #include "blink/machine.h"
@@ -308,12 +309,26 @@ void OwcJitEndOp(struct Machine *m) {
   m->reserving = false;
 }
 
+static void OwcJitRunTerminalJcc(struct Machine *m, u64 branch) {
+  i64 disp;
+  unsigned oplen;
+  bool is_ne;
+  if (atomic_load_explicit(&m->attention, memory_order_acquire)) return;
+  disp = (i32)(u32)branch;
+  oplen = (branch >> 32) & 0xff;
+  is_ne = (branch >> 40) & 1;
+  m->ip += oplen;
+  if (!!(m->flags & ZF) != is_ne) m->ip += disp;
+}
+
 void OwcJitEndOpLayout(struct Machine *m, u64 stashaddr_offset,
                        u64 oplen_offset, u64 reserving_offset) {
-  (void)stashaddr_offset;
   (void)oplen_offset;
-  (void)reserving_offset;
-  OwcJitEndOp(m);
+  if (stashaddr_offset & OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER) {
+    OwcJitRunTerminalJcc(m, reserving_offset);
+  } else {
+    OwcJitEndOp(m);
+  }
 }
 
 void OwcJitMovRegLayout(struct Machine *m, u64 weg_offset, u64 weg_stride,
@@ -343,8 +358,68 @@ bool OwcJitAppendEndOpIfNeeded(struct JitBlock *jb) {
   return true;
 }
 
+bool OwcJitIsTerminalJcc(u64 rde) {
+  int op = Mopcode(rde);
+  return op == 0x074 || op == 0x075 || op == 0x184 || op == 0x185;
+}
+
+bool OwcJitCanAbsorbTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
+  int op;
+  u64 ip, next, target, page;
+  unsigned oplen;
+  if (!m || !m->path.jb || !m->path.elements ||
+      m->mode.omode != XED_MODE_LONG || !OwcJitIsTerminalJcc(rde)) {
+    return false;
+  }
+  op = Mopcode(rde);
+  oplen = Oplength(rde);
+  if ((op == 0x074 || op == 0x075) &&
+      (oplen != 2 || disp != (i64)(i8)disp)) {
+    return false;
+  }
+  if ((op == 0x184 || op == 0x185) &&
+      (oplen != 6 || disp != (i64)(i32)disp)) {
+    return false;
+  }
+  ip = m->ip;
+  next = ip + oplen;
+  target = next + disp;
+  page = m->path.start & -4096;
+  return (ip & -4096) == page && ((next - 1) & -4096) == page &&
+         (next & -4096) == page && (target & -4096) == page;
+}
+
+bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
+  int op;
+  u64 layout0, layout1, branch;
+  struct JitBlock *jb;
+  _Static_assert(offsetof(struct Machine, ip) <= UINT32_MAX,
+                 "OJIT terminal Jcc Machine.ip offset");
+  _Static_assert(offsetof(struct Machine, flags) <= INT32_MAX,
+                 "OJIT terminal Jcc Machine.flags offset");
+  _Static_assert(offsetof(struct Machine, attention) <= UINT32_MAX,
+                 "OJIT terminal Jcc Machine.attention offset");
+  if (!m || !(jb = m->path.jb) || !OwcJitIsTerminalJcc(rde)) return false;
+  if (!OwcJitAppendEndOpIfNeeded(jb)) return false;
+  OwcJitMarkPathOp(jb, rde);
+  op = Mopcode(rde);
+  layout0 = OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER |
+            (u32)offsetof(struct Machine, ip) |
+            (u64)(u32)offsetof(struct Machine, flags) << 32;
+  layout1 = (u32)offsetof(struct Machine, attention) | (u64)(u32)ZF << 32;
+  branch = (u32)(i32)disp | (u64)(u8)Oplength(rde) << 32 |
+           (u64)(op == 0x075 || op == 0x185) << 40;
+  return OwcJitAppendRecordKind(
+      jb, kOwcJitKindTerminalJcc, kOwcJitSigM3,
+      (void *)OwcJitEndOpLayout, layout0, layout1, branch);
+}
+
 static bool OwcJitCanVerifyOp(u64 rde) {
   switch (Mopcode(rde)) {
+    case 0x074:  // je Jbs
+    case 0x075:  // jne Jbs
+    case 0x184:  // je Jvds
+    case 0x185:  // jne Jvds
     case 0x004:  // add al,Ib
     case 0x005:  // add rax,Ivds
     case 0x00C:  // or al,Ib

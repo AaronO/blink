@@ -9,6 +9,7 @@
 #define OWC_JIT_VERSION_LEGACY 0
 #define OWC_JIT_VERSION        1
 #define OWC_JIT_LAYOUT_WORDS   12
+#define OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER (1ull << 63)
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
 #define OWC_JIT_HOT_THRESHOLD_DEFAULT 500
@@ -43,6 +44,7 @@ enum OwcJitKind {
   kOwcJitKindSkewIp = 3,
   kOwcJitKindEndOp = 4,
   kOwcJitKindMovReg = 5,
+  kOwcJitKindTerminalJcc = 6,
 };
 
 enum OwcJitLayoutWord {
@@ -78,6 +80,9 @@ void OwcJitEndOp(struct Machine *);
 void OwcJitEndOpLayout(struct Machine *, u64, u64, u64);
 void OwcJitMovRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
+bool OwcJitIsTerminalJcc(u64);
+bool OwcJitCanAbsorbTerminalJcc(struct Machine *, u64, i64);
+bool OwcJitAppendTerminalJcc(struct Machine *, u64, i64);
 bool OwcJitAppendRecord(struct JitBlock *, unsigned, void *, u64, u64, u64);
 bool OwcJitAppendRecordKind(struct JitBlock *, unsigned, unsigned, void *, u64,
                             u64, u64);

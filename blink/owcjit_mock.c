@@ -364,6 +364,8 @@ static int OwcJitMockDecode(struct OwcJitMockBlock **out, const u8 *p,
   for (i = 0; i < nrecords; ++i) {
     if (off + 6 > len) goto Malformed;
     sig = p[off + 0];
+    // The kind byte is a lowering hint. This mock deliberately behaves like
+    // an old host for v0 records, while v1 structural records retain zero.
     if (sig > kOwcJitSigM3 && p[off + 1]) goto Malformed;
     if (!(need = OwcJitMockRecordSize(sig))) goto Malformed;
     if (sig > kOwcJitSigM3 && version != OWC_JIT_VERSION) goto Malformed;

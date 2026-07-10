@@ -777,6 +777,11 @@ void FlushSkew(P) {
 
 void AddPath_StartOp(P) {
 #ifdef OWC_JIT
+  if (OwcJitIsTerminalJcc(rde)) {
+    FlushSkew(A);
+    m->reserving = false;
+    return;
+  }
   OwcJitMarkPathOp(m->path.jb, rde);
   if (MustUpdateIp(A)) {
     if (!m->path.skew) {
