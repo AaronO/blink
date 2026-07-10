@@ -109,6 +109,162 @@ static void OwcInitTtyTermios(void) {
   g_owc_tty_termios_init = true;
 }
 
+// ── Canonical-mode tty line discipline ─────────────────────────────────
+//
+// The host delivers raw keystrokes with no buffering and no echo; every
+// termios consumer that "worked" (busybox ash, readline, reline) sets raw
+// mode and edits/echoes itself. Plain-fgets programs (LuaJIT's REPL) rely
+// on the kernel line discipline: ICRNL translation, ECHO, VERASE editing,
+// and line-at-a-time delivery. This implements that between the host byte
+// source and guest tty reads. State is global, matching g_owc_tty_termios
+// (one shared controlling terminal per wasm instance).
+
+#define OWC_LDISC_BUF_MAX 4096
+#define OWC_LDISC_SEG_MAX 32
+
+// Completed input awaiting delivery, split into read-boundary segments
+// (one per newline-terminated line or VEOF flush).
+static char g_owc_ldisc_cooked[OWC_LDISC_BUF_MAX];
+static size_t g_owc_ldisc_cooked_len;
+static size_t g_owc_ldisc_seg[OWC_LDISC_SEG_MAX];
+static int g_owc_ldisc_seg_count;
+static char g_owc_ldisc_edit[OWC_LDISC_BUF_MAX];  // line under edit
+static size_t g_owc_ldisc_edit_len;
+static bool g_owc_ldisc_eof;  // VEOF at line start: deliver one EOF
+
+static void OwcLdiscEcho(int fd, const char *s, size_t n) {
+  // Echo goes to the tty output; host fd 0 is not writable.
+  OwcWrite(fd == 0 ? 1 : fd, s, n);
+}
+
+static void OwcLdiscFlushEdit(void) {
+  size_t room = sizeof(g_owc_ldisc_cooked) - g_owc_ldisc_cooked_len;
+  size_t n = MIN(room, g_owc_ldisc_edit_len);
+  if (!n && g_owc_ldisc_edit_len) return;  // full: drop like a real ldisc
+  memcpy(g_owc_ldisc_cooked + g_owc_ldisc_cooked_len, g_owc_ldisc_edit, n);
+  g_owc_ldisc_cooked_len += n;
+  g_owc_ldisc_edit_len = 0;
+  if (g_owc_ldisc_seg_count < OWC_LDISC_SEG_MAX) {
+    g_owc_ldisc_seg[g_owc_ldisc_seg_count++] = n;
+  } else {
+    // Segment ring full: merge into the last boundary (degraded, safe).
+    g_owc_ldisc_seg[OWC_LDISC_SEG_MAX - 1] += n;
+  }
+}
+
+static ssize_t OwcLdiscDeliver(void *buf, size_t size) {
+  size_t n = MIN(size, g_owc_ldisc_seg[0]);
+  memcpy(buf, g_owc_ldisc_cooked, n);
+  memmove(g_owc_ldisc_cooked, g_owc_ldisc_cooked + n,
+          g_owc_ldisc_cooked_len - n);
+  g_owc_ldisc_cooked_len -= n;
+  if (!(g_owc_ldisc_seg[0] -= n)) {
+    memmove(g_owc_ldisc_seg, g_owc_ldisc_seg + 1,
+            (--g_owc_ldisc_seg_count) * sizeof(g_owc_ldisc_seg[0]));
+  }
+  return n;
+}
+
+static void OwcLdiscInput(int fd, const char *data, size_t size) {
+  size_t i;
+  bool echo = !!(g_owc_tty_termios.c_lflag & ECHO);
+  for (i = 0; i < size; ++i) {
+    char c = data[i];
+    if (c == '\r' && (g_owc_tty_termios.c_iflag & IGNCR)) continue;
+    if (c == '\r' && (g_owc_tty_termios.c_iflag & ICRNL)) c = '\n';
+    else if (c == '\n' && (g_owc_tty_termios.c_iflag & INLCR)) c = '\r';
+    if ((unsigned char)c == g_owc_tty_termios.c_cc[VERASE]) {
+      if (g_owc_ldisc_edit_len) {
+        --g_owc_ldisc_edit_len;
+        if (echo) OwcLdiscEcho(fd, "\b \b", 3);
+      }
+      continue;
+    }
+    if ((unsigned char)c == g_owc_tty_termios.c_cc[VKILL]) {
+      while (g_owc_ldisc_edit_len) {
+        --g_owc_ldisc_edit_len;
+        if (echo) OwcLdiscEcho(fd, "\b \b", 3);
+      }
+      continue;
+    }
+    if (g_owc_tty_termios.c_cc[VEOF] &&
+        (unsigned char)c == g_owc_tty_termios.c_cc[VEOF]) {
+      if (g_owc_ldisc_edit_len) {
+        OwcLdiscFlushEdit();  // deliver partial line, no newline
+      } else {
+        g_owc_ldisc_eof = true;
+      }
+      continue;
+    }
+    if (c == '\n') {
+      if (g_owc_ldisc_edit_len < sizeof(g_owc_ldisc_edit)) {
+        g_owc_ldisc_edit[g_owc_ldisc_edit_len++] = c;
+      }
+      if (echo || (g_owc_tty_termios.c_lflag & ECHONL)) {
+        OwcLdiscEcho(fd, "\n", 1);
+      }
+      OwcLdiscFlushEdit();
+      continue;
+    }
+    if (g_owc_ldisc_edit_len < sizeof(g_owc_ldisc_edit) - 1) {
+      g_owc_ldisc_edit[g_owc_ldisc_edit_len++] = c;
+      // Echo printable bytes (and tab); control bytes stay invisible.
+      if (echo && ((unsigned char)c >= 0x20 || c == '\t')) {
+        OwcLdiscEcho(fd, &c, 1);
+      }
+    }
+  }
+}
+
+bool OwcTtyLdiscApplies(int fd) {
+  // Gate strictly on the host's isatty answer: docker run without -t and
+  // piped/harness stdin report non-tty and keep raw byte semantics.
+  int savederr = errno;
+  int rc = OwcImportIsatty(fd);
+  errno = savederr;
+  if (rc <= 0) return false;
+  OwcInitTtyTermios();
+  return true;
+}
+
+ssize_t OwcTtyLdiscRead(int fd, void *buf, size_t size) {
+  char tmp[256];
+  ssize_t rc;
+  if (!size) return 0;
+  for (;;) {
+    // Deliver pending cooked segments first (at most one per read) so a
+    // canonical→raw mode switch never loses typed-ahead lines.
+    if (g_owc_ldisc_seg_count) return OwcLdiscDeliver(buf, size);
+    if (g_owc_ldisc_eof) {
+      g_owc_ldisc_eof = false;
+      return 0;
+    }
+    if (!(g_owc_tty_termios.c_lflag & ICANON)) {
+      if (g_owc_ldisc_edit_len) {
+        OwcLdiscFlushEdit();  // mode-switch remnant becomes readable
+        continue;
+      }
+      // Raw mode: byte-for-byte passthrough (the pre-ldisc behavior),
+      // honoring ECHO for the rare raw+echo configuration.
+      rc = OwcRead(fd, buf, size);
+      if (rc > 0 && (g_owc_tty_termios.c_lflag & ECHO)) {
+        OwcLdiscEcho(fd, (const char *)buf, rc);
+      }
+      return rc;
+    }
+    rc = OwcRead(fd, tmp, sizeof(tmp));
+    if (rc < 0) return rc;  // EAGAIN propagates: caller parks and retries
+    if (rc == 0) {
+      if (g_owc_ldisc_edit_len) {
+        OwcLdiscFlushEdit();
+        continue;  // deliver what was typed before hangup
+      }
+      return 0;
+    }
+    OwcLdiscInput(fd, tmp, (size_t)rc);
+  }
+}
+
 int OwcTtyIsatty(int fd) {
   int rc;
   rc = OwcImportIsatty(fd);

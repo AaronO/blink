@@ -6186,11 +6186,21 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
   if (iovlen) {
+#ifdef OWC_WASM
+    bool owc_park = false;
+#endif
     InitIovs(&iv);
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
       if (iv.i) {
         if (offset == -1) {
           RESTARTABLE(rc = readv_impl(fd->fildes, iv.p, iv.i));
+#ifdef OWC_WASM
+          // Blocking readv on an empty fd must park in the scheduler like
+          // SysRead does — musl stdio reads ttys/pipes via readv, and a
+          // leaked EAGAIN sets the stream's error flag (fgets goes dead).
+          owc_park = rc == -1 && errno == EAGAIN && !(oflags & O_NDELAY) &&
+                     OwcSchedIsActive();
+#endif
         } else if (offset < 0) {
           return einval();
         } else if (offset > NUMERIC_MAX(off_t)) {
@@ -6203,21 +6213,21 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
       }
     }
     FreeIovs(&iv);
+#ifdef OWC_WASM
+    if (owc_park) {
+      // Park on the first guest iovec; the retry completes as a plain
+      // read into it (a short readv result, which is valid semantics).
+      i64 park_addr;
+      u64 park_size;
+      if (OwcFirstIovGuest(m, iovaddr, iovlen, &park_addr, &park_size) != -1) {
+        return OwcSchedReadWait(m, fildes, park_addr, park_size);
+      }
+      errno = EAGAIN;
+    }
+#endif
   } else {
     rc = 0;
   }
-#ifdef OWC_WASM
-  // blocking pty readv (musl stdio reads via readv): park on the first
-  // non-empty iovec; a short read of just that chunk on wake is valid.
-  if (rc == -1 && errno == EAGAIN && offset == -1 && OwcPtyIsCb(fd->cb) &&
-      !(oflags & O_NDELAY) && OwcSchedIsActive()) {
-    i64 park_addr;
-    u64 park_size;
-    if (OwcFirstIovGuest(m, iovaddr, iovlen, &park_addr, &park_size) != -1) {
-      return OwcSchedReadWait(m, fildes, park_addr, park_size);
-    }
-  }
-#endif
   return rc;
 }
 

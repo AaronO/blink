@@ -1352,6 +1352,9 @@ ssize_t HostfsRead(struct VfsInfo *info, void *buf, size_t size) {
     msg.msg_iovlen = 1;
     return HostfsRecvmsg(info, &msg, 0);
   }
+  if (OwcTtyLdiscApplies(hostinfo->filefd)) {
+    return OwcTtyLdiscRead(hostinfo->filefd, buf, size);
+  }
 #endif
   return read(hostinfo->filefd, buf, size);
 }
@@ -1415,6 +1418,12 @@ ssize_t HostfsReadv(struct VfsInfo *info, const struct iovec *iov, int iovcnt) {
     msg.msg_iov = (struct iovec *)iov;
     msg.msg_iovlen = iovcnt;
     return HostfsRecvmsg(info, &msg, 0);
+  }
+  if (iovcnt > 0 && OwcTtyLdiscApplies(hostinfo->filefd)) {
+    // Canonical tty reads return at most one line; a short first-iovec
+    // read is valid readv semantics, so never span iovecs here.
+    return OwcTtyLdiscRead(hostinfo->filefd, iov[0].iov_base,
+                           iov[0].iov_len);
   }
   for (int i = 0; i < iovcnt; ++i) {
     ssize_t got = read(hostinfo->filefd, iov[i].iov_base, iov[i].iov_len);

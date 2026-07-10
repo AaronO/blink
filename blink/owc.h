@@ -535,6 +535,8 @@ int OwcFstat(int, struct stat *);
 int OwcOpen(const char *, int, int);
 int OwcClose(int);
 ssize_t OwcRead(int, void *, size_t);
+bool OwcTtyLdiscApplies(int);
+ssize_t OwcTtyLdiscRead(int, void *, size_t);
 ssize_t OwcWrite(int, const void *, size_t);
 ssize_t OwcPread(int, void *, size_t, off_t);
 ssize_t OwcPwrite(int, const void *, size_t, off_t);
