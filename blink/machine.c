@@ -2383,7 +2383,13 @@ static void GeneralDispatch(P) {
     if (opclass == kOpBranching) {
       // branches, calls, and jumps always force end of path
       // unlike precious ops the branching op can be in path
+#ifdef OWC_JIT
+      // ... except a region-trace side exit (kind 20): the interpreter's
+      // direction IS the trace, so recording continues at m->ip (stage 3).
+      if (!OwcJitTraceContinues(m)) CompletePath(A);
+#else
       CompletePath(A);
+#endif
     }
   }
   m->oplen = 0;
@@ -2401,6 +2407,15 @@ void ExecuteInstruction(struct Machine *m) {
   if (CanJit(m)) {
     if ((func = GetJitHook(&m->system->jit, m->ip))) {
       if (IsMakingPath(m)) {
+        // A region trace records THROUGH already-compiled interior heads —
+        // the multi-block-cycle case stage 3 exists for — re-deriving their
+        // ops from the interpreter (the hooks stay installed for other
+        // entries). Staged/blacklisted heads (JitlessDispatch) still end
+        // the trace: their records were rejected or unproven once already.
+        if (m->path.region && func != (uintptr_t)JitlessDispatch) {
+          GeneralDispatch(DISPATCH_NOTHING);
+          return;
+        }
         CompletePath(DISPATCH_NOTHING);
       }
       if (func == (uintptr_t)JitlessDispatch) {

@@ -207,6 +207,10 @@ struct JitBlock {
   bool owc_terminal_jcc;  // block ends in an absorbed terminal JE/JNE
   bool owc_region;        // path is being rebuilt in tier-2 region mode
   bool owc_region_closed;  // region path ended with the kind-15 loop-back
+  bool owc_trace_continue;  // last branch became a kind-20 side exit; the
+                            // trace keeps recording along the interpreter's
+                            // direction instead of completing the path
+  unsigned owc_side_exits;  // kind-20 records on this trace (stage 3)
   u64 owc_chain_next;     // static fall-through successor virt (0 = none)
   u64 owc_chain_taken;    // static taken-branch successor virt (terminal Jcc)
   void *owc_chain_cells;  // calloc'd chain exit cells; ownership moves to the

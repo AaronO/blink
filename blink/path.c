@@ -744,6 +744,24 @@ bool CreatePath(P) {
 
 void CompletePath(P) {
   unassert(IsMakingPath(m));
+#ifdef OWC_JIT
+  // Stage-3 trace abort: a region trace that already recorded kind-20 side
+  // exits CANNOT complete as a straight line — interior side-exit records
+  // assume the on-trace direction, so executing the records past one would
+  // be wrong whenever the branch goes the other way. Every structural abort
+  // (off-page, precious/serializing op, non-absorbable branch, hitting a
+  // staged/blacklisted hook, record caps) funnels through here: abandon the
+  // path and mark the head rejected so it rebuilds as plain tier-1.
+  // (Transient aborts — signals via Blink()'s longjmp cleanup — go through
+  // AbandonPath directly and keep region = WANTED for a retry.)
+  if (m->path.jb && m->path.jb->owc_side_exits &&
+      !m->path.jb->owc_region_closed) {
+    i64 virt = m->path.jb->virt;
+    AbandonPath(m);
+    OwcJitRejectRegion(&m->system->jit, virt);
+    return;
+  }
+#endif
   FlushSkew(A);
 #ifndef OWC_JIT
   AppendJitJump(m->path.jb, (void *)m->system->ender);

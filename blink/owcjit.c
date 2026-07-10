@@ -38,6 +38,7 @@ struct OwcJitMachineState {
 static unsigned g_owc_jit_hot_threshold;
 static unsigned g_owc_jit_region_threshold;
 static u32 g_owc_jit_region_budget;
+static unsigned g_owc_jit_trace_max_exits;
 
 // OJIT's direct IP-update kinds are a tiny Machine ABI. Keep the build from
 // silently producing descriptors a v0 host would lower at the wrong offsets.
@@ -130,6 +131,24 @@ static u32 GetOwcJitRegionBudget(void) {
     return OWC_JIT_REGION_BUDGET_DEFAULT;
   }
   return (u32)x;
+}
+
+// OWC_JIT_TRACE_MAX_EXITS: stage-3 kind-20 side exits allowed per trace.
+// 0 disables multi-block traces (regions stay stage-1/2 single-block
+// shapes); bad values fall back to the default.
+static unsigned GetOwcJitTraceMaxExits(void) {
+  char *end;
+  unsigned long x;
+  const char *s;
+  if (!(s = getenv("OWC_JIT_TRACE_MAX_EXITS")) || !*s) {
+    return OWC_JIT_TRACE_MAX_EXITS_DEFAULT;
+  }
+  errno = 0;
+  x = strtoul(s, &end, 0);
+  if (errno || end == s || *end || x > UINT_MAX) {
+    return OWC_JIT_TRACE_MAX_EXITS_DEFAULT;
+  }
+  return (unsigned)x;
 }
 
 bool OwcJitRegionEnabled(void) {
@@ -415,6 +434,17 @@ void OwcJitLoopBackLayout(struct Machine *m, u64 layout0, u64 attn_cc,
   if (OwcJitEvalCc(m->flags, cc)) m->ip += disp;
 }
 
+// M3 fallback for the kind-20 trace side exit: the payload matches kind 15
+// (bit 40 of `branch` — the observed capture direction — is host metadata
+// and sits above the oplen byte, so the shared decode ignores it). Only a
+// fallback of last resort: conforming hosts either lower the whole trace
+// (side exits become in-loop conditional exits) or reject the descriptor
+// with -EINVAL; blink never completes a side-exit trace as a straight line.
+void OwcJitSideExitLayout(struct Machine *m, u64 layout0, u64 attn_cc,
+                          u64 branch) {
+  OwcJitLoopBackLayout(m, layout0, attn_cc, branch);
+}
+
 void OwcJitMovRegLayout(struct Machine *m, u64 weg_offset, u64 weg_stride,
                         u64 regs) {
   unsigned src = regs & 15;
@@ -485,11 +515,16 @@ bool OwcJitAppendChain(struct JitBlock *jb) {
   // Region blocks never chain: the loop back edge lives INSIDE the wasm
   // function (kind 15) and every exit returns to the Actor.
   if (jb->owc_region_closed) return true;
-  // With tier-2 armed, a JE/JNE self-loop must not self-chain either — its
-  // back edge has to return to the Actor so OwcJitEnter can count loop_hits
-  // and promote the head to a region. Both kinds 13+14 are skipped (a lone
-  // kind 13 on a terminal-Jcc block would mislead the host's epilogue pick).
-  if (jb->owc_terminal_jcc && jb->owc_chain_taken == (u64)jb->virt &&
+  // With tier-2 armed, a terminal Jcc whose taken edge points BACKWARD
+  // (target <= this block's head — self-loops included) must return to the
+  // Actor instead of chaining: loop back edges re-entered via tail calls
+  // would starve OwcJitNoteBlockReturn's loop_hits accounting. This is how
+  // both self-loops AND multi-block cycles are detected for promotion — a
+  // forward-chained cycle body executes entirely inside one Actor entry and
+  // returns at its (unchained) back edge with m->ip == the entry head.
+  // Both kinds 13+14 are skipped (a lone kind 13 on a terminal-Jcc block
+  // would mislead the host's epilogue pick).
+  if (jb->owc_terminal_jcc && jb->owc_chain_taken <= (u64)jb->virt &&
       OwcJitRegionEnabled()) {
     return true;
   }
@@ -538,6 +573,17 @@ bool OwcJitIsTerminalJccForPath(struct Machine *m, u64 rde) {
   return m->path.region && OwcJitIsRegionJcc(rde);
 }
 
+// Stage-3 trace caps: a region path may absorb a non-closing conditional
+// branch as a kind-20 side exit while the exit and record budgets hold.
+// (Checked both at the GeneralDispatch absorb gate and at append time; the
+// only record appended in between is a FlushSkew AdvanceIp, which the
+// record cap's slack tolerates.)
+static bool OwcJitCanAppendSideExit(struct JitBlock *jb) {
+  return jb && !jb->owc_failed && g_owc_jit_trace_max_exits &&
+         jb->owc_side_exits < g_owc_jit_trace_max_exits &&
+         jb->owc_records < OWC_JIT_TRACE_MAX_RECORDS;
+}
+
 bool OwcJitCanAbsorbTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
   int op;
   u64 ip, next, target, page;
@@ -558,9 +604,11 @@ bool OwcJitCanAbsorbTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
   ip = m->ip;
   next = ip + oplen;
   target = next + disp;
-  // Widened (non-JE/JNE) conditions are only ever absorbed as a region
-  // loop back edge — the taken target must be the path head.
-  if (!OwcJitIsTerminalJcc(rde) && target != (u64)m->path.start) {
+  // Widened (non-JE/JNE) conditions are absorbed as a region loop back edge
+  // (taken target == the path head) or, stage 3, as a kind-20 trace side
+  // exit when the per-trace caps allow one.
+  if (!OwcJitIsTerminalJcc(rde) && target != (u64)m->path.start &&
+      !(m->path.region && OwcJitCanAppendSideExit(m->path.jb))) {
     return false;
   }
   page = m->path.start & -4096;
@@ -603,6 +651,30 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
       return false;
     }
     jb->owc_region_closed = true;
+    return true;
+  }
+  // Stage-3 trace side exit (kind 20): a region-path conditional branch
+  // that does NOT close the loop records the observed direction and the
+  // trace continues along the path the interpreter is about to take. This
+  // append site runs inside OpJcc BEFORE `if (cc(m)) m->ip += disp`, so
+  // m->flags still holds the branch's input state and OwcJitEvalCc yields
+  // exactly the direction the interpreter will execute.
+  if (m->path.region && OwcJitCanAppendSideExit(jb)) {
+    bool taken = OwcJitEvalCc(m->flags, op & 15);
+    if (!OwcJitAppendLayout(jb)) return false;
+    layout0 = OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER |
+              (u32)offsetof(struct Machine, ip) |
+              (u64)(u32)offsetof(struct Machine, flags) << 32;
+    layout1 = (u32)offsetof(struct Machine, attention) |
+              (u64)(unsigned)(op & 15) << 32;
+    branch = (u32)(i32)disp | (u64)(u8)Oplength(rde) << 32 | (u64)taken << 40;
+    if (!OwcJitAppendRecordKind(jb, kOwcJitKindSideExitJcc, kOwcJitSigM3,
+                                (void *)OwcJitSideExitLayout, layout0, layout1,
+                                branch)) {
+      return false;
+    }
+    ++jb->owc_side_exits;
+    jb->owc_trace_continue = true;
     return true;
   }
   if (!OwcJitIsTerminalJcc(rde)) return false;
@@ -988,10 +1060,22 @@ static void OwcJitNoteBlockReturn(struct Machine *m, u64 virt,
   UnlockJit(jit);
 }
 
-// Region failure demotion (host -EINVAL, or a budget-1 verify mismatch):
-// NEVER blacklist — drop the hook and mark the head rejected so the next
-// entry rebuilds the identical records as a plain tier-1 block.
-static void RejectRegion(struct Jit *jit, u64 virt) {
+// Consume the "keep recording past this absorbed branch" mark set when a
+// kind-20 side exit was appended: GeneralDispatch skips its post-branch
+// CompletePath and the trace continues at the interpreter's m->ip.
+bool OwcJitTraceContinues(struct Machine *m) {
+  struct JitBlock *jb;
+  if (!IsMakingPath(m) || !(jb = m->path.jb)) return false;
+  if (!jb->owc_trace_continue) return false;
+  jb->owc_trace_continue = false;
+  return true;
+}
+
+// Region failure demotion (host -EINVAL, a budget-1 verify mismatch, or a
+// side-exit trace that could not close its loop): NEVER blacklist — drop
+// the hook and mark the head rejected so the next entry rebuilds the
+// identical records as a plain tier-1 block.
+void OwcJitRejectRegion(struct Jit *jit, u64 virt) {
   struct OwcJitHook *h;
   LockJit(jit);
   DeleteHookUnlocked(jit, virt);
@@ -1008,6 +1092,7 @@ int InitJit(struct Jit *jit, uintptr_t opt_staging_function) {
   g_owc_jit_hot_threshold = GetOwcJitHotThreshold();
   g_owc_jit_region_threshold = GetOwcJitRegionThreshold();
   g_owc_jit_region_budget = GetOwcJitRegionBudget();
+  g_owc_jit_trace_max_exits = GetOwcJitTraceMaxExits();
   jit->hooks.n = n = RoundupTwoPow(kJitInitialHooks);
   unassert(jit->hooks.p = (struct OwcJitHook *)calloc(n, sizeof(*jit->hooks.p)));
   unassert(!pthread_mutex_init(&jit->lock, 0));
@@ -1177,7 +1262,7 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
       // Cost is one extra failed compile per hot loop head, cached out by
       // region == REJECTED.
       STATISTIC(++owc_jit_compile_fails);
-      RejectRegion(jit, jb->virt);
+      OwcJitRejectRegion(jit, jb->virt);
     } else {
       STATISTIC(++owc_jit_compile_fails);
       STATISTIC(++owc_jit_blacklists);
@@ -1377,10 +1462,40 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
   ClearPathState(&interp);
   ClearPathState(&compiled);
   // Region budget-1 verify (plan §4): the compiled region runs exactly ONE
-  // iteration (back edge taken → budget exhausts → exit at the head, or the
-  // exit condition fires first), which is exactly the `steps` recorded ops
-  // the interpreter copy replays.
-  if (region == OWC_JIT_REGION_INSTALLED) compiled.owc_region_budget = 1;
+  // iteration — but with stage-3 traces that iteration may leave through ANY
+  // exit (loop-back at the head, back-edge fall-through, or an interior
+  // kind-20 side exit) after only a PREFIX of the recorded ops. The
+  // interpreter copy deterministically follows the same directions from the
+  // same state, so replay it op-by-op and accept at the first full state
+  // match; one complete on-trace iteration (`steps` ops) bounds the walk.
+  // (Single-block stage-1/2 regions match exactly at the `steps`-th op, so
+  // this is a strict generalization of the fixed-steps compare.)
+  if (region == OWC_JIT_REGION_INSTALLED) {
+    bool ok = false;
+    compiled.owc_region_budget = 1;
+    f(&compiled);
+    SnapshotMachineState(&sj, &compiled);
+    for (i = 0; i < steps && !ok; ++i) {
+      JitlessDispatch(&interp, 0, 0, 0);
+      if (interp.ip != sj.ip) continue;
+      SnapshotMachineState(&si, &interp);
+      ok = EqualMachineState(&si, &sj, flags_stale);
+    }
+    if (ok) {
+      STATISTIC(++owc_jit_verify_ok);
+      ClearVerify(&m->system->jit, virt, func);
+      RestoreMachineState(m, &sj);
+    } else {
+      STATISTIC(++owc_jit_verify_mismatch);
+      LOGF("OWC_JIT_VERIFY region mismatch at %#" PRIx64 " after %u ops", virt,
+           steps);
+      // Reject the region form and rebuild plain tier-1 (which had itself
+      // been verified before promotion) — never blacklist.
+      OwcJitRejectRegion(&m->system->jit, virt);
+      JitlessDispatch(m, 0, 0, 0);
+    }
+    return;
+  }
   for (i = 0; i < steps; ++i) {
     JitlessDispatch(&interp, 0, 0, 0);
   }
@@ -1398,13 +1513,7 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
   } else {
     STATISTIC(++owc_jit_verify_mismatch);
     LOGF("OWC_JIT_VERIFY mismatch at %#" PRIx64 " after %u ops", virt, steps);
-    if (region == OWC_JIT_REGION_INSTALLED) {
-      // Region mismatch: reject the region form and rebuild plain tier-1
-      // (which had itself been verified before promotion) — never blacklist.
-      RejectRegion(&m->system->jit, virt);
-    } else {
-      BlacklistVerifiedPath(&m->system->jit, virt, func);
-    }
+    BlacklistVerifiedPath(&m->system->jit, virt, func);
     JitlessDispatch(m, 0, 0, 0);
   }
 }

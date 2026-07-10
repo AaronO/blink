@@ -36,6 +36,16 @@
 #define OWC_JIT_REGION_BUDGET_DEFAULT 4096
 #endif
 
+// Stage-3 trace caps (OWC_JIT_TRACE_MAX_EXITS; 0 disables side exits, so
+// regions stay single-block stage-1/2 shapes). The record cap bounds trace
+// explosion when capture spins through a nested inner loop.
+#ifndef OWC_JIT_TRACE_MAX_EXITS_DEFAULT
+#define OWC_JIT_TRACE_MAX_EXITS_DEFAULT 8
+#endif
+#ifndef OWC_JIT_TRACE_MAX_RECORDS
+#define OWC_JIT_TRACE_MAX_RECORDS 256
+#endif
+
 // OwcJitHook.region lifecycle (u8).
 #define OWC_JIT_REGION_NONE      0
 #define OWC_JIT_REGION_WANTED    1  // tier-1 func deleted; rebuild as region
@@ -229,6 +239,31 @@ enum OwcJitKind {
   // args[1] = displacement (sign-extended i64); args[2] = 0.
   //   dst = (base?:0) + ((index?:0) << scale) + disp, truncated per width.
   kOwcJitKindLeaReg = 19,
+  // Stage-3 multi-block loop traces: side-exit conditional branch. Recorded
+  // on REGION paths only, for a non-parity Jcc that does NOT close the loop
+  // (taken target != the path head, both successors proved on the head's
+  // page). The trace continues along the direction the interpreter actually
+  // executed while capturing (the interpreter run is the trace oracle);
+  // this record marks the point where a future run may leave the trace.
+  // Payload mirrors kind 15, plus the observed direction in args[2] bit 40:
+  //   args[0] = MARKER | offsetof(Machine, ip) | offsetof(Machine, flags)<<32
+  //   args[1] = offsetof(Machine, attention) | (u64)cc << 32
+  //   args[2] = (u32)(i32)disp | (u64)oplen << 32 | (u64)taken << 40
+  //             (taken = the branch was TAKEN during capture, i.e. the
+  //              on-trace direction is `next + disp`; else fall-through)
+  // Region hosts evaluate cc (symbolic lazy-flag operands when live, else
+  // m->flags) and, when the run goes OFF-trace, materialize lazy flags,
+  // spill dirty cached GPRs, store the exact exit ip, and return to the
+  // Actor; the on-trace direction falls through with no state flush. A v2
+  // descriptor containing kind-20 records MUST close with a kind-15
+  // loop-back — straight-line execution of an interior side exit would run
+  // the on-trace records regardless of the branch direction, so blink
+  // ABANDONS (never completes) a side-exit trace that cannot close, and
+  // hosts reject kind 20 outside a loop region with -EINVAL. The carried
+  // helper performs the single branch transition (identical to kind 15's),
+  // keeping the record individually executable as a fallback of last
+  // resort; conforming hosts never call it.
+  kOwcJitKindSideExitJcc = 20,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
@@ -287,9 +322,15 @@ void OwcJitChainInfo(struct Machine *, u64, u64, u64);
 void OwcJitChainTakenInfo(struct Machine *, u64);
 bool OwcJitAppendChain(struct JitBlock *);
 void OwcJitLoopBackLayout(struct Machine *, u64, u64, u64);
+void OwcJitSideExitLayout(struct Machine *, u64, u64, u64);
 // Tier-2 region plumbing.
 bool OwcJitRegionWanted(struct Jit *, u64);
 bool OwcJitRegionEnabled(void);
+// Stage-3 traces: consume the "keep recording past this absorbed branch"
+// mark (kind-20 side exit appended); reject a promoted head whose region /
+// trace attempt cannot be used (rebuilds as plain tier-1, never blacklists).
+bool OwcJitTraceContinues(struct Machine *);
+void OwcJitRejectRegion(struct Jit *, u64);
 bool OwcJitIsTerminalJccForPath(struct Machine *, u64);
 bool OwcJitEvalCc(u32, unsigned);  // owcjitalu.c
 // Returns 1 if the op was appended as a lowered flag-dead register-ALU or
