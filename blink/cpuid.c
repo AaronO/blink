@@ -27,6 +27,24 @@ static bool OwcAdvertiseExperimentalAvx2(void) {
   const char *value = getenv("OWC_EXPERIMENTAL_AVX2");
   return value && value[0] == '1' && !value[1];
 }
+
+// task #33 root-cause mitigation: do NOT advertise AVX by default. Go's
+// runtime gates its 256-bit YMM memmove on plain HasAVX (useAVXmemmove),
+// not AVX2 — and Blink's YMM emulation corrupts guest data on that path:
+// with AVX advertised, `go list -deps fmt` (fresh GOCACHE) corrupts the
+// module-index build in most runs (deterministic foreign bytes — the go
+// binary's own text — written into the encoder buffer; every memory-layer
+// checker silent); hiding ONLY this bit yields 6/6 then 10/10 sequential
+// clean runs while hiding BMI/POPCNT/PCLMUL/SSSE3 instead does not help.
+// Same defect family as the AVX2 gate below (that comment's "wider
+// runtime-state corruption" was this bug via the AVX2 path). Opt back in
+// for conformance testing with OWC_EXPERIMENTAL_AVX=1 (or the AVX2 flag,
+// since AVX2 requires AVX).
+static bool OwcAdvertiseExperimentalAvx(void) {
+  const char *value = getenv("OWC_EXPERIMENTAL_AVX");
+  return (value && value[0] == '1' && !value[1]) ||
+         OwcAdvertiseExperimentalAvx2();
+}
 #endif
 
 #define INTEL    "GenuineIntel"
@@ -144,7 +162,12 @@ void OpCpuid(P) {
       cx |= 1 << 23;   // popcnt
       cx |= 1 << 26;   // xsave
       cx |= 1 << 27;   // osxsave
+#ifdef OWC_WASM
+      // task #33: AVX hidden by default — see OwcAdvertiseExperimentalAvx.
+      if (OwcAdvertiseExperimentalAvx()) cx |= 1 << 28;  // avx
+#else
       cx |= 1 << 28;   // avx
+#endif
       cx |= 1 << 30;   // rdrnd
       cx |= 0 << 25;   // aes
       cx |= 1 << 13;   // cmpxchg16b
