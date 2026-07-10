@@ -36,6 +36,7 @@
 #include "blink/macros.h"
 #include "blink/map.h"
 #include "blink/owc.h"
+#include "blink/owcshm.h"
 #include "blink/pml4t.h"
 #include "blink/random.h"
 #include "blink/thread.h"
@@ -381,6 +382,7 @@ void FreeSystem(struct System *s) {
     unassert(!VfsFreeInfo(s->owc_selfexeinfo));
     s->owc_selfexeinfo = NULL;
   }
+  OwcShmFreeAll(s);
 #endif
   free(s);
 }

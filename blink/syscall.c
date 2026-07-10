@@ -71,6 +71,7 @@
 #include "blink/ndelay.h"
 #include "blink/overlays.h"
 #include "blink/owcsched.h"
+#include "blink/owcshm.h"
 #include "blink/pml4t.h"
 #include "blink/preadv.h"
 #include "blink/random.h"
@@ -3993,6 +3994,13 @@ BrkDone:
 
 static int SysMunmap(struct Machine *m, i64 virt, u64 size) {
   int rc;
+#ifdef OWC_WASM
+  // Write tracked MAP_SHARED contents back to their files before the
+  // pages disappear (owcshm.c).
+  if (m->system->owc_shm_maps && IsValidAddrSize(virt, size)) {
+    OwcShmUnmapRange(m, virt, size);
+  }
+#endif
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
   rc = FreeVirtual(m->system, virt, size);
@@ -4061,6 +4069,14 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
   fixedmap = false;
   if (flags & MAP_FIXED_LINUX) {
     fixedmap = true;
+#ifdef OWC_WASM
+    // MAP_FIXED can silently replace a tracked MAP_SHARED mapping
+    // without a munmap: flush what's there now and untrack it before
+    // ReserveVirtual clobbers the range (owcshm.c).
+    if (m->system->owc_shm_maps) {
+      OwcShmUnmapRange(m, virt, size);
+    }
+#endif
     goto CreateTheMap;
   }
   if (flags & MAP_FIXED_NOREPLACE_LINUX) {
@@ -4094,6 +4110,15 @@ CreateTheMap:
   if (virt != -1 && newautomap != -1) {
     m->system->automap = newautomap;
   }
+#ifdef OWC_WASM
+  // The software MMU realized this file map as pread copies; track
+  // writable MAP_SHARED file mappings so guest stores can be written
+  // back to the file at IPC boundaries (owcshm.c).
+  if (virt != -1 && fildes != -1 && (flags & MAP_SHARED_LINUX) &&
+      (prot & PROT_WRITE_LINUX)) {
+    OwcShmTrackMapping(m->system, virt, size, fildes, offset);
+  }
+#endif
 Finished:
   return virt;
 }
@@ -4142,6 +4167,13 @@ static i64 SysMremap(struct Machine *m, i64 old_address, u64 old_size,
       !IsValidAddrSize(new_address, new_size)) {
     return einval();
   }
+#ifdef OWC_WASM
+  // Blink only supports shrinking mremap (tail FreeVirtual below):
+  // flush + untrack the tail of any MAP_SHARED mapping first (owcshm.c).
+  if (m->system->owc_shm_maps && new_size < old_size) {
+    OwcShmUnmapRange(m, old_address + new_size, old_size - new_size);
+  }
+#endif
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&m->system->mmap_lock);
   if (!IsFullyMapped(m->system, old_address, old_size)) {
@@ -4205,6 +4237,14 @@ static int XlatMsyncFlags(int flags) {
 static int SysMsync(struct Machine *m, i64 virt, u64 size, int flags) {
   if (size > NUMERIC_MAX(size_t)) return eoverflow();
   if ((flags = XlatMsyncFlags(flags)) == -1) return -1;
+#ifdef OWC_WASM
+  // Host Msync() is a no-op under OWC_WASM (map.c); the real sync is
+  // writing tracked MAP_SHARED contents back to their files. The flush
+  // is synchronous, so MS_ASYNC == MS_SYNC here (owcshm.c).
+  if (m->system->owc_shm_maps) {
+    OwcShmFlushRange(m, virt, size);
+  }
+#endif
   return SyncVirtual(m->system, virt, size, flags);
 }
 
@@ -6984,6 +7024,18 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
   } else if (cmd == F_GETOWN_EX_LINUX) {
     rc = SysFcntlGetownEx(m, fd->fildes, arg);
 #endif
+#endif
+#ifdef OWC_WASM
+  } else if (cmd == F_ADD_SEALS_LINUX || cmd == F_GET_SEALS_LINUX) {
+    // memfd sealing, accept-and-ignore: F_ADD_SEALS pretends to apply
+    // (weston seals F_SEAL_SHRINK after memfd_create and checks the
+    // return value), F_GET_SEALS reports no seals. Files that didn't
+    // come from memfd_create get EINVAL like Linux.
+    if (fd->path && !strncmp(fd->path, "/dev/shm/memfd:", 15)) {
+      rc = 0;
+    } else {
+      rc = einval();
+    }
 #endif
   } else {
     LOGF("missing fcntl() command %" PRId32, cmd);
@@ -9793,6 +9845,7 @@ void OpSyscall(P) {
     SYSCALL(1, 0x132, "syncfs", SysSyncfs, STRACE_1);
 #ifdef OWC_WASM
     SYSCALL(2, 0x134, "setns", SysSetns, STRACE_2);
+    SYSCALL(2, 0x13F, "memfd_create", SysMemfdCreate, STRACE_2);
 #endif
 #ifndef DISABLE_SOCKETS
     SYSCALL(3, 0x029, "socket", SysSocket, STRACE_SOCKET);

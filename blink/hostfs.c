@@ -36,6 +36,7 @@
 #include "blink/log.h"
 #include "blink/macros.h"
 #include "blink/owc.h"
+#include "blink/owcshm.h"
 #include "blink/syscall.h"
 #include "blink/vfs.h"
 
@@ -2238,6 +2239,15 @@ ssize_t HostfsSendmsg(struct VfsInfo *info, const struct msghdr *msg,
     errno = ENOTSOCK;
     return -1;
   }
+#ifdef OWC_WASM
+  // Coherence-at-IPC-boundary for MAP_SHARED file mappings: a Wayland
+  // client draws into its shm pool and signals commit with a socket
+  // write (no msync), expecting the compositor to see the pixels.
+  // Every guest socket send funnels through here (write/writev/send/
+  // sendto/sendmsg on sockets), so flush tracked mappings to their
+  // files first. Single empty-list check when nothing is tracked.
+  OwcShmMaybeFlushForSend();
+#endif
   if (msg->msg_control && msg->msg_controllen && !hostinfo->owc_dns) {
     // Ancillary path (SCM_RIGHTS): SendAncillary() built a host-format
     // cmsg whose payload is guest (= VFS) fds. Deep-copy the control

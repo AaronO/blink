@@ -1,0 +1,65 @@
+#ifndef BLINK_OWCSHM_H_
+#define BLINK_OWCSHM_H_
+#include "blink/builtin.h"
+#include "blink/types.h"
+
+#ifdef OWC_WASM
+
+struct Machine;
+struct System;
+
+// memfd_create(2) + MAP_SHARED file-mapping write-back for the OWC build.
+//
+// The OWC software MMU realizes file mmaps as pread-into-arena copies
+// (see OwcMmapPopulate in map.c), so guest stores to a MAP_SHARED file
+// mapping never reach the backing file on their own. Wayland clients
+// depend on exactly that reaching-the-file behavior: they create an shm
+// pool with memfd_create + ftruncate + mmap(MAP_SHARED), draw into the
+// mapping, and then signal the compositor with a plain socket write (no
+// msync). We restore coherence at the IPC boundaries instead: every
+// writable MAP_SHARED file mapping is tracked per-System, and the
+// tracked ranges are copied back to the file (via VfsPwrite on a
+// private dup of the mapped fd, so guest close() doesn't invalidate it)
+// right before socket sends, on msync, and on munmap/mremap-shrink.
+
+struct OwcShmMapping {
+  struct OwcShmMapping *next;
+  i64 virt;    // guest address of the tracked range
+  i64 size;    // length in bytes
+  i64 offset;  // file offset corresponding to `virt`
+  int fd;      // private VfsDup of the mapped file's fd (owned)
+};
+
+// memfd_create(2): creates a real VFS-backed file under
+// /dev/shm/memfd:<name>.<pid>.<counter> so the OWC kernel (and
+// SCM_RIGHTS path-capability fd passing) can see it by path.
+int SysMemfdCreate(struct Machine *, i64 nameaddr, i32 flags);
+
+// Records a writable MAP_SHARED file mapping. Takes its own dup of
+// `fildes`; best-effort (logs and skips tracking on dup failure).
+void OwcShmTrackMapping(struct System *, i64 virt, i64 size, int fildes,
+                        i64 offset);
+
+// Copies every tracked range back to its file. Cheap no-op when the
+// tracking list is empty.
+void OwcFlushSharedMappings(struct Machine *);
+
+// Copies the intersection of [virt, virt+size) with each tracked range
+// back to its file (msync).
+void OwcShmFlushRange(struct Machine *, i64 virt, i64 size);
+
+// Flushes then untracks [virt, virt+size): removes, shrinks, or splits
+// tracked ranges (munmap, mremap shrink).
+void OwcShmUnmapRange(struct Machine *, i64 virt, i64 size);
+
+// Frees the tracking list and closes the dup'd fds (FreeSystem).
+// Does NOT flush: at process teardown the address space is going away
+// and callers already flushed at every IPC boundary.
+void OwcShmFreeAll(struct System *);
+
+// Socket-send hook (hostfs.c): flushes the current machine's tracked
+// mappings, if any. Single empty-list check when there's nothing to do.
+void OwcShmMaybeFlushForSend(void);
+
+#endif /* OWC_WASM */
+#endif /* BLINK_OWCSHM_H_ */

@@ -336,6 +336,12 @@ struct System {
   // of per-System state" bug as owc_cwdinfo above (see ProcfsRegisterExe
   // in procfs.c). Set unconditionally by LoadProgram for every process.
   struct VfsInfo *owc_selfexeinfo;
+  // writable MAP_SHARED file mappings needing write-back (owcshm.c):
+  // the software MMU preads file pages into the arena, so guest stores
+  // never reach the file without an explicit flush at IPC boundaries.
+  // Per-System (address space), NOT copied on fork (child mappings are
+  // untracked; see owcshm.h), freed by OwcShmFreeAll in FreeSystem.
+  struct OwcShmMapping *owc_shm_maps;
 #endif
 };
 
