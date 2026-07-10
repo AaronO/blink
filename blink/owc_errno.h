@@ -162,6 +162,31 @@
 #define EOWNERDEAD      130
 #define ENOTRECOVERABLE 131
 
+/*
+ * WASI libc's <sys/un.h> stub has no sun_path and its sockaddr_storage is a
+ * mere 34 bytes — both useless for Linux-shaped unix domain sockets. This
+ * header is force-included (-include) before anything else in every OWC TU,
+ * so define Linux-capable layouts here and set the wasi-libc header guards
+ * to suppress the stubs. Every translation unit sees the same layout.
+ */
+#include <__typedef_sa_family_t.h>
+
+#ifndef __wasilibc___struct_sockaddr_un_h
+#define __wasilibc___struct_sockaddr_un_h
+struct sockaddr_un {
+  __attribute__((aligned(__BIGGEST_ALIGNMENT__))) sa_family_t sun_family;
+  char sun_path[108];
+};
+#endif
+
+#ifndef __wasilibc___struct_sockaddr_storage_h
+#define __wasilibc___struct_sockaddr_storage_h
+struct sockaddr_storage {
+  __attribute__((aligned(__BIGGEST_ALIGNMENT__))) sa_family_t ss_family;
+  char __ss_data[126];
+};
+#endif
+
 #endif /* OWC_WASM */
 
 #endif /* BLINK_OWC_ERRNO_H_ */

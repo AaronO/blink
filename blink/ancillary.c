@@ -33,11 +33,22 @@
 #include "blink/linux.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
+#include "blink/owc.h"
 #include "blink/util.h"
 #include "blink/vfs.h"
 
 #ifndef DISABLE_SOCKETS
 #ifndef DISABLE_ANCILLARY
+
+#ifdef OWC_WASM
+// On the OWC build libc close() maps to OwcClose() (host TS fd-table), but
+// the fds in a received control message are VFS fds — hostfs.c wraps every
+// SCM_RIGHTS host fd into the VFS fd table before ReceiveAncillary() runs —
+// so excess fds must be closed through the VFS layer.
+#define CloseAncillaryFd VfsClose
+#else
+#define CloseAncillaryFd close
+#endif
 
 #ifndef CMSG_LEN
 static socklen_t CMSG_LEN(size_t len) {
@@ -281,7 +292,7 @@ static i64 ReceiveScmRights(struct Machine *m, struct msghdr_linux *gm,
     }
     // close excess fds
     for (i = relayable; i < received; ++i) {
-      close(p[i]);
+      CloseAncillaryFd(p[i]);
     }
     return CopyCmsg(m, gm, SOL_SOCKET_LINUX, SCM_RIGHTS_LINUX, fd,
                     relayable * 4, offset);
@@ -289,7 +300,7 @@ static i64 ReceiveScmRights(struct Machine *m, struct msghdr_linux *gm,
     // truncate the control message because there wasn't enough
     // room in the guest's memory for a single file descriptor.
     for (i = 0; i < received; ++i) {
-      close(p[i]);
+      CloseAncillaryFd(p[i]);
     }
     return 0;
   }

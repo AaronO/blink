@@ -119,8 +119,8 @@ static int OwcHostfsLinkat(int olddirfd, const char *oldpath, int newdirfd,
 #define accept(fd, addr, len)           OwcHostfsUnsupported()
 #define listen(fd, backlog)             OwcHostfsUnsupported()
 #define shutdown(fd, how)               OwcHostfsUnsupported()
-#define recvmsg(fd, msg, flags)         OwcHostfsUnsupported()
-#define sendmsg(fd, msg, flags)         OwcHostfsUnsupported()
+#define recvmsg(fd, msg, flags)         OwcSocketRecvmsg(fd, msg, flags)
+#define sendmsg(fd, msg, flags)         OwcSocketSendmsg(fd, msg, flags)
 #define getsockopt(fd, level, name, val, len) OwcHostfsUnsupported()
 #define setsockopt(fd, level, name, val, len) OwcHostfsUnsupported()
 #define getsockname(fd, addr, len)      OwcHostfsUnsupported()
@@ -362,9 +362,14 @@ static int HostfsFstatOrPipe(int fd, struct stat *st) {
 }
 
 #define OWC_SOCKADDR_IN_LEN 16
+// Linux sockaddr_un: u16 family + 108 path bytes. This is also the wire
+// format the TS host's decodeSockAddrUnix()/encodeSockAddrUnix() speak.
+#define OWC_SOCKADDR_UN_PATH_LEN 108
+#define OWC_SOCKADDR_UN_LEN      (2 + OWC_SOCKADDR_UN_PATH_LEN)
 #define OWC_DNS_ADDR_SIZE   17
 #define OWC_DNS_MAX_ADDRS   16
 
+#define OWC_LINUX_AF_UNIX     1
 #define OWC_LINUX_AF_INET     2
 #define OWC_LINUX_AF_INET6    10
 #define OWC_LINUX_SOCK_STREAM 1
@@ -382,6 +387,7 @@ struct OwcDnsResponse {
 };
 
 static int OwcLinuxSocketFamily(int family) {
+  if (family == AF_UNIX) return OWC_LINUX_AF_UNIX;
   if (family == AF_INET) return OWC_LINUX_AF_INET;
   if (family == AF_INET6) return OWC_LINUX_AF_INET6;
   return family;
@@ -515,14 +521,45 @@ static int OwcSockaddrToWire(const struct sockaddr *addr, socklen_t addrlen,
   return -1;
 }
 
-static void OwcWireToSockaddr(const unsigned char in[OWC_SOCKADDR_IN_LEN],
+// Serializes a host sockaddr_un into the Linux-shaped wire format the TS
+// host expects: u16 family (=1, little endian) + raw sun_path bytes (NUL
+// terminated for pathname sockets, leading NUL for abstract ones). Writes
+// the wire length (2 + path capacity actually present) to *outlen.
+static int OwcSockaddrUnToWire(const struct sockaddr *addr, socklen_t addrlen,
+                               unsigned char out[OWC_SOCKADDR_UN_LEN],
+                               u32 *outlen) {
+  const struct sockaddr_un *sun = (const struct sockaddr_un *)addr;
+  size_t cap;
+  if (!addr || addrlen < offsetof(struct sockaddr_un, sun_path)) {
+    return einval();
+  }
+  cap = MIN((size_t)addrlen - offsetof(struct sockaddr_un, sun_path),
+            (size_t)OWC_SOCKADDR_UN_PATH_LEN);
+  memset(out, 0, OWC_SOCKADDR_UN_LEN);
+  Write16(out + 0, OWC_LINUX_AF_UNIX);
+  if (cap) memcpy(out + 2, sun->sun_path, cap);
+  *outlen = 2 + cap;
+  return 0;
+}
+
+static void OwcWireToSockaddr(const unsigned char *in, u32 inlen,
                               struct sockaddr_storage *out,
                               socklen_t *outlen) {
   struct sockaddr_in *sin = (struct sockaddr_in *)out;
   memset(out, 0, sizeof(*out));
+  if (inlen >= 2 && Read16(in + 0) == OWC_LINUX_AF_UNIX) {
+    struct sockaddr_un *sun = (struct sockaddr_un *)out;
+    size_t cap = MIN((size_t)inlen - 2, sizeof(sun->sun_path) - 1);
+    sun->sun_family = AF_UNIX;
+    if (cap) memcpy(sun->sun_path, in + 2, cap);
+    if (outlen) {
+      *outlen = offsetof(struct sockaddr_un, sun_path) + cap + 1;
+    }
+    return;
+  }
   sin->sin_family = AF_INET;
-  sin->sin_port = OwcHtons(Read16(in + 2));
-  sin->sin_addr.s_addr = OwcHtonl(Read32(in + 4));
+  sin->sin_port = inlen >= 4 ? OwcHtons(Read16(in + 2)) : 0;
+  sin->sin_addr.s_addr = inlen >= 8 ? OwcHtonl(Read32(in + 4)) : 0;
   if (outlen) *outlen = sizeof(*sin);
 }
 
@@ -1876,7 +1913,8 @@ int HostfsClosedir(struct VfsInfo *info) {
 int HostfsBind(struct VfsInfo *info, const struct sockaddr *addr,
                socklen_t addrlen) {
   struct HostfsInfo *hostinfo;
-  unsigned char wire[OWC_SOCKADDR_IN_LEN];
+  unsigned char wire[OWC_SOCKADDR_UN_LEN];
+  u32 wirelen;
   VFS_LOGF("HostfsBind(%p, %p, %i)", info, addr, addrlen);
   if (info == NULL || addr == NULL) return efault();
   hostinfo = (struct HostfsInfo *)info->data;
@@ -1892,8 +1930,13 @@ int HostfsBind(struct VfsInfo *info, const struct sockaddr *addr,
     hostinfo->socketaddrlen = addrlen;
     return 0;
   }
-  if (OwcSockaddrToWire(addr, addrlen, wire) == -1) return -1;
-  if (OwcSocketBind(hostinfo->filefd, wire, sizeof(wire)) == -1) return -1;
+  if (addr->sa_family == AF_UNIX) {
+    if (OwcSockaddrUnToWire(addr, addrlen, wire, &wirelen) == -1) return -1;
+  } else {
+    if (OwcSockaddrToWire(addr, addrlen, wire) == -1) return -1;
+    wirelen = OWC_SOCKADDR_IN_LEN;
+  }
+  if (OwcSocketBind(hostinfo->filefd, wire, wirelen) == -1) return -1;
   hostinfo->socketfamily = addr->sa_family;
   free(hostinfo->socketaddr);
   hostinfo->socketaddr = (struct sockaddr *)malloc(addrlen);
@@ -1908,7 +1951,8 @@ int HostfsConnect(struct VfsInfo *info, const struct sockaddr *addr,
                   socklen_t addrlen) {
   int rc;
   struct HostfsInfo *hostinfo;
-  unsigned char wire[OWC_SOCKADDR_IN_LEN];
+  unsigned char wire[OWC_SOCKADDR_UN_LEN];
+  u32 wirelen;
   VFS_LOGF("HostfsConnect(%p, %p, %i)", info, addr, addrlen);
   if (info == NULL || addr == NULL) return efault();
   hostinfo = (struct HostfsInfo *)info->data;
@@ -1924,8 +1968,13 @@ int HostfsConnect(struct VfsInfo *info, const struct sockaddr *addr,
     hostinfo->socketpeeraddrlen = addrlen;
     return 0;
   }
-  if (OwcSockaddrToWire(addr, addrlen, wire) == -1) return -1;
-  rc = OwcSocketConnect(hostinfo->filefd, wire, sizeof(wire));
+  if (addr->sa_family == AF_UNIX) {
+    if (OwcSockaddrUnToWire(addr, addrlen, wire, &wirelen) == -1) return -1;
+  } else {
+    if (OwcSockaddrToWire(addr, addrlen, wire) == -1) return -1;
+    wirelen = OWC_SOCKADDR_IN_LEN;
+  }
+  rc = OwcSocketConnect(hostinfo->filefd, wire, wirelen);
   if (rc == 0 || errno == EINPROGRESS || errno == EALREADY) {
     hostinfo->socketfamily = addr->sa_family;
     free(hostinfo->socketpeeraddr);
@@ -1950,9 +1999,9 @@ int HostfsConnectUnix(struct VfsInfo *sock, struct VfsInfo *info,
 int HostfsAccept(struct VfsInfo *info, struct sockaddr *addr,
                  socklen_t *addrlen, struct VfsInfo **output) {
   int fd;
-  u32 wirelen = OWC_SOCKADDR_IN_LEN;
+  u32 wirelen = OWC_SOCKADDR_UN_LEN;
   struct HostfsInfo *hostinfo, *newhostinfo;
-  unsigned char wire[OWC_SOCKADDR_IN_LEN];
+  unsigned char wire[OWC_SOCKADDR_UN_LEN];
   struct sockaddr_storage peer;
   socklen_t peerlen;
   VFS_LOGF("HostfsAccept(%p, %p, %p)", info, addr, addrlen);
@@ -1988,7 +2037,7 @@ int HostfsAccept(struct VfsInfo *info, struct sockaddr *addr,
   (*output)->refcount = 1;
   unassert(!VfsAcquireDevice(info->device, &(*output)->device));
   unassert(!VfsAcquireInfo(info->parent, &(*output)->parent));
-  OwcWireToSockaddr(wire, &peer, &peerlen);
+  OwcWireToSockaddr(wire, wirelen, &peer, &peerlen);
   newhostinfo->socketpeeraddr = (struct sockaddr *)malloc(peerlen);
   if (newhostinfo->socketpeeraddr) {
     memcpy(newhostinfo->socketpeeraddr, &peer, peerlen);
@@ -2016,6 +2065,78 @@ int HostfsShutdown(struct VfsInfo *info, int how) {
   if (!S_ISSOCK(((struct HostfsInfo *)info->data)->mode)) {
     errno = ENOTSOCK;
     return -1;
+  }
+  return 0;
+}
+
+// Wraps a HOST (TS fd-table) fd received via SCM_RIGHTS into a hostfs
+// VfsInfo registered in the VFS fd table. Returns the new VFS fd, or -1
+// with errno set.
+static int OwcWrapReceivedFd(int hostfd) {
+  struct VfsInfo *newinfo;
+  int vfsfd;
+  if (HostfsWrapFd(hostfd, false, &newinfo) == -1) return -1;
+  if ((vfsfd = VfsAddFd(newinfo)) == -1) {
+    unassert(!VfsFreeInfo(newinfo));
+    return -1;
+  }
+  return vfsfd;
+}
+
+// Rewrites the HOST (TS fd-table) fds that OwcSocketRecvmsg() synthesized
+// into msg_control into freshly wrapped VFS fds, in place. syscall.c's
+// ReceiveAncillary() expects VFS fds: TrackScmRightsFd() calls VfsFcntl()
+// on them and registers them in the guest fd table, and its truncation
+// path closes excess ones. If wrapping fails mid-way (ENOMEM), remaining
+// host fds are closed and the control block is truncated to the fds that
+// were wrapped, with MSG_CTRUNC set.
+static void OwcTranslateRecvmsgFds(struct msghdr *msg) {
+  struct cmsghdr *cmsg;
+  int *p;
+  size_t i, j, n;
+  int vfsfd;
+  if (!(cmsg = CMSG_FIRSTHDR(msg))) return;
+  // OwcSocketRecvmsg only ever synthesizes one SCM_RIGHTS block.
+  if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) return;
+  p = (int *)CMSG_DATA(cmsg);
+  n = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+  for (i = 0; i < n; ++i) {
+    if ((vfsfd = OwcWrapReceivedFd(p[i])) == -1) {
+      for (j = i; j < n; ++j) OwcClose(p[j]);
+      cmsg->cmsg_len = CMSG_LEN(i * sizeof(int));
+      msg->msg_controllen = i ? cmsg->cmsg_len : 0;
+      msg->msg_flags |= MSG_CTRUNC;
+      return;
+    }
+    p[i] = vfsfd;
+  }
+}
+
+// Rewrites SCM_RIGHTS payloads from guest/VFS fds (what SendAncillary()
+// produces: SendScmRights() copies guest fd numbers verbatim, and guest
+// fds ARE VFS fds) into HOST (TS fd-table) fds, in place. Only fds backed
+// by hostfs carry a host-side fd; anything else is EOPNOTSUPP.
+static int OwcTranslateSendmsgFds(struct msghdr *msg) {
+  struct cmsghdr *cmsg;
+  struct VfsInfo *fdinfo;
+  int *p;
+  size_t i, n;
+  for (cmsg = CMSG_FIRSTHDR(msg); cmsg; cmsg = CMSG_NXTHDR(msg, cmsg)) {
+    if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+      return eopnotsupp();
+    }
+    p = (int *)CMSG_DATA(cmsg);
+    n = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (i = 0; i < n; ++i) {
+      if (VfsGetFd(p[i], &fdinfo) == -1) return -1;  // EBADF
+      if (fdinfo->device == NULL || fdinfo->device->ops != &g_hostfs.ops ||
+          fdinfo->data == NULL) {
+        unassert(!VfsFreeInfo(fdinfo));
+        return eopnotsupp();
+      }
+      p[i] = ((struct HostfsInfo *)fdinfo->data)->filefd;
+      unassert(!VfsFreeInfo(fdinfo));
+    }
   }
   return 0;
 }
@@ -2057,6 +2178,30 @@ ssize_t HostfsRecvmsg(struct VfsInfo *info, struct msghdr *msg, int flags) {
 #ifdef MSG_PEEK
   if (flags & MSG_PEEK) return eopnotsupp();
 #endif
+  if (msg->msg_control && msg->msg_controllen) {
+    // Ancillary-capable path (SCM_RIGHTS): the wrapper scatters into
+    // msg_iov itself and synthesizes a host cmsg with TS fds, which we
+    // then rewrite into VFS fds for ReceiveAncillary().
+    if ((hostinfo->owc_flags & O_NONBLOCK)
+#ifdef MSG_DONTWAIT
+        || (flags & MSG_DONTWAIT)
+#endif
+    ) {
+      pfd.fd = hostinfo->filefd;
+      pfd.events = POLLIN;
+      pfd.revents = 0;
+      if (OwcPoll(&pfd, 1, 0) == 0) return eagain();
+    }
+    rc = OwcSocketRecvmsg(hostinfo->filefd, msg, flags);
+    if (rc != -1) {
+      if (msg->msg_controllen) OwcTranslateRecvmsgFds(msg);
+      return rc;
+    }
+    if (errno != ENOSYS && errno != EOPNOTSUPP) return -1;
+    // Host backend has no recvmsg capability; degrade to a plain recv
+    // with no ancillary data (the guest merely offered a control buffer).
+    msg->msg_controllen = 0;
+  }
   total = OwcIovTotal(msg->msg_iov, msg->msg_iovlen);
   if (!total) return 0;
   if ((hostinfo->owc_flags & O_NONBLOCK)
@@ -2092,6 +2237,27 @@ ssize_t HostfsSendmsg(struct VfsInfo *info, const struct msghdr *msg,
   if (!S_ISSOCK(hostinfo->mode)) {
     errno = ENOTSOCK;
     return -1;
+  }
+  if (msg->msg_control && msg->msg_controllen && !hostinfo->owc_dns) {
+    // Ancillary path (SCM_RIGHTS): SendAncillary() built a host-format
+    // cmsg whose payload is guest (= VFS) fds. Deep-copy the control
+    // buffer, rewrite the fds into HOST (TS fd-table) fds, and hand the
+    // whole msghdr to the sendmsg wrapper (which flattens msg_iov).
+    struct msghdr newmsg;
+    unsigned char *ctl;
+    memcpy(&newmsg, msg, sizeof(newmsg));
+    if (!(ctl = (unsigned char *)malloc(msg->msg_controllen))) {
+      return enomem();
+    }
+    memcpy(ctl, msg->msg_control, msg->msg_controllen);
+    newmsg.msg_control = ctl;
+    if (OwcTranslateSendmsgFds(&newmsg) == -1) {
+      free(ctl);
+      return -1;
+    }
+    rc = OwcSocketSendmsg(hostinfo->filefd, &newmsg, flags);
+    free(ctl);
+    return rc;
   }
   total = OwcIovTotal(msg->msg_iov, msg->msg_iovlen);
   if (!total) return 0;
@@ -2907,11 +3073,22 @@ int HostfsSocket(int domain, int type, int protocol, struct VfsInfo **output) {
   VFS_LOGF("HostfsSocket(%d, %d, %d, %p)", domain, type, protocol, output);
   if (output == NULL) return efault();
   *output = NULL;
-  if (domain != AF_INET && domain != AF_INET6) {
+  if (domain != AF_INET && domain != AF_INET6 && domain != AF_UNIX) {
     errno = EAFNOSUPPORT;
     return -1;
   }
-  if (type == SOCK_DGRAM && (protocol == 0 || protocol == IPPROTO_UDP)) {
+  if (domain == AF_UNIX) {
+    // Stream unix sockets route through the host socket backend like inet
+    // ones (the TS side speaks Linux sockaddr_un). Datagram unix sockets
+    // are not supported.
+    if (type != SOCK_STREAM || protocol != 0) {
+      errno = EPROTONOSUPPORT;
+      return -1;
+    }
+    fd = OwcSocketOpen(OwcLinuxSocketFamily(domain), OwcLinuxSocketType(type),
+                       0);
+    if (fd == -1) return -1;
+  } else if (type == SOCK_DGRAM && (protocol == 0 || protocol == IPPROTO_UDP)) {
     fd = -1;
   } else if (type == SOCK_STREAM && (protocol == 0 || protocol == IPPROTO_TCP)) {
     fd = OwcSocketOpen(OwcLinuxSocketFamily(domain), OwcLinuxSocketType(type),

@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <setjmp.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <termios.h>
@@ -20,6 +21,50 @@
 
 #include "blink/linux.h"
 #include "blink/types.h"
+
+// wasi-libc's <sys/socket.h> compiles out the musl control-message support:
+// its msghdr comes from <__struct_msghdr.h> and struct cmsghdr, the CMSG_*
+// macros, SCM_RIGHTS, MSG_CTRUNC and MSG_CMSG_CLOEXEC are all inside an
+// __wasilibc_unmodified_upstream region. Supply the musl wasm32 layout
+// (no padding: __LONG_MAX == 0x7fffffff) so ancillary data works.
+#ifdef __wasilibc___struct_msghdr_h
+struct cmsghdr {
+  socklen_t cmsg_len;
+  int cmsg_level;
+  int cmsg_type;
+};
+#endif
+#ifndef CMSG_FIRSTHDR
+#define CMSG_ALIGN(len) \
+  (((len) + sizeof(size_t) - 1) & (size_t) ~(sizeof(size_t) - 1))
+#define CMSG_DATA(cmsg) ((unsigned char *)(((struct cmsghdr *)(cmsg)) + 1))
+#define CMSG_LEN(len)   (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))
+#define CMSG_SPACE(len) (CMSG_ALIGN(len) + CMSG_ALIGN(sizeof(struct cmsghdr)))
+#define __CMSG_LEN(cmsg) \
+  (((cmsg)->cmsg_len + sizeof(long) - 1) & ~(long)(sizeof(long) - 1))
+#define __CMSG_NEXT(cmsg) ((unsigned char *)(cmsg) + __CMSG_LEN(cmsg))
+#define __MHDR_END(mhdr) \
+  ((unsigned char *)(mhdr)->msg_control + (mhdr)->msg_controllen)
+#define CMSG_FIRSTHDR(mhdr)                                    \
+  ((size_t)(mhdr)->msg_controllen >= sizeof(struct cmsghdr)    \
+       ? (struct cmsghdr *)(mhdr)->msg_control                 \
+       : (struct cmsghdr *)0)
+#define CMSG_NXTHDR(mhdr, cmsg)                                     \
+  ((cmsg)->cmsg_len < sizeof(struct cmsghdr) ||                     \
+           __CMSG_LEN(cmsg) + sizeof(struct cmsghdr) >=             \
+               (size_t)(__MHDR_END(mhdr) - (unsigned char *)(cmsg)) \
+       ? 0                                                          \
+       : (struct cmsghdr *)__CMSG_NEXT(cmsg))
+#endif
+#ifndef SCM_RIGHTS
+#define SCM_RIGHTS 0x01
+#endif
+#ifndef MSG_CTRUNC
+#define MSG_CTRUNC 0x0008
+#endif
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0x40000000
+#endif
 
 /*
  * WASI's libc constants are capability-oriented and not Linux ABI values.
@@ -414,6 +459,18 @@ __attribute__((import_module("owc"), import_name("socket_send"))) int32_t
 OwcImportSocketSend(int32_t, const void *, int32_t, int32_t);
 __attribute__((import_module("owc"), import_name("socket_recv"))) int32_t
 OwcImportSocketRecv(int32_t, void *, int32_t, int32_t);
+// socket_sendmsg(fd, buf, len, flags, fds_ptr, nfds): send + SCM_RIGHTS.
+// fds_ptr points at nfds i32 HOST (TS fd-table) fds in linear memory.
+__attribute__((import_module("owc"), import_name("socket_sendmsg"))) int32_t
+OwcImportSocketSendmsg(int32_t, const void *, int32_t, int32_t, const void *,
+                       int32_t);
+// socket_recvmsg(fd, buf, len, flags, fds_out, max_fds, nfds_out): recv +
+// SCM_RIGHTS. Writes up to max_fds received i32 HOST fds at fds_out and the
+// count at nfds_out (i32). Fds beyond max_fds are dropped by the host, like
+// Linux does on control-buffer truncation.
+__attribute__((import_module("owc"), import_name("socket_recvmsg"))) int32_t
+OwcImportSocketRecvmsg(int32_t, void *, int32_t, int32_t, void *, int32_t,
+                       void *);
 __attribute__((import_module("owc"), import_name("socket_close"))) int32_t
 OwcImportSocketClose(int32_t);
 __attribute__((import_module("owc"), import_name("dns_resolve"))) int32_t
@@ -482,6 +539,8 @@ int OwcSocketListen(int, int);
 int OwcSocketAccept(int, void *, void *);
 ssize_t OwcSocketSend(int, const void *, size_t, int);
 ssize_t OwcSocketRecv(int, void *, size_t, int);
+ssize_t OwcSocketSendmsg(int, const struct msghdr *, int);
+ssize_t OwcSocketRecvmsg(int, struct msghdr *, int);
 int OwcSocketClose(int);
 int OwcDnsResolve(const char *, size_t, void *, size_t);
 int32_t __owc_napi_host_call(int32_t, uintptr_t, uint32_t, const void *);

@@ -326,7 +326,7 @@ if [ "$1" = "OWC_WASM" ]; then
   comment "#define DISABLE_JIT"
   uncomment "#define DISABLE_THREADS"
   comment "#define DISABLE_SOCKETS"
-  uncomment "#define DISABLE_ANCILLARY"
+  comment "#define DISABLE_ANCILLARY"
   uncomment "#define DISABLE_OVERLAYS"
   comment "#define DISABLE_VFS"
   uncomment "#define DISABLE_DISASSEMBLER"

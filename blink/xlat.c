@@ -1062,6 +1062,29 @@ int XlatSockaddrToHost(struct sockaddr_storage *dst,
       memset(dst, 0, sizeof(*dst));
       dst->ss_family = AF_UNSPEC;
       return sizeof(*dst);
+    case AF_UNIX_LINUX: {
+      size_t n;
+      struct sockaddr_un *dst_un;
+      const struct sockaddr_un_linux *src_un;
+      if (srclen < offsetof(struct sockaddr_un_linux, path)) {
+        LOGF("sockaddr size too small for %s", "sockaddr_un_linux");
+        return einval();
+      }
+      dst_un = (struct sockaddr_un *)dst;
+      src_un = (const struct sockaddr_un_linux *)src;
+      n = strnlen(src_un->path,
+                  MIN(srclen - offsetof(struct sockaddr_un_linux, path),
+                      sizeof(src_un->path)));
+      if (n >= sizeof(dst_un->sun_path)) {
+        LOGF("sockaddr_un path too long for host");
+        return einval();
+      }
+      memset(dst_un, 0, sizeof(*dst_un));
+      dst_un->sun_family = AF_UNIX;
+      if (n) memcpy(dst_un->sun_path, src_un->path, n);
+      dst_un->sun_path[n] = 0;
+      return sizeof(struct sockaddr_un);
+    }
     case AF_INET_LINUX: {
       struct sockaddr_in *dst_in;
       const struct sockaddr_in_linux *src_in;
@@ -1179,7 +1202,29 @@ int XlatSockaddrToLinux(struct sockaddr_storage_linux *dst,
     LOGF("sockaddr size %d too small for %s", (int)srclen, "family");
     return einval();
   }
-  if (src->sa_family == AF_INET) {
+  if (src->sa_family == AF_UNIX) {
+    size_t n;
+    struct sockaddr_un_linux *dst_un;
+    const struct sockaddr_un *src_un;
+    if (srclen < offsetof(struct sockaddr_un, sun_path)) {
+      LOGF("sockaddr size %d too small for %s", (int)srclen, "sockaddr_un");
+      return einval();
+    }
+    dst_un = (struct sockaddr_un_linux *)dst;
+    src_un = (const struct sockaddr_un *)src;
+    n = strnlen(src_un->sun_path,
+                MIN(srclen - offsetof(struct sockaddr_un, sun_path),
+                    sizeof(src_un->sun_path)));
+    if (n >= sizeof(dst_un->path)) {
+      LOGF("sockaddr_un path too long for linux");
+      return einval();
+    }
+    memset(dst_un, 0, sizeof(*dst_un));
+    Write16(dst_un->family, AF_UNIX_LINUX);
+    if (n) memcpy(dst_un->path, src_un->sun_path, n);
+    dst_un->path[n] = 0;
+    return offsetof(struct sockaddr_un_linux, path) + n + 1;
+  } else if (src->sa_family == AF_INET) {
     struct sockaddr_in_linux *dst_in;
     const struct sockaddr_in *src_in;
     if (srclen < sizeof(struct sockaddr_in)) {

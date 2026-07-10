@@ -918,6 +918,119 @@ ssize_t OwcSocketRecv(int fd, void *buf, size_t len, int flags) {
   return OwcReturnSsize(OwcImportSocketRecv(fd, buf, len, flags));
 }
 
+// sendmsg with SCM_RIGHTS support. `msg` is a HOST-format msghdr (musl
+// cmsghdr layout); any SCM_RIGHTS payload must already contain HOST (TS
+// fd-table) fds — hostfs.c translates VFS fds before calling us. msg_name
+// is ignored (connected sockets only); non-SCM_RIGHTS control messages are
+// rejected with EOPNOTSUPP.
+ssize_t OwcSocketSendmsg(int fd, const struct msghdr *msg, int flags) {
+  struct cmsghdr *cmsg;
+  unsigned char *buf = NULL;
+  int fds[SCM_MAX_FD_LINUX];
+  size_t i, n, total = 0, off = 0;
+  int nfds = 0;
+  ssize_t rc;
+  if (!msg) {
+    errno = EFAULT;
+    return -1;
+  }
+  for (cmsg = CMSG_FIRSTHDR((struct msghdr *)msg); cmsg;
+       cmsg = CMSG_NXTHDR((struct msghdr *)msg, cmsg)) {
+    if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+      errno = EOPNOTSUPP;
+      return -1;
+    }
+    if (cmsg->cmsg_len < CMSG_LEN(0)) {
+      errno = EINVAL;
+      return -1;
+    }
+    n = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (i = 0; i < n; ++i) {
+      if (nfds >= SCM_MAX_FD_LINUX) {
+        errno = EINVAL;
+        return -1;
+      }
+      fds[nfds++] = ((const int *)CMSG_DATA(cmsg))[i];
+    }
+  }
+  for (i = 0; i < (size_t)msg->msg_iovlen; ++i) {
+    total += msg->msg_iov[i].iov_len;
+  }
+  if (total > INT_MAX) total = INT_MAX;
+  if (total && !(buf = (unsigned char *)malloc(total))) {
+    errno = ENOMEM;
+    return -1;
+  }
+  for (i = 0; i < (size_t)msg->msg_iovlen && off < total; ++i) {
+    n = MIN(msg->msg_iov[i].iov_len, total - off);
+    memcpy(buf + off, msg->msg_iov[i].iov_base, n);
+    off += n;
+  }
+  rc = OwcReturnSsize(OwcImportSocketSendmsg(fd, buf, (int32_t)off, flags,
+                                             nfds ? fds : NULL, nfds));
+  free(buf);
+  return rc;
+}
+
+// recvmsg with SCM_RIGHTS support. Scatters received bytes into msg_iov; if
+// the host delivered fds, synthesizes a single HOST-format (musl cmsghdr)
+// SCM_RIGHTS block into msg->msg_control whose payload ints are HOST (TS
+// fd-table) fds. msg_controllen is set to the bytes used (0 when no fds).
+// The fd capacity advertised to the host is derived from msg_controllen, so
+// the synthesized block always fits; fds beyond that capacity are dropped
+// host-side (Linux control-truncation semantics). Callers (hostfs.c) must
+// rewrite the payload into VFS fds before syscall.c's ReceiveAncillary()
+// consumes it.
+ssize_t OwcSocketRecvmsg(int fd, struct msghdr *msg, int flags) {
+  struct cmsghdr *cmsg;
+  unsigned char *buf = NULL;
+  int fds[SCM_MAX_FD_LINUX];
+  int32_t nfds = 0;
+  size_t i, n, total = 0, off = 0, maxfds = 0, space;
+  ssize_t rc;
+  if (!msg) {
+    errno = EFAULT;
+    return -1;
+  }
+  if (msg->msg_control && msg->msg_controllen >= CMSG_LEN(sizeof(int))) {
+    maxfds = (msg->msg_controllen - CMSG_LEN(0)) / sizeof(int);
+    if (maxfds > SCM_MAX_FD_LINUX) maxfds = SCM_MAX_FD_LINUX;
+  }
+  for (i = 0; i < (size_t)msg->msg_iovlen; ++i) {
+    total += msg->msg_iov[i].iov_len;
+  }
+  if (total > INT_MAX) total = INT_MAX;
+  if (total && !(buf = (unsigned char *)malloc(total))) {
+    errno = ENOMEM;
+    return -1;
+  }
+  rc = OwcReturnSsize(OwcImportSocketRecvmsg(fd, buf, (int32_t)total, flags,
+                                             fds, (int32_t)maxfds, &nfds));
+  if (rc >= 0) {
+    for (i = 0; i < (size_t)msg->msg_iovlen && off < (size_t)rc; ++i) {
+      n = MIN(msg->msg_iov[i].iov_len, (size_t)rc - off);
+      memcpy(msg->msg_iov[i].iov_base, buf + off, n);
+      off += n;
+    }
+    msg->msg_flags = 0;
+    if (nfds > (int32_t)maxfds) nfds = maxfds;  // defensive host clamp
+    if (nfds > 0) {
+      cmsg = (struct cmsghdr *)msg->msg_control;
+      cmsg->cmsg_len = CMSG_LEN(nfds * sizeof(int));
+      cmsg->cmsg_level = SOL_SOCKET;
+      cmsg->cmsg_type = SCM_RIGHTS;
+      memcpy(CMSG_DATA(cmsg), fds, nfds * sizeof(int));
+      space = CMSG_SPACE(nfds * sizeof(int));
+      if (space > msg->msg_controllen) space = msg->msg_controllen;
+      msg->msg_controllen = space;
+    } else {
+      msg->msg_controllen = 0;
+    }
+  }
+  free(buf);
+  return rc;
+}
+
 int OwcSocketClose(int fd) {
   return OwcReturn(OwcImportSocketClose(fd));
 }
