@@ -311,6 +311,29 @@ function summarize(samples) {
   };
 }
 
+// --profile: after timing each wasm_jit_on task, run one extra UNTIMED pass
+// with OWC_JIT_PROFILE=1 and append the dynamic record histogram to the
+// report. Uses the harness's in-tree profiler (owc scripts/blink-node-harness
+// .mjs); helper names resolve when wasmBlink is unstripped.
+const profileEnabled = process.argv.includes('--profile');
+
+function profileOne(task) {
+  try {
+    const res = timed(process.execPath, wasmArgs(task.elf, task.args), {
+      name: `${task.name}/profile`,
+      expect: task.expect,
+      env: { OWC_JIT_PROFILE: '1' },
+      input: task.input,
+    });
+    const lines = res.stderr
+      .split('\n')
+      .filter((l) => l.startsWith('jit_profile') || l.startsWith('  '));
+    return lines.join('\n');
+  } catch (e) {
+    return `profile failed: ${e?.message?.split('\n')[0] ?? e}`;
+  }
+}
+
 function main() {
   ensureFixtures();
   const modes = [
@@ -334,6 +357,14 @@ function main() {
       process.stderr.write(`bench ${task.name} ${mode.name} p50=${fmt(results.at(-1).p50)}ms\n`);
     }
   }
+  const profiles = [];
+  if (profileEnabled) {
+    for (const task of taskMatrix()) {
+      if (task.stdinFile) continue; // shell-piped tasks: profile manually
+      process.stderr.write(`profile ${task.name}\n`);
+      profiles.push({ task: task.name, report: profileOne(task) });
+    }
+  }
   console.log(`# OWC Blink perf benchmark
 
 - date: ${new Date().toISOString()}
@@ -350,6 +381,9 @@ function main() {
     console.log(`| ${r.task} | ${r.mode} | ${fmt(r.p50)} | ${fmt(r.min)} | ${fmt(r.max)} | ${r.jitCompiledP50} | ${r.jitBytesP50} |`);
   }
   console.log('');
+  for (const p of profiles) {
+    console.log(`## jit profile: ${p.task}\n\n\`\`\`\n${p.report}\n\`\`\`\n`);
+  }
   console.log('```json');
   console.log(JSON.stringify(results, null, 2));
   console.log('```');
