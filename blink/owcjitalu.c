@@ -47,6 +47,9 @@
 
 #define STATUS_FLAGS (CF | ZF | SF | OF | AF | PF)
 
+// VEX-encoded instruction marker in rde — mirrors ssefloat.c's local define.
+#define OWC_RDE_VEX (1ull << 59)
+
 _Static_assert(offsetof(struct Machine, weg) == 24,
                "OJIT AluReg control-word ABI");
 _Static_assert(offsetof(struct Machine, xmm) == 160,
@@ -494,7 +497,7 @@ static int TryAppendXmmReg(P, struct JitBlock *jb) {
   bool store_dir;
   unsigned dst, src;
   u64 ctl;
-  if (rde & RDE_VEX) return 0;
+  if (rde & OWC_RDE_VEX) return 0;
   if (!IsModrmRegister(rde)) return 0;
   if ((opsel = XmmOpsel(rde, &store_dir)) < 0) return 0;
   if (store_dir) {
