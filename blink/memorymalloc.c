@@ -16,6 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -672,6 +673,26 @@ static void WaitForPageToNotBeLocked(struct System *s, i64 virt, u8 *pte) {
 #ifdef DEBUG
   unassert(!IsOrphan(g_machine));
   unassert(!HasPageLock(g_machine, virt & -4096));
+#endif
+#if defined(OWC_WASM) && defined(DISABLE_THREADS)
+  // OWC_OOB_FIX (task #33): under DISABLE_THREADS, pthread_cond_wait is a
+  // no-op macro, so the loop below is a busy spin on the ONLY native
+  // thread — the lock holder (a cooperatively-scheduled Machine, possibly
+  // parked in owcsched) can never run to release it. Reaching this
+  // function with PAGE_LOCKS set is therefore always a whole-instance
+  // deadlock (observed: repro runs wedging at 99% CPU indefinitely).
+  // Abort with diagnostics instead of hanging the browser tab / node
+  // process forever.
+  if (LoadPte(pte) & PAGE_LOCKS) {
+    char buf[128];
+    snprintf(buf, sizeof(buf),
+             "blink: fatal page-lock deadlock: virt=%#llx pte=%#llx "
+             "self_holds=%d\n",
+             (unsigned long long)virt, (unsigned long long)LoadPte(pte),
+             HasPageLock(g_machine, virt & -4096));
+    WriteErrorString(buf);
+    Abort();
+  }
 #endif
   LOCK(&s->pagelocks_lock);
   while (LoadPte(pte) & PAGE_LOCKS) {
