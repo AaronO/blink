@@ -45,6 +45,19 @@ enum OwcJitKind {
   kOwcJitKindEndOp = 4,
   kOwcJitKindMovReg = 5,
   kOwcJitKindTerminalJcc = 6,
+  // Flag-dead register ALU (add/or/and/sub/xor, r32/r64 register or
+  // immediate operand). args[0] is a control word:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] dst register index
+  //   bits[39:36] src register index, or 0xF for the immediate form
+  //   bits[42:40] ALU selector (kJustAlu index: 0 add, 1 or, 4 and,
+  //               5 sub, 6 xor)
+  //   bit[43]     wide (r64) — else r32 with zero-extended writeback
+  //   bit[44]     immediate form (then args[1] carries the operand)
+  // args[1] = immediate operand (0 for the register form); args[2] = 0.
+  // Only recorded when GetNeededFlags() proves every status flag this op
+  // clobbers is dead, so neither the helper nor the lowering writes flags.
+  kOwcJitKindAluReg = 7,
 };
 
 enum OwcJitLayoutWord {
@@ -79,6 +92,10 @@ void OwcJitCommitStashIfNeeded(struct Machine *);
 void OwcJitEndOp(struct Machine *);
 void OwcJitEndOpLayout(struct Machine *, u64, u64, u64);
 void OwcJitMovRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitAluRegLayout(struct Machine *, u64, u64, u64);
+// Returns 1 if the op was appended as a lowered flag-dead register-ALU
+// record, -1 if appending failed, 0 if the op does not qualify.
+int OwcJitTryAppendAluReg(struct Machine *, u64 rde, i64 disp, u64 uimm0);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitIsTerminalJcc(u64);
 bool OwcJitCanAbsorbTerminalJcc(struct Machine *, u64, i64);

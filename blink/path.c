@@ -926,6 +926,8 @@ void AddPath_EndOp(P) {
 bool AddPath(P) {
   unassert(IsMakingPath(m));
 #ifdef OWC_JIT
+  int lowered;
+  if ((lowered = OwcJitTryAppendAluReg(A))) return lowered > 0;
   return OwcJitAppendOp(m->path.jb, OwcJitPickOp(A), rde, disp, uimm0);
 #else
   Jitter(A,
