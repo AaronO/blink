@@ -18,6 +18,7 @@
 #include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
+#include "blink/modrm.h"
 #include "blink/rde.h"
 #include "blink/stats.h"
 #include "blink/thread.h"
@@ -39,6 +40,9 @@ static unsigned g_owc_jit_hot_threshold;
 // silently producing descriptors a v0 host would lower at the wrong offsets.
 _Static_assert(offsetof(struct Machine, ip) == 0, "OJIT Machine.ip ABI");
 _Static_assert(offsetof(struct Machine, oplen) == 8, "OJIT Machine.oplen ABI");
+_Static_assert(offsetof(struct Machine, weg) == 24, "OJIT Machine.weg ABI");
+_Static_assert(sizeof(((struct Machine *)0)->weg[0]) == 8,
+               "OJIT Machine.weg stride ABI");
 
 static inline u64 RoundupTwoPow(u64 x) {
   return x > 1 ? (u64)2 << bsr(x - 1) : x ? 1 : 0;
@@ -189,9 +193,29 @@ bool OwcJitAppendRecord(struct JitBlock *jb, unsigned sig, void *fn, u64 a,
   return OwcJitAppendRecordKind(jb, kOwcJitKindCall, sig, fn, a, b, c);
 }
 
+static bool OwcJitCanLowerMovReg(u64 rde, i64 disp, u64 uimm0) {
+  // Direct lowering has no generated-code guard. Keep every uncommon mode and
+  // form on the generic helper path, where the opcode implementation remains
+  // authoritative.
+  return Mopcode(rde) == 0x089 && IsModrmRegister(rde) &&
+         Mode(rde) == XED_MODE_LONG && Eamode(rde) == XED_MODE_LONG &&
+         !Osz(rde) && !disp && !uimm0;
+}
+
 bool OwcJitAppendOp(struct JitBlock *jb,
                     void (*fn)(struct Machine *, u64, i64, u64), u64 rde,
                     i64 disp, u64 uimm0) {
+  if (OwcJitCanLowerMovReg(rde, disp, uimm0)) {
+    // The fallback is a callable M3 helper, not the opcode's original helper:
+    // v0 has exactly three descriptor args, so use all of them to carry the
+    // Machine layout assertion and decoded REX register identities. Old hosts
+    // ignore kind and call this helper with identical x86 semantics.
+    u64 regs = RexrReg(rde) | (u64)RexbRm(rde) << 4 | (u64)Rexw(rde) << 8;
+    return OwcJitAppendRecordKind(
+        jb, kOwcJitKindMovReg, kOwcJitSigM3, (void *)OwcJitMovRegLayout,
+        offsetof(struct Machine, weg),
+        sizeof(((struct Machine *)0)->weg[0]), regs);
+  }
   return OwcJitAppendRecord(jb, kOwcJitSigM3, (void *)fn, rde, disp, uimm0);
 }
 
@@ -227,6 +251,21 @@ void OwcJitEndOpLayout(struct Machine *m, u64 stashaddr_offset,
   (void)oplen_offset;
   (void)reserving_offset;
   OwcJitEndOp(m);
+}
+
+void OwcJitMovRegLayout(struct Machine *m, u64 weg_offset, u64 weg_stride,
+                        u64 regs) {
+  unsigned src = regs & 15;
+  unsigned dst = regs >> 4 & 15;
+  (void)weg_offset;
+  (void)weg_stride;
+  if (regs & 0x100) {
+    Put64(m->weg[dst], Get64(m->weg[src]));
+  } else {
+    // x86 r32 writes zero the destination's high half. Write a full u64 so
+    // the generic fallback exactly matches WriteRegister().
+    Put64(m->weg[dst], Get32(m->weg[src]));
+  }
 }
 
 bool OwcJitAppendEndOpIfNeeded(struct JitBlock *jb) {

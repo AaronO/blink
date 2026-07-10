@@ -36,6 +36,7 @@ enum OwcJitKind {
   kOwcJitKindAddIp = 2,
   kOwcJitKindSkewIp = 3,
   kOwcJitKindEndOp = 4,
+  kOwcJitKindMovReg = 5,
 };
 
 #ifdef OWC_JIT_MOCK
@@ -54,6 +55,7 @@ void OwcJitSkewIp(struct Machine *, u64, u64);
 void OwcJitCommitStashIfNeeded(struct Machine *);
 void OwcJitEndOp(struct Machine *);
 void OwcJitEndOpLayout(struct Machine *, u64, u64, u64);
+void OwcJitMovRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitAppendRecord(struct JitBlock *, unsigned, void *, u64, u64, u64);
 bool OwcJitAppendRecordKind(struct JitBlock *, unsigned, unsigned, void *, u64,
