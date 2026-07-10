@@ -1218,10 +1218,14 @@ const char *DisSpecMap2(struct XedDecodedInst *x, char *p) {
     RCASE(0x09, DisOpPqQqVdqWdq(x, p, "psignw"));
     RCASE(0x0A, DisOpPqQqVdqWdq(x, p, "psignd"));
     RCASE(0x0B, DisOpPqQqVdqWdq(x, p, "pmulhrsw"));
+    RCASE(0x0D, "permilpd %Vpd Wpd");
+    RCASE(0x0E, "testps %Vps Wps");
+    RCASE(0x0F, "testpd %Vpd Wpd");
     RCASE(0x10, "pblendvb %Vdq Wdq");
     RCASE(0x14, "blendvps %Vps Wps");
     RCASE(0x15, "blendvpd %Vpd Wpd");
     RCASE(0x17, "ptest %Vdq Wdq");
+    RCASE(0x19, "broadcastsd %Vpd Wq");
     RCASE(0x1A, "broadcastf128 %Vdq Mdq");
     RCASE(0x1C, DisOpPqQqVdqWdq(x, p, "pabsb"));
     RCASE(0x1D, DisOpPqQqVdqWdq(x, p, "pabsw"));
@@ -1360,6 +1364,7 @@ const char *DisSpecMap3(struct XedDecodedInst *x, char *p) {
     case 0x00:
       return Rexw(x->op.rde) ? "permq %Vdq Wdq Ib" : UNKNOWN;
     RCASE(0x02, "pblendd %Vdq Wdq Ib");
+    RCASE(0x05, "permilpd %Vpd Wpd Ib");
     RCASE(0x06, "vperm2f128");
     case 0x08:
       return Osz(x->op.rde) ? "roundps %Vps Wps Ib" : UNKNOWN;
@@ -1370,8 +1375,12 @@ const char *DisSpecMap3(struct XedDecodedInst *x, char *p) {
     case 0x0B:
       return Osz(x->op.rde) ? "roundsd %Vsd Wsd Ib" : UNKNOWN;
     RCASE(0x0F, DisOpPqQqIbVdqWdqIb(x, p, "palignr"));
+    case 0x17:
+      return Osz(x->op.rde) ? "extractps Ed %Vdq Ib" : UNKNOWN;
     case 0x20:
       return Osz(x->op.rde) ? "pinsrb %Vdq Eb Ib" : UNKNOWN;
+    case 0x21:
+      return Osz(x->op.rde) ? "insertps %Vdq Wdq Ib" : UNKNOWN;
     case 0x22:
       if (Osz(x->op.rde)) {
         return Rexw(x->op.rde) ? "pinsrq %Vdq Eq Ib"
@@ -1379,6 +1388,12 @@ const char *DisSpecMap3(struct XedDecodedInst *x, char *p) {
       } else {
         return UNKNOWN;
       }
+    case 0x40:
+      return Osz(x->op.rde) ? "dpps %Vps Wps Ib" : UNKNOWN;
+    case 0x41:
+      return Osz(x->op.rde) ? "dppd %Vpd Wpd Ib" : UNKNOWN;
+    case 0x42:
+      return Osz(x->op.rde) ? "mpsadbw %Vdq Wdq Ib" : UNKNOWN;
     RCASE(0xF0, "rorx %Gdqp Edqp Ib");
     case 0x44:  // pclmulqdq
       if (Osz(x->op.rde)) {
@@ -1404,6 +1419,14 @@ const char *DisSpecMap3(struct XedDecodedInst *x, char *p) {
       return "blendvpd %Vpd Wpd Ib";
     case 0x4C:
       return "pblendvb %Vdq Wdq Ib";
+    case 0x60:
+      return Osz(x->op.rde) ? "pcmpestrm %Vdq Wdq Ib" : UNKNOWN;
+    case 0x61:
+      return Osz(x->op.rde) ? "pcmpestri %Vdq Wdq Ib" : UNKNOWN;
+    case 0x62:
+      return Osz(x->op.rde) ? "pcmpistrm %Vdq Wdq Ib" : UNKNOWN;
+    case 0x63:
+      return Osz(x->op.rde) ? "pcmpistri %Vdq Wdq Ib" : UNKNOWN;
     default:
       return UNKNOWN;
   }

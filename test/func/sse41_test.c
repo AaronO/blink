@@ -261,6 +261,189 @@ static int TestPextr(void) {
          gotmemq == 0x0706050403020100;
 }
 
+static int TestMinPack(void) {
+  uint16_t gotmin[8], gotpack[8];
+  const uint16_t minx[8] = {0, 1, 65535, 40000, 500, 60000, 32768, 42};
+  const uint16_t miny[8] = {1, 0, 65534, 50000, 400, 65535, 32767, 42};
+  const uint16_t wantmin[8] = {0, 0, 65534, 40000, 400, 60000, 32767, 42};
+  const int32_t packx[4] = {-1, 0, 65535, 65536};
+  const int32_t packy[4] = {INT32_MIN, 1, 70000, INT32_MAX};
+  const uint16_t wantpack[8] = {0, 0, 65535, 65535, 0, 1, 65535, 65535};
+  asm volatile("movdqu\t%1,%%xmm1\n\t"
+               "movdqu\t%2,%%xmm2\n\t"
+               "pminuw\t%%xmm2,%%xmm1\n\t"
+               "movdqu\t%%xmm1,%0"
+               : "=m"(gotmin)
+               : "m"(minx), "m"(miny)
+               : "xmm1", "xmm2", "memory");
+  asm volatile("movdqu\t%1,%%xmm1\n\t"
+               "movdqu\t%2,%%xmm2\n\t"
+               "packusdw\t%%xmm2,%%xmm1\n\t"
+               "movdqu\t%%xmm1,%0"
+               : "=m"(gotpack)
+               : "m"(packx), "m"(packy)
+               : "xmm1", "xmm2", "memory");
+  return Eq(gotmin, wantmin, sizeof(gotmin)) &&
+         Eq(gotpack, wantpack, sizeof(gotpack));
+}
+
+static int TestIntegerMinMaxMul(void) {
+  unsigned i;
+  int8_t gotminsb[16], gotmaxsb[16], wantminsb[16], wantmaxsb[16];
+  int32_t gotminsd[4], gotmaxsd[4], wantsdmin[4], wantsdmax[4];
+  uint32_t gotminud[4], gotmaxud[4], wantudmin[4], wantudmax[4];
+  uint16_t gotmaxuw[8], wantmaxuw[8], gothmin[8];
+  int64_t gotmuldq[2];
+  const int8_t sbx[16] = {-128, -7, -1, 0, 1, 6, 126, 127,
+                          100, -100, 42, -42, 9, -9, 64, -64};
+  const int8_t sby[16] = {127, -8, 0, -1, 2, 5, 127, -128,
+                          99, -99, -42, 42, -9, 9, -64, 64};
+  const int32_t sdx[4] = {INT32_MIN, -1, 0, INT32_MAX};
+  const int32_t sdy[4] = {INT32_MAX, INT32_MIN, 1, -1};
+  const uint32_t udx[4] = {0, 1, UINT32_MAX, 0x80000000u};
+  const uint32_t udy[4] = {1, 0, 0x80000000u, UINT32_MAX};
+  const uint16_t uwx[8] = {0, 1, 65535, 40000, 9, 60000, 32768, 42};
+  const uint16_t uwy[8] = {1, 0, 65534, 50000, 10, 65535, 32767, 42};
+  const int32_t mulx[4] = {INT32_MIN, 111, -3, 222};
+  const int32_t muly[4] = {-1, 333, 7, 444};
+  const int64_t wantmuldq[2] = {2147483648ll, -21};
+  const uint16_t hmin[8] = {9, 3, 3, 8, 0, 0, 7, 6};
+  const uint16_t wanthmin[8] = {0, 4, 0, 0, 0, 0, 0, 0};
+  for (i = 0; i < 16; ++i) {
+    wantminsb[i] = sbx[i] < sby[i] ? sbx[i] : sby[i];
+    wantmaxsb[i] = sbx[i] > sby[i] ? sbx[i] : sby[i];
+  }
+  for (i = 0; i < 4; ++i) {
+    wantsdmin[i] = sdx[i] < sdy[i] ? sdx[i] : sdy[i];
+    wantsdmax[i] = sdx[i] > sdy[i] ? sdx[i] : sdy[i];
+    wantudmin[i] = udx[i] < udy[i] ? udx[i] : udy[i];
+    wantudmax[i] = udx[i] > udy[i] ? udx[i] : udy[i];
+  }
+  for (i = 0; i < 8; ++i) {
+    wantmaxuw[i] = uwx[i] > uwy[i] ? uwx[i] : uwy[i];
+  }
+#define TEST_BINARY(OP, GOT, X, Y)                          \
+  asm volatile("movdqu\t%1,%%xmm1\n\t"                    \
+               "movdqu\t%2,%%xmm2\n\t"                    \
+               OP "\t%%xmm2,%%xmm1\n\t"                    \
+               "movdqu\t%%xmm1,%0"                         \
+               : "=m"(GOT)                                  \
+               : "m"(X), "m"(Y)                            \
+               : "xmm1", "xmm2", "memory")
+  TEST_BINARY("pminsb", gotminsb, sbx, sby);
+  TEST_BINARY("pmaxsb", gotmaxsb, sbx, sby);
+  TEST_BINARY("pminsd", gotminsd, sdx, sdy);
+  TEST_BINARY("pmaxsd", gotmaxsd, sdx, sdy);
+  TEST_BINARY("pminud", gotminud, udx, udy);
+  TEST_BINARY("pmaxud", gotmaxud, udx, udy);
+  TEST_BINARY("pmaxuw", gotmaxuw, uwx, uwy);
+  TEST_BINARY("pmuldq", gotmuldq, mulx, muly);
+#undef TEST_BINARY
+  asm volatile("phminposuw\t%1,%%xmm1\n\t"
+               "movdqu\t%%xmm1,%0"
+               : "=m"(gothmin)
+               : "m"(hmin)
+               : "xmm1", "memory");
+  return Eq(gotminsb, wantminsb, sizeof(gotminsb)) &&
+         Eq(gotmaxsb, wantmaxsb, sizeof(gotmaxsb)) &&
+         Eq(gotminsd, wantsdmin, sizeof(gotminsd)) &&
+         Eq(gotmaxsd, wantsdmax, sizeof(gotmaxsd)) &&
+         Eq(gotminud, wantudmin, sizeof(gotminud)) &&
+         Eq(gotmaxud, wantudmax, sizeof(gotmaxud)) &&
+         Eq(gotmaxuw, wantmaxuw, sizeof(gotmaxuw)) &&
+         Eq(gotmuldq, wantmuldq, sizeof(gotmuldq)) &&
+         Eq(gothmin, wanthmin, sizeof(gothmin));
+}
+
+static int TestInsertExtractps(void) {
+  uint32_t got[4], extracted;
+  const uint32_t dst[4] = {1, 2, 3, 4};
+  const uint32_t src[4] = {10, 20, 30, 40};
+  const uint32_t want[4] = {0, 30, 3, 0};
+  asm volatile("movdqu\t%2,%%xmm1\n\t"
+               "movdqu\t%3,%%xmm2\n\t"
+               "insertps\t$0x99,%%xmm2,%%xmm1\n\t"
+               "extractps\t$1,%%xmm1,%%eax\n\t"
+               "mov\t%%eax,%1\n\t"
+               "movdqu\t%%xmm1,%0"
+               : "=m"(got), "=m"(extracted)
+               : "m"(dst), "m"(src)
+               : "eax", "xmm1", "xmm2", "memory");
+  return Eq(got, want, sizeof(got)) && extracted == 30;
+}
+
+static int TestVexIntegerLanes(void) {
+  uint16_t gotpack128[8], gotpack256[16];
+  int64_t gotmul128[2], gotmul256[4];
+  uint16_t gothmin[16];
+  uint32_t gotinsert[8];
+  const int32_t packx[8] = {-1, 1, 65535, 65536,
+                            2, 70000, -3, 40000};
+  const int32_t packy[8] = {3, -4, 4, 80000,
+                            5, 60000, 6, INT32_MAX};
+  const uint16_t wantpack128[8] = {0, 1, 65535, 65535,
+                                   3, 0, 4, 65535};
+  const uint16_t wantpack256[16] = {
+      0, 1, 65535, 65535, 3, 0, 4, 65535,
+      2, 65535, 0, 40000, 5, 60000, 6, 65535,
+  };
+  const int32_t mulx[8] = {INT32_MIN, 111, -3, 222,
+                           5, 333, -7, 444};
+  const int32_t muly[8] = {-1, 555, 7, 666,
+                           -9, 777, 11, 888};
+  const int64_t wantmul128[2] = {2147483648ll, -21};
+  const int64_t wantmul256[4] = {2147483648ll, -21, -45, -77};
+  const uint16_t hmin[8] = {9, 3, 3, 8, 0, 0, 7, 6};
+  const uint16_t wanthmin[16] = {0, 4};
+  const uint32_t insertdst[4] = {1, 2, 3, 4};
+  const uint32_t insertsrc[4] = {10, 20, 30, 40};
+  const uint32_t wantinsert[8] = {0, 30, 3, 0};
+  const uint8_t ones[32] = {
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  };
+  asm volatile("vmovdqu\t%4,%%xmm1\n\t"
+               "vmovdqu\t%5,%%xmm2\n\t"
+               "vpackusdw\t%%xmm2,%%xmm1,%%xmm3\n\t"
+               "vmovdqu\t%%xmm3,%0\n\t"
+               "vmovdqu\t%4,%%ymm1\n\t"
+               "vmovdqu\t%5,%%ymm2\n\t"
+               "vpackusdw\t%%ymm2,%%ymm1,%%ymm3\n\t"
+               "vmovdqu\t%%ymm3,%1\n\t"
+               "vmovdqu\t%6,%%xmm1\n\t"
+               "vmovdqu\t%7,%%xmm2\n\t"
+               "vpmuldq\t%%xmm2,%%xmm1,%%xmm3\n\t"
+               "vmovdqu\t%%xmm3,%2\n\t"
+               "vmovdqu\t%6,%%ymm1\n\t"
+               "vmovdqu\t%7,%%ymm2\n\t"
+               "vpmuldq\t%%ymm2,%%ymm1,%%ymm3\n\t"
+               "vmovdqu\t%%ymm3,%3"
+               : "=m"(gotpack128), "=m"(gotpack256),
+                 "=m"(gotmul128), "=m"(gotmul256)
+               : "m"(packx), "m"(packy), "m"(mulx), "m"(muly)
+               : "xmm1", "xmm2", "xmm3", "memory");
+  asm volatile("vmovdqu\t%2,%%ymm3\n\t"
+               "movdqu\t%3,%%xmm1\n\t"
+               "vphminposuw\t%%xmm1,%%xmm3\n\t"
+               "vmovdqu\t%%ymm3,%0\n\t"
+               "vmovdqu\t%2,%%ymm3\n\t"
+               "movdqu\t%4,%%xmm1\n\t"
+               "movdqu\t%5,%%xmm2\n\t"
+               "vinsertps\t$0x99,%%xmm2,%%xmm1,%%xmm3\n\t"
+               "vmovdqu\t%%ymm3,%1"
+               : "=m"(gothmin), "=m"(gotinsert)
+               : "m"(ones), "m"(hmin), "m"(insertdst), "m"(insertsrc)
+               : "xmm1", "xmm2", "xmm3", "memory");
+  return Eq(gotpack128, wantpack128, sizeof(gotpack128)) &&
+         Eq(gotpack256, wantpack256, sizeof(gotpack256)) &&
+         Eq(gotmul128, wantmul128, sizeof(gotmul128)) &&
+         Eq(gotmul256, wantmul256, sizeof(gotmul256)) &&
+         Eq(gothmin, wanthmin, sizeof(gothmin)) &&
+         Eq(gotinsert, wantinsert, sizeof(gotinsert));
+}
+
 int main(int argc, char *argv[]) {
   if (!IsBlink()) return 0;
   if (!TestPinsr()) return 1;
@@ -268,5 +451,9 @@ int main(int argc, char *argv[]) {
   if (!TestBlend()) return 3;
   if (!TestPmovzx()) return 4;
   if (!TestPextr()) return 5;
+  if (!TestMinPack()) return 6;
+  if (!TestIntegerMinMaxMul()) return 7;
+  if (!TestInsertExtractps()) return 8;
+  if (!TestVexIntegerLanes()) return 9;
   return 0;
 }

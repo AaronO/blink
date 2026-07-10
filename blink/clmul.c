@@ -16,11 +16,15 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include <string.h>
+
 #include "blink/bitscan.h"
 #include "blink/endian.h"
 #include "blink/machine.h"
 #include "blink/modrm.h"
 #include "blink/rde.h"
+
+#define RDE_VEX (1ull << 59)
 
 struct clmul {
   u64 x, y;
@@ -39,14 +43,23 @@ static struct clmul clmul(u64 a, u64 b) {
 }
 
 void OpSsePclmulqdq(P) {
+  const u8 *a;
+  u8 *dst;
   struct clmul res;
-  if (Osz(rde)) {
-    res = clmul(
-        Get64(XmmRexrReg(m, rde) + ((uimm0 & 0x01) << 3)),
-        Read64(GetModrmRegisterXmmPointerRead16(A) + ((uimm0 & 0x10) >> 1)));
-    Put64(XmmRexrReg(m, rde) + 0, res.x);
-    Put64(XmmRexrReg(m, rde) + 8, res.y);
-  } else {
+  if (!Osz(rde) || ((rde & RDE_VEX) && Ymm(rde))) {
     OpUdImpl(m);
+    return;
   }
+  if (rde & RDE_VEX) {
+    a = m->xmm[Vreg(rde)];
+  } else {
+    a = XmmRexrReg(m, rde);
+  }
+  res = clmul(Get64(a + ((uimm0 & 0x01) << 3)),
+              Read64(GetModrmRegisterXmmPointerRead16(A) +
+                     ((uimm0 & 0x10) >> 1)));
+  dst = XmmRexrReg(m, rde);
+  Put64(dst + 0, res.x);
+  Put64(dst + 8, res.y);
+  if (rde & RDE_VEX) memset(m->ymmh[RexrReg(rde)], 0, 16);
 }

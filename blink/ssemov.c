@@ -237,6 +237,10 @@ static void MovntpdMpdVpd(P) {
 }
 
 void OpMovntdqaVdqMdq(P) {
+  if (!Osz(rde) || IsModrmRegister(rde) ||
+      ((rde & RDE_VEX) && Vreg(rde))) {
+    OpUdImpl(m);
+  }
   MovdqaVdqWdq(A);
 }
 
@@ -766,6 +770,9 @@ void OpAvxPmovsx(P) {
   u8 src[16], dst[32];
   unsigned i, n, elems;
   bool sign;
+  if (!Osz(rde) || ((rde & RDE_VEX) && Vreg(rde))) {
+    OpUdImpl(m);
+  }
   sign = !(Mopcode(rde) & 0x10);
   n = Ymm(rde) ? 32 : 16;
   elems = 0;
@@ -825,7 +832,11 @@ void OpAvxPmovsx(P) {
       OpUdImpl(m);
       return;
   }
-  PutAvxReg(m, RexrReg(rde), Ymm(rde), dst);
+  if (rde & RDE_VEX) {
+    PutAvxReg(m, RexrReg(rde), Ymm(rde), dst);
+  } else {
+    memcpy(XmmRexrReg(m, rde), dst, 16);
+  }
 }
 
 void OpAvxMaskMov(P) {
@@ -895,6 +906,19 @@ void OpAvxBroadcast(P) {
         memcpy(v, ComputeReserveAddressRead4(A), 4);
       }
       break;
+    case 0x219:
+      if (!(rde & RDE_VEX) || !Osz(rde) || !Ymm(rde) || Vreg(rde) ||
+          Rexw(rde)) {
+        OpUdImpl(m);
+        return;
+      }
+      z = 8;
+      if (IsModrmRegister(rde)) {
+        memcpy(v, m->xmm[RexbRm(rde)], 8);
+      } else {
+        memcpy(v, ComputeReserveAddressRead8(A), 8);
+      }
+      break;
     case 0x259:
       z = 8;
       if (IsModrmRegister(rde)) {
@@ -925,6 +949,10 @@ void OpAvxBroadcast(P) {
 void OpAvxInsertExtract128(P) {
   u8 x[32], y[16];
   unsigned lane;
+  if (!(rde & RDE_VEX) || !Osz(rde) || !Ymm(rde) || Rexw(rde)) {
+    OpUdImpl(m);
+    return;
+  }
   lane = (uimm0 & 1) * 16;
   switch (Mopcode(rde)) {
     case 0x318:
@@ -940,6 +968,10 @@ void OpAvxInsertExtract128(P) {
       break;
     case 0x319:
     case 0x339:
+      if (Vreg(rde)) {
+        OpUdImpl(m);
+        return;
+      }
       GetAvxReg(m, RexrReg(rde), true, x);
       if (IsModrmRegister(rde)) {
         memcpy(m->xmm[RexbRm(rde)], x + lane, 16);

@@ -505,6 +505,20 @@ static bool IsPure(u64 rde) {
     case 0x209:  // OpSsePsignw
     case 0x20A:  // OpSsePsignd
     case 0x20B:  // OpSsePmulhrsw
+    case 0x20D:  // OpAvxPermilpd
+    case 0x20E:  // OpAvxTestpsd
+    case 0x20F:  // OpAvxTestpsd
+    case 0x22B:  // OpSsePackusdw
+    case 0x228:  // OpSsePmuldq
+    case 0x238:  // OpSsePminsb
+    case 0x239:  // OpSsePminsd
+    case 0x23A:  // OpSsePminuw
+    case 0x23B:  // OpSsePminud
+    case 0x23C:  // OpSsePmaxsb
+    case 0x23D:  // OpSsePmaxsd
+    case 0x23E:  // OpSsePmaxuw
+    case 0x23F:  // OpSsePmaxud
+    case 0x241:  // OpSsePhminposuw
     case 0x210:  // OpBlendv
     case 0x214:  // OpBlendv
     case 0x215:  // OpBlendv
@@ -512,8 +526,12 @@ static bool IsPure(u64 rde) {
     case 0x309:  // OpRoundpsd
     case 0x30A:  // OpRoundpsd
     case 0x30B:  // OpRoundpsd
+    case 0x305:  // OpAvxPermilpd
     case 0x320:  // OpPinsrbVdqEbIb
     case 0x322:  // OpPinsrdqVdqEdqIb
+    case 0x340:  // OpDppsd
+    case 0x341:  // OpDppsd
+    case 0x342:  // OpMpsadbw
     case 0x2F6:  // adcx, adox, mulx
     case 0x344:  // pclmulqdq
       return IsModrmRegister(rde);

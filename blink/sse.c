@@ -242,11 +242,88 @@ static void MmxPminsw(u8 x[8], const u8 y[8]) {
   }
 }
 
+static void MmxPminuw(u8 x[8], const u8 y[8]) {
+  unsigned i;
+  for (i = 0; i < 4; ++i) {
+    Put16(x + i * 2, MIN(Get16(x + i * 2), Get16(y + i * 2)));
+  }
+}
+
+static void MmxPminsb(u8 x[8], const u8 y[8]) {
+  unsigned i;
+  for (i = 0; i < 8; ++i) {
+    x[i] = MIN((i8)x[i], (i8)y[i]);
+  }
+}
+
+static void MmxPminsd(u8 x[8], const u8 y[8]) {
+  unsigned i;
+  for (i = 0; i < 2; ++i) {
+    Put32(x + i * 4, MIN((i32)Get32(x + i * 4), (i32)Get32(y + i * 4)));
+  }
+}
+
+static void MmxPminud(u8 x[8], const u8 y[8]) {
+  unsigned i;
+  for (i = 0; i < 2; ++i) {
+    Put32(x + i * 4, MIN(Get32(x + i * 4), Get32(y + i * 4)));
+  }
+}
+
 static void MmxPmaxsw(u8 x[8], const u8 y[8]) {
   unsigned i;
   for (i = 0; i < 4; ++i) {
     Put16(x + i * 2, MAX((i16)Get16(x + i * 2), (i16)Get16(y + i * 2)));
   }
+}
+
+static void MmxPmaxsb(u8 x[8], const u8 y[8]) {
+  unsigned i;
+  for (i = 0; i < 8; ++i) {
+    x[i] = MAX((i8)x[i], (i8)y[i]);
+  }
+}
+
+static void MmxPmaxsd(u8 x[8], const u8 y[8]) {
+  unsigned i;
+  for (i = 0; i < 2; ++i) {
+    Put32(x + i * 4, MAX((i32)Get32(x + i * 4), (i32)Get32(y + i * 4)));
+  }
+}
+
+static void MmxPmaxuw(u8 x[8], const u8 y[8]) {
+  unsigned i;
+  for (i = 0; i < 4; ++i) {
+    Put16(x + i * 2, MAX(Get16(x + i * 2), Get16(y + i * 2)));
+  }
+}
+
+static void MmxPmaxud(u8 x[8], const u8 y[8]) {
+  unsigned i;
+  for (i = 0; i < 2; ++i) {
+    Put32(x + i * 4, MAX(Get32(x + i * 4), Get32(y + i * 4)));
+  }
+}
+
+static void MmxPmuldq(u8 x[8], const u8 y[8]) {
+  Put64(x, (i64)(i32)Get32(x) * (i64)(i32)Get32(y));
+}
+
+static void MmxPhminposuw(u8 x[8], const u8 y[8]) {
+  unsigned i, index;
+  u16 value, candidate;
+  value = Get16(y);
+  index = 0;
+  for (i = 1; i < 4; ++i) {
+    candidate = Get16(y + i * 2);
+    if (candidate < value) {
+      value = candidate;
+      index = i;
+    }
+  }
+  memset(x, 0, 8);
+  Put16(x + 0, value);
+  Put16(x + 2, index);
 }
 
 static void MmxPackuswb(u8 x[8], const u8 y[8]) {
@@ -281,6 +358,18 @@ static void MmxPackssdw(u8 x[8], const u8 y[8]) {
   }
   for (i = 0; i < 2; ++i) {
     Put16(t + i * 2 + 4, MAX(-32768, MIN(32767, (i32)Get32(y + i * 4))));
+  }
+  memcpy(x, t, 8);
+}
+
+static void MmxPackusdw(u8 x[8], const u8 y[8]) {
+  u8 t[8];
+  unsigned i;
+  for (i = 0; i < 2; ++i) {
+    Put16(t + i * 2 + 0, MIN(65535, MAX(0, (i32)Get32(x + i * 4))));
+  }
+  for (i = 0; i < 2; ++i) {
+    Put16(t + i * 2 + 4, MIN(65535, MAX(0, (i32)Get32(y + i * 4))));
   }
   memcpy(x, t, 8);
 }
@@ -719,6 +808,24 @@ static void SsePackssdw(u8 x[16], const u8 y[16]) {
   }
   for (i = 0; i < 4; ++i) {
     Put16(t + i * 2 + 8, MAX(-32768, MIN(32767, (i32)Get32(y + i * 4))));
+  }
+  memcpy(x, t, 16);
+#endif
+}
+
+static void SsePackusdw(u8 x[16], const u8 y[16]) {
+#if X86_INTRINSICS
+  asm("packusdw\t%1,%0"
+      : "+x"(*(char_xmma_t *)x)
+      : "xm"(*(const char_xmma_t *)y));
+#else
+  unsigned i;
+  u8 t[16];
+  for (i = 0; i < 4; ++i) {
+    Put16(t + i * 2 + 0, MIN(65535, MAX(0, (i32)Get32(x + i * 4))));
+  }
+  for (i = 0; i < 4; ++i) {
+    Put16(t + i * 2 + 8, MIN(65535, MAX(0, (i32)Get32(y + i * 4))));
   }
   memcpy(x, t, 16);
 #endif
@@ -1164,6 +1271,32 @@ static void SsePminsw(u8 x[16], const u8 y[16]) {
 #endif
 }
 
+static void SsePminuw(u8 x[16], const u8 y[16]) {
+#if X86_INTRINSICS
+  asm("pminuw\t%1,%0"
+      : "+x"(*(char_xmma_t *)x)
+      : "xm"(*(const char_xmma_t *)y));
+#else
+  MmxPminuw(x + 0, y + 0);
+  MmxPminuw(x + 8, y + 8);
+#endif
+}
+
+static void SsePminsb(u8 x[16], const u8 y[16]) {
+  MmxPminsb(x + 0, y + 0);
+  MmxPminsb(x + 8, y + 8);
+}
+
+static void SsePminsd(u8 x[16], const u8 y[16]) {
+  MmxPminsd(x + 0, y + 0);
+  MmxPminsd(x + 8, y + 8);
+}
+
+static void SsePminud(u8 x[16], const u8 y[16]) {
+  MmxPminud(x + 0, y + 0);
+  MmxPminud(x + 8, y + 8);
+}
+
 static void SsePmaxsw(u8 x[16], const u8 y[16]) {
 #if X86_INTRINSICS
   asm("pmaxsw\t%1,%0"
@@ -1173,6 +1306,50 @@ static void SsePmaxsw(u8 x[16], const u8 y[16]) {
   MmxPmaxsw(x + 0, y + 0);
   MmxPmaxsw(x + 8, y + 8);
 #endif
+}
+
+static void SsePmaxsb(u8 x[16], const u8 y[16]) {
+  MmxPmaxsb(x + 0, y + 0);
+  MmxPmaxsb(x + 8, y + 8);
+}
+
+static void SsePmaxsd(u8 x[16], const u8 y[16]) {
+  MmxPmaxsd(x + 0, y + 0);
+  MmxPmaxsd(x + 8, y + 8);
+}
+
+static void SsePmaxuw(u8 x[16], const u8 y[16]) {
+  MmxPmaxuw(x + 0, y + 0);
+  MmxPmaxuw(x + 8, y + 8);
+}
+
+static void SsePmaxud(u8 x[16], const u8 y[16]) {
+  MmxPmaxud(x + 0, y + 0);
+  MmxPmaxud(x + 8, y + 8);
+}
+
+static void SsePmuldq(u8 x[16], const u8 y[16]) {
+  u8 z[16];
+  Put64(z + 0, (i64)(i32)Get32(x + 0) * (i64)(i32)Get32(y + 0));
+  Put64(z + 8, (i64)(i32)Get32(x + 8) * (i64)(i32)Get32(y + 8));
+  memcpy(x, z, 16);
+}
+
+static void SsePhminposuw(u8 x[16], const u8 y[16]) {
+  unsigned i, index;
+  u16 value, candidate;
+  value = Get16(y);
+  index = 0;
+  for (i = 1; i < 8; ++i) {
+    candidate = Get16(y + i * 2);
+    if (candidate < value) {
+      value = candidate;
+      index = i;
+    }
+  }
+  memset(x, 0, 16);
+  Put16(x + 0, value);
+  Put16(x + 2, index);
 }
 
 static void SsePsignb(u8 x[16], const u8 y[16]) {
@@ -1463,6 +1640,7 @@ static void NoMmxK(u8 x[8], unsigned k) {
 #define MmxPabsw      NoMmx
 #define MmxPackssdw   NoMmx
 #define MmxPacksswb   NoMmx
+#define MmxPackusdw   NoMmx
 #define MmxPackuswb   NoMmx
 #define MmxPaddd      NoMmx
 #define MmxPaddq      NoMmx
@@ -1473,14 +1651,24 @@ static void NoMmxK(u8 x[8], unsigned k) {
 #define MmxPcmpgtd    NoMmx
 #define MmxPhaddd     NoMmx
 #define MmxPhaddw     NoMmx
+#define MmxPhminposuw NoMmx
 #define MmxPhsubd     NoMmx
 #define MmxPhsubw     NoMmx
 #define MmxPmaddubsw  NoMmx
 #define MmxPmaddwd    NoMmx
+#define MmxPmaxsb     NoMmx
+#define MmxPmaxsd     NoMmx
 #define MmxPmaxsw     NoMmx
+#define MmxPmaxud     NoMmx
+#define MmxPmaxuw     NoMmx
+#define MmxPminsb     NoMmx
+#define MmxPminsd     NoMmx
 #define MmxPminsw     NoMmx
+#define MmxPminud     NoMmx
+#define MmxPminuw     NoMmx
 #define MmxPmulhrsw   NoMmx
 #define MmxPmulhuw    NoMmx
+#define MmxPmuldq     NoMmx
 #define MmxPmulld     NoMmx
 #define MmxPmuludq    NoMmx
 #define MmxPsadbw     NoMmx
@@ -1706,6 +1894,9 @@ void OpSsePtest(P) {
   u8 x[32], y[32];
   unsigned i, n;
   bool zf, cf;
+  if (!Osz(rde) || ((rde & RDE_VEX) && Vreg(rde))) {
+    OpUdImpl(m);
+  }
   n = Ymm(rde) ? 32 : 16;
   GetAvxReg(m, RexrReg(rde), Ymm(rde), x);
   GetAvxRm(A, y);
@@ -1719,6 +1910,195 @@ void OpSsePtest(P) {
   m->flags = SetFlag(m->flags, FLAGS_ZF, zf);
   m->flags = SetFlag(m->flags, FLAGS_SF, false);
   m->flags = SetFlag(m->flags, FLAGS_OF, false);
+  m->flags = SetFlag(m->flags, FLAGS_AF, false);
+  m->flags = SetFlag(m->flags, FLAGS_PF, false);
+}
+
+static unsigned PcmpExplicitLength(const u8 reg[8], bool qword,
+                                   unsigned limit) {
+  i64 value;
+  value = qword ? (i64)Get64(reg) : (i32)Get32(reg);
+  if (value <= -(i64)limit || value >= (i64)limit) return limit;
+  return value < 0 ? -value : value;
+}
+
+static unsigned PcmpImplicitLength(const u8 x[16], bool words,
+                                   unsigned limit) {
+  unsigned i;
+  for (i = 0; i < limit; ++i) {
+    if (words ? !Get16(x + i * 2) : !x[i]) return i;
+  }
+  return limit;
+}
+
+static i32 PcmpElement(const u8 x[16], unsigned i, bool words,
+                       bool is_signed) {
+  if (words) {
+    u16 value = Get16(x + i * 2);
+    return is_signed ? (i16)value : value;
+  } else {
+    return is_signed ? (i8)x[i] : x[i];
+  }
+}
+
+static bool PcmpOverride(unsigned mode, bool valid_a, bool valid_b,
+                         bool comparison) {
+  switch (mode) {
+    case 0:  // equal any
+    case 1:  // ranges
+      return valid_a && valid_b && comparison;
+    case 2:  // equal each
+      return valid_a == valid_b && (!valid_a || comparison);
+    case 3:  // equal ordered
+      return !valid_a || (valid_b && comparison);
+    default:
+      __builtin_unreachable();
+  }
+}
+
+static unsigned PcmpAggregate(const u8 a[16], const u8 b[16], unsigned len_a,
+                              unsigned len_b, unsigned imm, unsigned limit) {
+  bool words, is_signed, valid_a, valid_b, comparison;
+  unsigned i, j, k, mode, intres1, intres2, valid_b_mask;
+  words = imm & 1;
+  is_signed = imm & 2;
+  mode = imm >> 2 & 3;
+  intres1 = 0;
+  switch (mode) {
+    case 0:  // equal any
+      for (j = 0; j < limit; ++j) {
+        valid_b = j < len_b;
+        for (i = 0; i < limit; ++i) {
+          valid_a = i < len_a;
+          comparison = PcmpElement(a, i, words, is_signed) ==
+                       PcmpElement(b, j, words, is_signed);
+          if (PcmpOverride(mode, valid_a, valid_b, comparison)) {
+            intres1 |= 1u << j;
+            break;
+          }
+        }
+      }
+      break;
+    case 1:  // ranges
+      for (j = 0; j < limit; ++j) {
+        valid_b = j < len_b;
+        for (i = 0; i < limit; i += 2) {
+          i32 value = PcmpElement(b, j, words, is_signed);
+          bool lower = PcmpOverride(
+              mode, i < len_a, valid_b,
+              value >= PcmpElement(a, i, words, is_signed));
+          bool upper = PcmpOverride(
+              mode, i + 1 < len_a, valid_b,
+              value <= PcmpElement(a, i + 1, words, is_signed));
+          if (lower && upper) {
+            intres1 |= 1u << j;
+            break;
+          }
+        }
+      }
+      break;
+    case 2:  // equal each
+      for (i = 0; i < limit; ++i) {
+        valid_a = i < len_a;
+        valid_b = i < len_b;
+        comparison = PcmpElement(a, i, words, is_signed) ==
+                     PcmpElement(b, i, words, is_signed);
+        if (PcmpOverride(mode, valid_a, valid_b, comparison)) {
+          intres1 |= 1u << i;
+        }
+      }
+      break;
+    case 3:  // equal ordered
+      for (j = 0; j < limit; ++j) {
+        bool match = true;
+        for (i = 0, k = j; k < limit; ++i, ++k) {
+          valid_a = i < len_a;
+          valid_b = k < len_b;
+          comparison = PcmpElement(a, i, words, is_signed) ==
+                       PcmpElement(b, k, words, is_signed);
+          if (!PcmpOverride(mode, valid_a, valid_b, comparison)) {
+            match = false;
+            break;
+          }
+        }
+        if (match) intres1 |= 1u << j;
+      }
+      break;
+    default:
+      __builtin_unreachable();
+  }
+  intres2 = intres1;
+  if (imm & 0x10) {
+    if (imm & 0x20) {
+      valid_b_mask = len_b == limit ? (1u << limit) - 1 : (1u << len_b) - 1;
+      intres2 ^= valid_b_mask;
+    } else {
+      intres2 ^= (1u << limit) - 1;
+    }
+  }
+  return intres2 & ((1u << limit) - 1);
+}
+
+void OpPcmpxstrx(P) {
+  bool explicit_length, mask_result, words;
+  unsigned i, index, len_a, len_b, limit, intres2;
+  u8 a[16], b[16];
+  if (!Osz(rde) || Ymm(rde) || ((rde & RDE_VEX) && Vreg(rde))) {
+    OpUdImpl(m);
+  }
+  words = uimm0 & 1;
+  limit = words ? 8 : 16;
+  explicit_length = Mopcode(rde) < 0x362;
+  mask_result = !(Mopcode(rde) & 1);
+  memcpy(a, XmmRexrReg(m, rde), 16);
+  memcpy(b, GetModrmRegisterXmmPointerRead16(A), 16);
+  if (explicit_length) {
+    len_a = PcmpExplicitLength(m->ax, Rexw(rde), limit);
+    len_b = PcmpExplicitLength(m->dx, Rexw(rde), limit);
+  } else {
+    len_a = PcmpImplicitLength(a, words, limit);
+    len_b = PcmpImplicitLength(b, words, limit);
+  }
+  intres2 = PcmpAggregate(a, b, len_a, len_b, uimm0, limit);
+  if (mask_result) {
+    memset(m->xmm[0], 0, 16);
+    if (uimm0 & 0x40) {
+      for (i = 0; i < limit; ++i) {
+        if (words) {
+          Put16(m->xmm[0] + i * 2, -(!!(intres2 & (1u << i))));
+        } else {
+          m->xmm[0][i] = -(!!(intres2 & (1u << i)));
+        }
+      }
+    } else {
+      Put16(m->xmm[0], intres2);
+    }
+    if (rde & RDE_VEX) memset(m->ymmh[0], 0, 16);
+  } else {
+    index = limit;
+    if (intres2) {
+      if (uimm0 & 0x40) {
+        for (i = limit; i--;) {
+          if (intres2 & (1u << i)) {
+            index = i;
+            break;
+          }
+        }
+      } else {
+        for (i = 0; i < limit; ++i) {
+          if (intres2 & (1u << i)) {
+            index = i;
+            break;
+          }
+        }
+      }
+    }
+    Put64(m->cx, (u32)index);
+  }
+  m->flags = SetFlag(m->flags, FLAGS_CF, intres2 != 0);
+  m->flags = SetFlag(m->flags, FLAGS_ZF, len_b < limit);
+  m->flags = SetFlag(m->flags, FLAGS_SF, len_a < limit);
+  m->flags = SetFlag(m->flags, FLAGS_OF, intres2 & 1);
   m->flags = SetFlag(m->flags, FLAGS_AF, false);
   m->flags = SetFlag(m->flags, FLAGS_PF, false);
 }
@@ -1788,6 +2168,12 @@ void OpAvxVarShift(P) {
   PutAvxReg(m, RexrReg(rde), Ymm(rde), z);
 }
 
+static void OpSse4(P, void MmxKernel(u8[8], const u8[8]),
+                   void SseKernel(u8[16], const u8[16])) {
+  if (!Osz(rde)) OpUdImpl(m);
+  OpSse(A, MmxKernel, SseKernel);
+}
+
 void OpAvxBlendd(P) {
   u8 x[32], y[32], z[32];
   unsigned i, n, mask;
@@ -1821,7 +2207,14 @@ void OpSsePunpcklwd(P) { OpSse(A, MmxPunpcklwd, SsePunpcklwd); }
 void OpSsePunpckldq(P) { OpSse(A, MmxPunpckldq, SsePunpckldq); }
 void OpSsePacksswb(P) { OpSse(A, MmxPacksswb, SsePacksswb); }
 void OpSsePcmpgtd(P) { OpSse(A, MmxPcmpgtd, SsePcmpgtd); }
-void OpSsePcmpgtq(P) { OpSse(A, MmxPcmpgtq, SsePcmpgtq); }
+void OpSsePcmpgtq(P) { OpSse4(A, MmxPcmpgtq, SsePcmpgtq); }
+void OpSsePhminposuw(P) {
+  if (!Osz(rde) || Ymm(rde) || ((rde & RDE_VEX) && Vreg(rde))) {
+    OpUdImpl(m);
+  }
+  OpSse(A, MmxPhminposuw, SsePhminposuw);
+}
+void OpSsePackusdw(P) { OpSse4(A, MmxPackusdw, SsePackusdw); }
 void OpSsePackuswb(P) { OpSse(A, MmxPackuswb, SsePackuswb); }
 void OpSsePunpckhbw(P) { OpSse(A, MmxPunpckhbw, SsePunpckhbw); }
 void OpSsePunpckhwd(P) { OpSse(A, MmxPunpckhwd, SsePunpckhwd); }
@@ -1830,7 +2223,7 @@ void OpSsePackssdw(P) { OpSse(A, MmxPackssdw, SsePackssdw); }
 void OpSsePunpcklqdq(P) { OpSse(A, MmxPunpcklqdq, SsePunpcklqdq); }
 void OpSsePunpckhqdq(P) { OpSse(A, MmxPunpckhqdq, SsePunpckhqdq); }
 void OpSsePcmpeqd(P) { OpSse(A, MmxPcmpeqd, SsePcmpeqd); }
-void OpSsePcmpeqq(P) { OpSse(A, MmxPcmpeqq, SsePcmpeqq); }
+void OpSsePcmpeqq(P) { OpSse4(A, MmxPcmpeqq, SsePcmpeqq); }
 void OpSsePsrlwv(P) { OpSse(A, MmxPsrlwv, SsePsrlwv); }
 void OpSsePsrldv(P) { OpSse(A, MmxPsrldv, SsePsrldv); }
 void OpSsePsrlqv(P) { OpSse(A, MmxPsrlqv, SsePsrlqv); }
@@ -1842,13 +2235,22 @@ void OpSsePsrawv(P) { OpSse(A, MmxPsrawv, SsePsrawv); }
 void OpSsePsradv(P) { OpSse(A, MmxPsradv, SsePsradv); }
 void OpSsePmulhuw(P) { OpSse(A, MmxPmulhuw, SsePmulhuw); }
 void OpSsePsubsb(P) { OpSse(A, MmxPsubsb, SsePsubsb); }
+void OpSsePminsb(P) { OpSse4(A, MmxPminsb, SsePminsb); }
+void OpSsePminsd(P) { OpSse4(A, MmxPminsd, SsePminsd); }
 void OpSsePminsw(P) { OpSse(A, MmxPminsw, SsePminsw); }
+void OpSsePminud(P) { OpSse4(A, MmxPminud, SsePminud); }
+void OpSsePminuw(P) { OpSse4(A, MmxPminuw, SsePminuw); }
 void OpSsePaddsb(P) { OpSse(A, MmxPaddsb, SsePaddsb); }
+void OpSsePmaxsb(P) { OpSse4(A, MmxPmaxsb, SsePmaxsb); }
+void OpSsePmaxsd(P) { OpSse4(A, MmxPmaxsd, SsePmaxsd); }
 void OpSsePmaxsw(P) { OpSse(A, MmxPmaxsw, SsePmaxsw); }
+void OpSsePmaxud(P) { OpSse4(A, MmxPmaxud, SsePmaxud); }
+void OpSsePmaxuw(P) { OpSse4(A, MmxPmaxuw, SsePmaxuw); }
 void OpSsePsllwv(P) { OpSse(A, MmxPsllwv, SsePsllwv); }
 void OpSsePslldv(P) { OpSse(A, MmxPslldv, SsePslldv); }
 void OpSsePsllqv(P) { OpSse(A, MmxPsllqv, SsePsllqv); }
 void OpSsePmuludq(P) { OpSse(A, MmxPmuludq, SsePmuludq); }
+void OpSsePmuldq(P) { OpSse4(A, MmxPmuldq, SsePmuldq); }
 void OpSsePmaddwd(P) { OpSse(A, MmxPmaddwd, SsePmaddwd); }
 void OpSsePsadbw(P) { OpSse(A, MmxPsadbw, SsePsadbw); }
 void OpSsePsubd(P) { OpSse(A, MmxPsubd, SsePsubd); }
@@ -1866,4 +2268,4 @@ void OpSsePsignd(P) { OpSse(A, MmxPsignd, SsePsignd); }
 void OpSsePmulhrsw(P) { OpSse(A, MmxPmulhrsw, SsePmulhrsw); }
 void OpSsePabsw(P) { OpSse(A, MmxPabsw, SsePabsw); }
 void OpSsePabsd(P) { OpSse(A, MmxPabsd, SsePabsd); }
-void OpSsePmulld(P) { OpSse(A, MmxPmulld, SsePmulld); }
+void OpSsePmulld(P) { OpSse4(A, MmxPmulld, SsePmulld); }

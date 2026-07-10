@@ -749,6 +749,7 @@ void OpShufpsd(P);
 void OpSqrtpsd(P);
 void OpRsqrtps(P);
 void OpRcpps(P);
+void OpAvxTestpsd(P);
 void OpComissVsWs(P);
 void OpAddpsd(P);
 void OpMulpsd(P);
@@ -766,6 +767,7 @@ void OpHsubpsd(P);
 void OpAddsubpsd(P);
 void OpMovmskpsd(P);
 void OpAvxPermilps(P);
+void OpAvxPermilpd(P);
 
 void OpIncZv(P);
 void OpDecZv(P);
