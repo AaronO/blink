@@ -335,7 +335,10 @@ static void *OwcJitMockLookupFunction(u32 key) {
 }
 
 static size_t OwcJitMockRecordSize(unsigned sig) {
-  return sig <= kOwcJitSigM3 ? 6 + sig * 8 : 0;
+  if (sig <= kOwcJitSigM3) return 6 + sig * 8;
+  if (sig == kOwcJitSigMovLoad) return 6 + 3 * 8;
+  if (sig == kOwcJitSigLayout) return 6 + OWC_JIT_LAYOUT_WORDS * 4;
+  return 0;
 }
 
 static int OwcJitMockDecode(struct OwcJitMockBlock **out, const u8 *p,
@@ -343,12 +346,15 @@ static int OwcJitMockDecode(struct OwcJitMockBlock **out, const u8 *p,
   u8 sig;
   u32 key;
   void *fn;
-  unsigned i, j, nrecords;
+  unsigned i, j, nargs, nrecords, version;
   size_t off, need, size;
   struct OwcJitMockBlock *block;
   if (len < 8) return -EINVAL;
   if (Read32(p + 0) != OWC_JIT_MAGIC) return -EINVAL;
-  if (Read16(p + 4) != OWC_JIT_VERSION) return -EINVAL;
+  version = Read16(p + 4);
+  if (version != OWC_JIT_VERSION_LEGACY && version != OWC_JIT_VERSION) {
+    return -EINVAL;
+  }
   nrecords = Read16(p + 6);
   size = sizeof(*block) + nrecords * sizeof(block->records[0]);
   if (!(block = (struct OwcJitMockBlock *)calloc(1, size))) return -ENOMEM;
@@ -358,14 +364,23 @@ static int OwcJitMockDecode(struct OwcJitMockBlock **out, const u8 *p,
   for (i = 0; i < nrecords; ++i) {
     if (off + 6 > len) goto Malformed;
     sig = p[off + 0];
-    if (p[off + 1]) goto Malformed;
+    if (sig > kOwcJitSigM3 && p[off + 1]) goto Malformed;
     if (!(need = OwcJitMockRecordSize(sig))) goto Malformed;
+    if (sig > kOwcJitSigM3 && version != OWC_JIT_VERSION) goto Malformed;
     if (off + need > len) goto Malformed;
     key = Read32(p + off + 2);
+    if (sig == kOwcJitSigLayout) {
+      if (key) goto Malformed;
+      block->records[i].sig = sig;
+      off += need;
+      continue;
+    }
     if (!(fn = OwcJitMockLookupFunction(key))) goto Malformed;
-    block->records[i].sig = sig;
+    nargs = sig == kOwcJitSigMovLoad ? 3 : sig;
+    block->records[i].sig =
+        sig == kOwcJitSigMovLoad ? kOwcJitSigM3 : sig;
     block->records[i].fn = fn;
-    for (j = 0; j < sig; ++j) {
+    for (j = 0; j < nargs; ++j) {
       block->records[i].args[j] = Read64(p + off + 6 + j * 8);
     }
     off += need;
@@ -432,6 +447,8 @@ static void OwcJitMockRunSlot(unsigned slot, struct Machine *m) {
       case kOwcJitSigM3:
         ((void (*)(struct Machine *, u64, u64, u64))r->fn)(
             m, r->args[0], r->args[1], r->args[2]);
+        break;
+      case kOwcJitSigLayout:
         break;
       default:
         unassert(!"bad OWC_JIT_MOCK sig");

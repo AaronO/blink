@@ -203,6 +203,7 @@ struct JitBlock {
   bool owc_failed;
   bool owc_verify_safe;
   bool owc_needs_end_op;
+  bool owc_has_layout;
 #endif
 };
 

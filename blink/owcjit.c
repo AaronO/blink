@@ -131,7 +131,9 @@ static bool EqualMachineState(const struct OwcJitMachineState *a,
 
 static void InitJitHeader(struct JitBlock *jb) {
   Write32(jb->addr + 0, OWC_JIT_MAGIC);
-  Write16(jb->addr + 4, OWC_JIT_VERSION);
+  // Keep generic and v0-kind-only paths consumable by pre-v1 hosts. The first
+  // layout record upgrades this descriptor atomically to v1.
+  Write16(jb->addr + 4, OWC_JIT_VERSION_LEGACY);
   Write16(jb->addr + 6, 0);
 }
 
@@ -162,13 +164,14 @@ static size_t RecordSize(unsigned sig) {
   return 6 + sig * 8;
 }
 
-bool OwcJitAppendRecordKind(struct JitBlock *jb, unsigned kind, unsigned sig,
-                            void *fn, u64 a, u64 b, u64 c) {
+static bool AppendFunctionRecord(struct JitBlock *jb, unsigned sig,
+                                 unsigned kind, unsigned nargs, void *fn,
+                                 u64 a, u64 b, u64 c) {
   u32 fn32;
   size_t n, off;
   if (!jb || jb->owc_failed) return false;
-  if (kind > 255) return FailJitBlock(jb);
-  if (!(n = RecordSize(sig))) return FailJitBlock(jb);
+  if (kind > 255 || nargs > 3) return FailJitBlock(jb);
+  n = 6 + nargs * 8;
   if (jb->owc_records == 0xffff) return FailJitBlock(jb);
   fn32 = (u32)(uintptr_t)fn;
 #ifdef OWC_JIT_MOCK
@@ -179,13 +182,19 @@ bool OwcJitAppendRecordKind(struct JitBlock *jb, unsigned kind, unsigned sig,
   jb->addr[off + 0] = sig;
   jb->addr[off + 1] = kind;
   Write32(jb->addr + off + 2, fn32);
-  if (sig > 0) Write64(jb->addr + off + 6, a);
-  if (sig > 1) Write64(jb->addr + off + 14, b);
-  if (sig > 2) Write64(jb->addr + off + 22, c);
+  if (nargs > 0) Write64(jb->addr + off + 6, a);
+  if (nargs > 1) Write64(jb->addr + off + 14, b);
+  if (nargs > 2) Write64(jb->addr + off + 22, c);
   jb->index += n;
   Write16(jb->addr + 6, ++jb->owc_records);
   STATISTIC(++owc_jit_records);
   return true;
+}
+
+bool OwcJitAppendRecordKind(struct JitBlock *jb, unsigned kind, unsigned sig,
+                            void *fn, u64 a, u64 b, u64 c) {
+  if (!RecordSize(sig)) return FailJitBlock(jb);
+  return AppendFunctionRecord(jb, sig, kind, sig, fn, a, b, c);
 }
 
 bool OwcJitAppendRecord(struct JitBlock *jb, unsigned sig, void *fn, u64 a,
@@ -202,6 +211,57 @@ static bool OwcJitCanLowerMovReg(u64 rde, i64 disp, u64 uimm0) {
          !Osz(rde) && !disp && !uimm0;
 }
 
+static bool OwcJitAppendLayout(struct JitBlock *jb) {
+  u32 words[OWC_JIT_LAYOUT_WORDS];
+  size_t i, n, off;
+  if (!jb || jb->owc_failed || jb->owc_records == 0xffff) {
+    return FailJitBlock(jb);
+  }
+  if (jb->owc_has_layout) return true;
+  words[kOwcJitLayoutMachineSize] = sizeof(struct Machine);
+  words[kOwcJitLayoutWeg] = offsetof(struct Machine, weg);
+  words[kOwcJitLayoutReadAddr] = offsetof(struct Machine, readaddr);
+  words[kOwcJitLayoutReadSize] = offsetof(struct Machine, readsize);
+  words[kOwcJitLayoutInvalidated] = offsetof(struct Machine, invalidated);
+  words[kOwcJitLayoutReserving] = offsetof(struct Machine, reserving);
+  words[kOwcJitLayoutMetal] = offsetof(struct Machine, metal);
+  words[kOwcJitLayoutTlb] = offsetof(struct Machine, tlb);
+  words[kOwcJitLayoutTlbStride] = sizeof(struct MachineTlb);
+  words[kOwcJitLayoutTlbPage] = offsetof(struct MachineTlb, page);
+  words[kOwcJitLayoutTlbEntry] = offsetof(struct MachineTlb, entry);
+  words[kOwcJitLayoutHostPagesPointer] = (u32)(uintptr_t)&g_hostpages.p;
+  n = 6 + sizeof(words);
+  off = jb->index;
+  if (!GrowJitBuf(jb, off + n)) return FailJitBlock(jb);
+  jb->addr[off + 0] = kOwcJitSigLayout;
+  jb->addr[off + 1] = 0;
+  Write32(jb->addr + off + 2, 0);
+  for (i = 0; i < ARRAYLEN(words); ++i) {
+    Write32(jb->addr + off + 6 + i * 4, words[i]);
+  }
+  jb->index += n;
+  jb->owc_has_layout = true;
+  Write16(jb->addr + 4, OWC_JIT_VERSION);
+  Write16(jb->addr + 6, ++jb->owc_records);
+  STATISTIC(++owc_jit_records);
+  return true;
+}
+
+static bool OwcJitCanInlineMovLoad(u64 rde) {
+  return Mopcode(rde) == 0x08B && !IsModrmRegister(rde) &&
+         Eamode(rde) == XED_MODE_LONG && !Sego(rde) && !Osz(rde) &&
+         !IsRipRelative(rde) &&
+         !(SibExists(rde) && SibHasBase(rde) && SibHasIndex(rde) &&
+           !ModrmMod(rde));
+}
+
+static bool OwcJitAppendMovLoad(struct JitBlock *jb, void *fn, u64 rde,
+                                i64 disp, u64 uimm0) {
+  if (!OwcJitAppendLayout(jb)) return false;
+  return AppendFunctionRecord(jb, kOwcJitSigMovLoad, kOwcJitKindCall, 3,
+                              fn, rde, disp, uimm0);
+}
+
 bool OwcJitAppendOp(struct JitBlock *jb,
                     void (*fn)(struct Machine *, u64, i64, u64), u64 rde,
                     i64 disp, u64 uimm0) {
@@ -215,6 +275,9 @@ bool OwcJitAppendOp(struct JitBlock *jb,
         jb, kOwcJitKindMovReg, kOwcJitSigM3, (void *)OwcJitMovRegLayout,
         offsetof(struct Machine, weg),
         sizeof(((struct Machine *)0)->weg[0]), regs);
+  }
+  if (OwcJitCanInlineMovLoad(rde)) {
+    return OwcJitAppendMovLoad(jb, (void *)fn, rde, disp, uimm0);
   }
   return OwcJitAppendRecord(jb, kOwcJitSigM3, (void *)fn, rde, disp, uimm0);
 }

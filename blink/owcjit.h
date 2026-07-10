@@ -5,8 +5,10 @@
 
 #include "blink/types.h"
 
-#define OWC_JIT_MAGIC   0x4F4A4954u
-#define OWC_JIT_VERSION 0
+#define OWC_JIT_MAGIC          0x4F4A4954u
+#define OWC_JIT_VERSION_LEGACY 0
+#define OWC_JIT_VERSION        1
+#define OWC_JIT_LAYOUT_WORDS   12
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
 #define OWC_JIT_HOT_THRESHOLD_DEFAULT 500
@@ -25,6 +27,10 @@ enum OwcJitSig {
   kOwcJitSigM1 = 1,
   kOwcJitSigM2 = 2,
   kOwcJitSigM3 = 3,
+  // Version-1 records retain the original M3 helper and operands as the slow
+  // path. Layout carries OWC_JIT_LAYOUT_WORDS little-endian u32 values.
+  kOwcJitSigMovLoad = 4,
+  kOwcJitSigLayout = 5,
 };
 
 // Optional record semantics carried in the formerly-reserved pad byte. Hosts
@@ -37,6 +43,21 @@ enum OwcJitKind {
   kOwcJitKindSkewIp = 3,
   kOwcJitKindEndOp = 4,
   kOwcJitKindMovReg = 5,
+};
+
+enum OwcJitLayoutWord {
+  kOwcJitLayoutMachineSize = 0,
+  kOwcJitLayoutWeg,
+  kOwcJitLayoutReadAddr,
+  kOwcJitLayoutReadSize,
+  kOwcJitLayoutInvalidated,
+  kOwcJitLayoutReserving,
+  kOwcJitLayoutMetal,
+  kOwcJitLayoutTlb,
+  kOwcJitLayoutTlbStride,
+  kOwcJitLayoutTlbPage,
+  kOwcJitLayoutTlbEntry,
+  kOwcJitLayoutHostPagesPointer,
 };
 
 #ifdef OWC_JIT_MOCK
