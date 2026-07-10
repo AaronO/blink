@@ -92,6 +92,16 @@ int SysMemfdCreate(struct Machine *m, i64 nameaddr, i32 flags) {
   return fildes;
 }
 
+const char *OwcShmRedirectPath(const char *path, char *buf, size_t bufsize) {
+  size_t n;
+  if (!path || strncmp(path, "/dev/shm/", 9)) return path;
+  VfsMkdir(AT_FDCWD, "/tmp", 01777);         // ignore EEXIST
+  VfsMkdir(AT_FDCWD, OWC_MEMFD_DIR, 01777);  // ignore EEXIST
+  n = snprintf(buf, bufsize, OWC_MEMFD_DIR "/%s", path + 9);
+  if (n >= bufsize) return path;  // absurdly long name: let VFS reject it
+  return buf;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // MAP_SHARED write-back tracking
 

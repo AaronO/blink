@@ -66,5 +66,14 @@ void OwcShmFreeAll(struct System *);
 // mappings, if any. Single empty-list check when there's nothing to do.
 void OwcShmMaybeFlushForSend(void);
 
+// POSIX shm redirect: musl's shm_open/shm_unlink hardcode /dev/shm/<name>,
+// but /dev is blink-internal devfs whose files never reach the OWC kernel
+// VFS (their fds cannot cross SCM_RIGHTS — same reason memfds moved to
+// OWC_MEMFD_DIR). Rewrites a "/dev/shm/..." path into OWC_MEMFD_DIR,
+// creating the directory on first use; returns `path` unchanged otherwise.
+// `buf` must hold at least OWC_SHM_REDIRECT_BUF bytes.
+#define OWC_SHM_REDIRECT_BUF 300
+const char *OwcShmRedirectPath(const char *path, char *buf, size_t bufsize);
+
 #endif /* OWC_WASM */
 #endif /* BLINK_OWCSHM_H_ */

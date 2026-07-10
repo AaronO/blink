@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "blink/assert.h"
+#include "blink/owcshm.h"
 #include "blink/atomic.h"
 #include "blink/debug.h"
 #include "blink/errno.h"
@@ -127,6 +128,11 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
   // internal pseudo-terminals, not VFS files.
   if ((fildes = OwcPtySysOpen(m, path, oflags, sysflags)) != INT_MIN) {
     return fildes;
+  }
+  {
+    // POSIX shm_open lands on /dev/shm/<name>; see OwcShmRedirectPath.
+    static char shmbuf[OWC_SHM_REDIRECT_BUF];
+    path = OwcShmRedirectPath(path, shmbuf, sizeof(shmbuf));
   }
 #endif
   RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));

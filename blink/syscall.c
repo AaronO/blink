@@ -6642,6 +6642,10 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
   if (!(path = LoadStr(m, pathaddr))) return -1;
 #ifdef OWC_WASM
   if ((rc = OwcPtyStatPath(m, path, staddr)) != INT_MIN) return rc;
+  {
+    static char shmbuf[OWC_SHM_REDIRECT_BUF];
+    path = OwcShmRedirectPath(path, shmbuf, sizeof(shmbuf));
+  }
 #endif
 #ifndef DISABLE_NONPOSIX
   if (flags & AT_EMPTY_PATH_LINUX) {
@@ -7443,6 +7447,12 @@ static int SysUnlinkat(struct Machine *m, i32 dirfd, i64 pathaddr, i32 flags) {
   dirfd = GetDirFildes(dirfd);
   if ((flags = XlatUnlinkatFlags(flags)) == -1) return -1;
   if (!(path = LoadStr(m, pathaddr))) return -1;
+#ifdef OWC_WASM
+  {
+    static char shmbuf[OWC_SHM_REDIRECT_BUF];
+    path = OwcShmRedirectPath(path, shmbuf, sizeof(shmbuf));  // shm_unlink
+  }
+#endif
   rc = VfsUnlink(dirfd, path, flags);
 #if !defined(__linux) && !defined(OWC_WASM)
   // POSIX.1 says unlink(directory) raises EPERM but on Linux
