@@ -516,16 +516,22 @@ bool OwcJitAppendChain(struct JitBlock *jb) {
   // function (kind 15) and every exit returns to the Actor.
   if (jb->owc_region_closed) return true;
   // With tier-2 armed, a terminal Jcc whose taken edge points BACKWARD
-  // (target <= this block's head — self-loops included) must return to the
-  // Actor instead of chaining: loop back edges re-entered via tail calls
-  // would starve OwcJitNoteBlockReturn's loop_hits accounting. This is how
-  // both self-loops AND multi-block cycles are detected for promotion — a
+  // (self-loops, or — when stage-3 traces are enabled — a same-page target
+  // below this block's head) must return to the Actor instead of chaining:
+  // loop back edges re-entered via tail calls would starve
+  // OwcJitNoteBlockReturn's loop_hits accounting. This is how both
+  // self-loops AND multi-block cycles are detected for promotion — a
   // forward-chained cycle body executes entirely inside one Actor entry and
   // returns at its (unchained) back edge with m->ip == the entry head.
-  // Both kinds 13+14 are skipped (a lone kind 13 on a terminal-Jcc block
-  // would mislead the host's epilogue pick).
-  if (jb->owc_terminal_jcc && jb->owc_chain_taken <= (u64)jb->virt &&
-      OwcJitRegionEnabled()) {
+  // Cross-page backward edges keep chaining: a region can never absorb them
+  // anyway (the whole trace must live on the head's page), so suppressing
+  // them would be a pure per-iteration Actor-dispatch tax. Both kinds 13+14
+  // are skipped (a lone kind 13 on a terminal-Jcc block would mislead the
+  // host's epilogue pick).
+  if (jb->owc_terminal_jcc && OwcJitRegionEnabled() &&
+      (jb->owc_chain_taken == (u64)jb->virt ||
+       (g_owc_jit_trace_max_exits && jb->owc_chain_taken < (u64)jb->virt &&
+        ((jb->owc_chain_taken ^ (u64)jb->virt) & ~(u64)4095) == 0))) {
     return true;
   }
   unassert(!jb->owc_chain_cells);
