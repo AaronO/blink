@@ -952,6 +952,13 @@ bool AddPath(P) {
   unassert(IsMakingPath(m));
 #ifdef OWC_JIT
   int lowered;
+  // Stage-2 lazy flags: REGION paths record register/immediate cmp/test as
+  // kinds 16/17 (unconditionally of flag liveness) so the host can evaluate
+  // the loop back edge directly from the operands. Tier-1 paths fall
+  // through to the untouched recording below.
+  if (m->path.region && (lowered = OwcJitTryAppendLazyFlags(A))) {
+    return lowered > 0;
+  }
   if ((lowered = OwcJitTryAppendAluReg(A))) return lowered > 0;
   return OwcJitAppendOp(m->path.jb, OwcJitPickOp(A), rde, disp, uimm0);
 #else

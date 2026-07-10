@@ -177,7 +177,66 @@ enum OwcJitKind {
   // record stays individually executable by hosts that lower v2 headers but
   // punt on the loop construct.
   kOwcJitKindLoopBack = 15,
+  // Stage-2 lazy flags: register/immediate cmp (kind 16) and test (kind 17)
+  // recorded on REGION paths only, UNCONDITIONALLY of flag liveness (tier-1
+  // paths keep the generic OpAluCmp/OpAluTest handlers and their FuseBranch
+  // hooks). Control word shaped exactly like kind 7 with selector bits
+  // [42:40] zero:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] x-operand register index
+  //   bits[39:36] y-operand register index, or 0xF for the immediate form
+  //   bit[43]     wide (r64) — else r32 (16-bit and byte forms never lower)
+  //   bit[44]     immediate form (then args[1] carries the operand)
+  // args[1] = raw uimm0 (0 for the register form).
+  // args[2] = wasm table index of OwcJitMaterializeFlags (low 32 bits), so
+  //   a lazy host can materialize architectural EFLAGS from the operand
+  //   values it captured at the record's position (cold path only).
+  // The carried fn (OwcJitCmpRegLayout/OwcJitTestRegLayout) computes FULL
+  // architectural flags through the interpreter's own kAlu[ALU_SUB]/
+  // kAlu[ALU_AND] entries (CF/ZF/SF/OF/AF and the lazy parity byte are
+  // bit-identical), so old hosts and straight-line lowering stay exact.
+  // Inside a compiled region the host instead tracks the operands
+  // symbolically: the kind-15 back edge compiles to a direct wasm compare
+  // and m->flags is only written at side exits and before C escapes.
+  kOwcJitKindCmpReg = 16,
+  kOwcJitKindTestReg = 17,
+  // Stage-2 lazy flags, flag-LIVE register ALU (add/or/and/sub/xor r32/r64,
+  // register or immediate source) — REGION paths only, recorded exactly when
+  // the dead-flag gate FAILS (flag-dead forms keep lowering as kind 7).
+  // Control word identical to kind 7 (selector bits[42:40] = kJustAlu index:
+  // 0 add, 1 or, 4 and, 5 sub, 6 xor); args[1] = raw uimm0; args[2] = wasm
+  // table index of OwcJitMaterializeFlags. The carried fn
+  // (OwcJitAluFlagsLayout) writes the result AND full architectural flags
+  // through the interpreter's own kAlu entry, so old hosts and straight-line
+  // lowering stay exact; region hosts compute the result inline, track the
+  // operands symbolically, and materialize flags only at exits/C escapes.
+  // adc/sbb (read CF) and inc/dec (preserve CF) are never recorded.
+  kOwcJitKindAluFlags = 18,
+  // lea r32/r64 with a register-relative effective address (long mode,
+  // 64-bit address size, non-RIP-relative — RIP-relative folds to kind 9
+  // with the value baked at record time). Flag-free, so no liveness gate;
+  // recorded on tier-1 AND region paths. args[0] control word:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] dst register index
+  //   bits[39:36] base register index (meaningful iff bit[47])
+  //   bits[43:40] index register index, or 4 for none (RSP can never be
+  //               an index architecturally, so 4 is a safe sentinel; r12
+  //               encodes as 12)
+  //   bits[45:44] scale (index << scale)
+  //   bit[46]     wide (r64) — else r32 with zero-extended writeback
+  //   bit[47]     base present (r15 == 0xF is a valid base, so absence
+  //               needs its own bit)
+  // args[1] = displacement (sign-extended i64); args[2] = 0.
+  //   dst = (base?:0) + ((index?:0) << scale) + disp, truncated per width.
+  kOwcJitKindLeaReg = 19,
 };
+
+// OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
+//   bit[0]     64-bit operands (else 32-bit)
+//   bits[7:4]  kAlu op index (ALU_ADD/OR/AND/SUB/XOR; cmp uses ALU_SUB,
+//              test uses ALU_AND — identical flag semantics)
+#define OWC_JIT_MATFLAGS_WIDE 1u
+#define OWC_JIT_MATFLAGS_OP_SHIFT 4u
 
 enum OwcJitLayoutWord {
   kOwcJitLayoutMachineSize = 0,
@@ -236,6 +295,16 @@ bool OwcJitEvalCc(u32, unsigned);  // owcjitalu.c
 // Returns 1 if the op was appended as a lowered flag-dead register-ALU or
 // shift record, -1 if appending failed, 0 if the op does not qualify.
 int OwcJitTryAppendAluReg(struct Machine *, u64 rde, i64 disp, u64 uimm0);
+// Stage-2 lazy flags (owcjitflags.c): region-only cmp/test/flag-live-ALU
+// records (kinds 16/17/18) plus their full-flags fallbacks and the
+// address-taken cold-path materialization helper the host calls at side
+// exits / C escapes.
+int OwcJitTryAppendLazyFlags(struct Machine *, u64 rde, i64 disp, u64 uimm0);
+void OwcJitCmpRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitTestRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitAluFlagsLayout(struct Machine *, u64, u64, u64);
+void OwcJitLeaRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitMaterializeFlags(struct Machine *, u64, u64, u64);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitIsTerminalJcc(u64);
 bool OwcJitCanAbsorbTerminalJcc(struct Machine *, u64, i64);

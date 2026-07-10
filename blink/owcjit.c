@@ -166,8 +166,15 @@ static void RestoreMachineState(struct Machine *m,
 static bool EqualMachineState(const struct OwcJitMachineState *a,
                               const struct OwcJitMachineState *b,
                               u32 flags_stale) {
+  u32 mask = flags_stale;
+  // PF is represented as a lazy byte (FLAGS_LP, bits 24-31 of m->flags):
+  // a stale PF means that whole byte is untrusted, not just bit 2. Without
+  // this, any verify-safe block whose last ALU used a CF|ZF-only fast
+  // variant false-mismatches on the stale parity byte and gets blacklisted
+  // (latent since stage 1; exposed when lea blocks became verify-safe).
+  if (flags_stale & PF) mask |= 0xffu << FLAGS_LP;
   return a->ip == b->ip &&
-         (a->flags & ~flags_stale) == (b->flags & ~flags_stale) &&
+         (a->flags & ~mask) == (b->flags & ~mask) &&
          !memcmp(a->weg, b->weg, sizeof(a->weg)) &&
          !memcmp(a->xmm, b->xmm, sizeof(a->xmm)) &&
          !memcmp(a->ymmh, b->ymmh, sizeof(a->ymmh)) &&
@@ -648,6 +655,9 @@ static bool OwcJitCanVerifyOp(u64 rde) {
     case 0x099:            // convert
     case 0x09E:            // sahf
     case 0x09F:            // lahf
+    case 0x0A8:            // test al,Ib (pure flags)
+    case 0x0A9:            // test rax,Ivds (pure flags)
+    case 0x08D:            // lea (pure address arithmetic, no deref)
     case 0x0B0 ... 0x0BF:  // mov imm,reg
     case 0x0D6:            // salc
     case 0x0F5:            // cmc

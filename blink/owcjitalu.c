@@ -516,6 +516,70 @@ static int TryAppendXmmReg(P, struct JitBlock *jb) {
              : -1;
 }
 
+// M3 fallback for kOwcJitKindLeaReg records: pure register effective-address
+// arithmetic, no flags (long mode, 64-bit address size; RIP-relative forms
+// are folded to kind 9 by the producer and never reach this helper).
+void OwcJitLeaRegLayout(struct Machine *m, u64 ctl, u64 disp, u64 reserved) {
+  unsigned dst = ctl >> 32 & 15;
+  unsigned base = ctl >> 36 & 15;
+  unsigned index = ctl >> 40 & 15;
+  unsigned scale = ctl >> 44 & 3;
+  bool wide = ctl >> 46 & 1;
+  bool hasbase = ctl >> 47 & 1;
+  u64 i = disp;
+  (void)reserved;
+  if (hasbase) i += Get64(m->weg[base]);
+  if (index != 4) i += Get64(m->weg[index]) << scale;
+  Put64(m->weg[dst], wide ? i : (u32)i);
+}
+
+// lea Gvqp,M — pure register arithmetic on the effective address (the
+// address is never dereferenced), mirroring LoadEffectiveAddress() for the
+// long-mode/64-bit-eamode forms. RIP-relative leas bake the (statically
+// known) next-ip + disp value into a kind-9 mov-imm record; SMC on the page
+// already invalidates the block, so the baked constant cannot go stale.
+static int TryAppendLea(P, struct JitBlock *jb) {
+  unsigned dst, base = 0, index = 4, scale = 0;
+  bool hasbase = false;
+  u64 ctl, val;
+  bool wide;
+  if (Mopcode(rde) != 0x08D) return 0;
+  if (IsModrmRegister(rde)) return 0;  // #UD form; keep it generic
+  if (Eamode(rde) != XED_MODE_LONG) return 0;
+  dst = RexrReg(rde);
+  wide = !!Rexw(rde);
+  if (IsRipRelative(rde)) {
+    // AddPath records run after GeneralDispatch advanced m->ip past this
+    // op, so m->ip is exactly the successor address LEA adds disp to.
+    val = m->ip + disp;
+    ctl = (u64)offsetof(struct Machine, weg) | (u64)dst << 32 |
+          (u64)wide << 43;
+    return OwcJitAppendRecordKind(jb, kOwcJitKindMovImm, kOwcJitSigM3,
+                                  (void *)OwcJitMovImmLayout, ctl,
+                                  wide ? val : (u32)val, 0)
+               ? 1
+               : -1;
+  }
+  if (!SibExists(rde)) {
+    base = RexbRm(rde);
+    hasbase = true;
+  } else {
+    if (SibHasBase(rde)) {
+      base = RexbBase(rde);
+      hasbase = true;
+    }
+    if (SibHasIndex(rde)) index = Rexx(rde) << 3 | SibIndex(rde);
+    scale = SibScale(rde);
+  }
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)dst << 32 |
+        (u64)base << 36 | (u64)index << 40 | (u64)scale << 44 |
+        (u64)wide << 46 | (u64)hasbase << 47;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindLeaReg, kOwcJitSigM3,
+                                (void *)OwcJitLeaRegLayout, ctl, (u64)disp, 0)
+             ? 1
+             : -1;
+}
+
 // mov r,imm — 0xB8 row (imm32/imm64) and reg-direct 0xC7/0 (imm32,
 // sign-extended for r64 by the decoder). Flag-free, so no liveness gate.
 static int TryAppendMovImm(P, struct JitBlock *jb) {
@@ -660,6 +724,7 @@ int OwcJitTryAppendAluReg(P) {
   if ((shifted = TryAppendXmmReg(A, jb))) return shifted;
   if (Osz(rde)) return 0;
   if ((shifted = TryAppendShiftReg(A, jb))) return shifted;
+  if ((shifted = TryAppendLea(A, jb))) return shifted;
   if ((shifted = TryAppendMovImm(A, jb))) return shifted;
   if ((shifted = TryAppendImulReg(A, jb))) return shifted;
   if ((shifted = TryAppendCmovReg(A, jb))) return shifted;
