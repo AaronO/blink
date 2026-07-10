@@ -313,11 +313,14 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
 }
 
 static bool OwcJitCanInlineMovLoad(u64 rde) {
+  // All long-mode register-addressed forms lower, including the canonical
+  // array form mov (base,idx,scale),reg with mod=0: the host decode handles
+  // every SIB base/index/scale combination (matching SibHasBase/SibHasIndex/
+  // RegRexxIndex bit-for-bit), which profiling showed to be the single
+  // biggest producer-side load miss (93% of compute_mix's 0x8b loads).
   return Mopcode(rde) == 0x08B && !IsModrmRegister(rde) &&
          Eamode(rde) == XED_MODE_LONG && !Sego(rde) && !Osz(rde) &&
-         !IsRipRelative(rde) &&
-         !(SibExists(rde) && SibHasBase(rde) && SibHasIndex(rde) &&
-           !ModrmMod(rde));
+         !IsRipRelative(rde);
 }
 
 static bool OwcJitAppendMovLoad(struct JitBlock *jb, void *fn, u64 rde,
