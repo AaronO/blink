@@ -58,6 +58,21 @@ enum OwcJitKind {
   // Only recorded when GetNeededFlags() proves every status flag this op
   // clobbers is dead, so neither the helper nor the lowering writes flags.
   kOwcJitKindAluReg = 7,
+  // Flag-dead register shift/rotate (rol/ror/shl/shr/sar, r32/r64, count
+  // from an immediate or CL). args[0] control word:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] dst register index
+  //   bits[42:40] selector: 0 rotl, 1 rotr, 2 shl, 3 shr (logical),
+  //               4 sar (arithmetic)
+  //   bit[43]     wide (r64) — else r32 with zero-extended writeback
+  //   bit[44]     count comes from CL (weg[1] low byte) — else args[1]
+  // args[1] = immediate count already masked to 5/6 bits (0 for CL form);
+  // args[2] = 0. x86 masks shift counts to the operand-size bit width, the
+  // same mod-32/mod-64 rule wasm shift/rotate operators apply natively.
+  // Emitted only when the clobbered flags are proved dead (note rcl/rcr are
+  // excluded — they read CF — and a masked count of zero is still correct:
+  // the destination is rewritten with its unchanged value).
+  kOwcJitKindShiftReg = 8,
 };
 
 enum OwcJitLayoutWord {
@@ -93,8 +108,9 @@ void OwcJitEndOp(struct Machine *);
 void OwcJitEndOpLayout(struct Machine *, u64, u64, u64);
 void OwcJitMovRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitAluRegLayout(struct Machine *, u64, u64, u64);
-// Returns 1 if the op was appended as a lowered flag-dead register-ALU
-// record, -1 if appending failed, 0 if the op does not qualify.
+void OwcJitShiftRegLayout(struct Machine *, u64, u64, u64);
+// Returns 1 if the op was appended as a lowered flag-dead register-ALU or
+// shift record, -1 if appending failed, 0 if the op does not qualify.
 int OwcJitTryAppendAluReg(struct Machine *, u64 rde, i64 disp, u64 uimm0);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitIsTerminalJcc(u64);

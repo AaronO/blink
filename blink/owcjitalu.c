@@ -173,17 +173,130 @@ void OwcJitAluRegLayout(struct Machine *m, u64 ctl, u64 imm, u64 reserved) {
   Put64(m->weg[dst], wide ? z : (u32)z);
 }
 
+// M3 fallback for kOwcJitKindShiftReg records: identical state effect to the
+// host's direct lowering (result only, no flags). See owcjit.h.
+void OwcJitShiftRegLayout(struct Machine *m, u64 ctl, u64 cnt, u64 reserved) {
+  unsigned dst = ctl >> 32 & 15;
+  unsigned sel = ctl >> 40 & 7;
+  bool wide = ctl >> 43 & 1;
+  u64 z;
+  unsigned c;
+  (void)reserved;
+  if (ctl >> 44 & 1) cnt = Get64(m->weg[1]);  // count from CL
+  if (wide) {
+    u64 x = Get64(m->weg[dst]);
+    c = cnt & 63;
+    switch (sel) {
+      case 0:
+        z = x << c | x >> (-c & 63);
+        break;
+      case 1:
+        z = x >> c | x << (-c & 63);
+        break;
+      case 2:
+        z = x << c;
+        break;
+      case 3:
+        z = x >> c;
+        break;
+      case 4:
+        z = (u64)((i64)x >> c);
+        break;
+      default:
+        __builtin_unreachable();
+    }
+    Put64(m->weg[dst], z);
+  } else {
+    u32 x = Get32(m->weg[dst]);
+    u32 w;
+    c = cnt & 31;
+    switch (sel) {
+      case 0:
+        w = x << c | x >> (-c & 31);
+        break;
+      case 1:
+        w = x >> c | x << (-c & 31);
+        break;
+      case 2:
+        w = x << c;
+        break;
+      case 3:
+        w = x >> c;
+        break;
+      case 4:
+        w = (u32)((i32)x >> c);
+        break;
+      default:
+        __builtin_unreachable();
+    }
+    Put64(m->weg[dst], w);
+  }
+}
+
+// Map the BSU ModrmReg selector to the kind-8 control selector, or -1 when
+// the form is not lowerable (rcl/rcr read CF).
+static int ShiftSelector(unsigned bsu) {
+  switch (bsu) {
+    case BSU_ROL:
+      return 0;
+    case BSU_ROR:
+      return 1;
+    case BSU_SHL:
+    case BSU_SAL:
+      return 2;
+    case BSU_SHR:
+      return 3;
+    case BSU_SAR:
+      return 4;
+    default:
+      return -1;
+  }
+}
+
+static int TryAppendShiftReg(P, struct JitBlock *jb) {
+  int sel, clob;
+  bool cl = false;
+  u64 ctl, cnt;
+  switch (Mopcode(rde)) {
+    case 0x0C1:  // shift rm,imm8
+      cnt = uimm0;
+      break;
+    case 0x0D1:  // shift rm,1
+      cnt = 1;
+      break;
+    case 0x0D3:  // shift rm,cl
+      cl = true;
+      cnt = 0;
+      break;
+    default:
+      return 0;
+  }
+  if (!IsModrmRegister(rde)) return 0;
+  if ((sel = ShiftSelector(ModrmReg(rde))) < 0) return 0;
+  clob = GetFlagClobbers(rde) & STATUS_FLAGS;
+  if (GetNeededFlags(m, m->ip, clob) != 0) return 0;
+  jb->owc_flags_stale |= (u32)clob;
+  if (!cl) cnt &= Rexw(rde) ? 63 : 31;
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)RexbRm(rde) << 32 |
+        (u64)sel << 40 | (u64)!!Rexw(rde) << 43 | (u64)cl << 44;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindShiftReg, kOwcJitSigM3,
+                                (void *)OwcJitShiftRegLayout, ctl, cnt, 0)
+             ? 1
+             : -1;
+}
+
 // If the op is a flag-dead r32/r64 add/or/and/sub/xor with register or
 // immediate source, append it as a kind-7 record (host lowers to a handful
 // of straight-line wasm instructions; old hosts call the layout helper).
 int OwcJitTryAppendAluReg(P) {
-  int t, clob;
+  int t, clob, shifted;
   bool hasimm;
   u64 ctl, imm;
   unsigned dst, src;
   struct JitBlock *jb = m->path.jb;
   if (!jb || AluLowerDisabled()) return 0;
   if (Mode(rde) != XED_MODE_LONG || Osz(rde) || Lock(rde)) return 0;
+  if ((shifted = TryAppendShiftReg(A, jb))) return shifted;
   switch (Mopcode(rde)) {
     case 0x001:  // add rm,r
     case 0x009:  // or  rm,r
