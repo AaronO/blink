@@ -100,6 +100,20 @@ enum OwcJitKind {
   // flags. NOTE r32 cmov writes (zero-extends) the destination even when
   // the condition is false, exactly like WriteRegister().
   kOwcJitKindCmovReg = 11,
+  // xmm register-register vector/scalar op (SSE/SSE2, no EFLAGS, no MXCSR
+  // sensitivity — blink's own helpers use plain C IEEE arithmetic, so wasm
+  // SIMD/scalar float ops are bit-identical). args[0] control word:
+  //   bits[31:0]  offsetof(struct Machine, xmm)  (host validates == 160)
+  //   bits[35:32] dst xmm index
+  //   bits[39:36] src xmm index (== dst legal, e.g. pxor x,x)
+  //   bits[47:40] opsel: 0 mov128; 1 pand, 2 por, 3 pxor, 4 pandn;
+  //               5-8 padd b/w/d/q; 9-12 psub b/w/d/q; 13-15 pcmpeq b/w/d;
+  //               16-18 pcmpgt b/w/d; 19-26 add/sub/mul/div ps|pd;
+  //               27-30 add/sub/mul/div sd (lane 0 f64, upper preserved);
+  //               31-34 add/sub/mul/div ss (lane 0 f32, upper preserved)
+  //   bits[63:48] must be 0
+  // args[1] = args[2] = 0. VEX-encoded and memory forms never lower.
+  kOwcJitKindXmmReg = 12,
 };
 
 enum OwcJitLayoutWord {
@@ -139,6 +153,7 @@ void OwcJitShiftRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitMovImmLayout(struct Machine *, u64, u64, u64);
 void OwcJitImulRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitCmovRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitXmmRegLayout(struct Machine *, u64, u64, u64);
 // Returns 1 if the op was appended as a lowered flag-dead register-ALU or
 // shift record, -1 if appending failed, 0 if the op does not qualify.
 int OwcJitTryAppendAluReg(struct Machine *, u64 rde, i64 disp, u64 uimm0);

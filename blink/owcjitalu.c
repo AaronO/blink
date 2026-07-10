@@ -49,6 +49,8 @@
 
 _Static_assert(offsetof(struct Machine, weg) == 24,
                "OJIT AluReg control-word ABI");
+_Static_assert(offsetof(struct Machine, xmm) == 160,
+               "OJIT XmmReg control-word ABI");
 
 static inline int AluOpcodeSel(u64 rde) {
   return (Opcode(rde) & 070) >> 3;
@@ -312,6 +314,204 @@ void OwcJitCmovRegLayout(struct Machine *m, u64 ctl, u64 flags_off,
   Put64(m->weg[dst], wide ? x : (u32)x);
 }
 
+// M3 fallback for kOwcJitKindXmmReg records: byte-exact match for the host
+// v128 lowering AND blink's own helpers (integer lanes are two's-complement;
+// float lanes are plain C IEEE arithmetic like ssefloat.c). See owcjit.h.
+void OwcJitXmmRegLayout(struct Machine *m, u64 ctl, u64 a1, u64 a2) {
+  unsigned dst = ctl >> 32 & 15;
+  unsigned src = ctl >> 36 & 15;
+  unsigned op = ctl >> 40 & 255;
+  u8 *d = m->xmm[dst];
+  u8 *s = m->xmm[src];
+  unsigned i;
+  (void)a1;
+  (void)a2;
+  if (op == 0) {  // mov128
+    memmove(d, s, 16);
+    return;
+  }
+  if (op >= 1 && op <= 4) {  // pand/por/pxor/pandn (bytewise)
+    for (i = 0; i < 16; ++i) {
+      switch (op) {
+        case 1: d[i] = d[i] & s[i]; break;
+        case 2: d[i] = d[i] | s[i]; break;
+        case 3: d[i] = d[i] ^ s[i]; break;
+        case 4: d[i] = ~d[i] & s[i]; break;  // x86 pandn: dst = ~dst & src
+        default: __builtin_unreachable();
+      }
+    }
+    return;
+  }
+  if (op >= 5 && op <= 18) {  // integer lane add/sub/cmpeq/cmpgt
+    static const u8 kLaneLog2[] = {0, 1, 2, 3,   // padd b/w/d/q
+                                   0, 1, 2, 3,   // psub b/w/d/q
+                                   0, 1, 2,      // pcmpeq b/w/d
+                                   0, 1, 2};     // pcmpgt b/w/d
+    unsigned sel = op - 5;
+    unsigned log2 = kLaneLog2[sel];
+    unsigned width = 1u << log2;
+    for (i = 0; i < 16; i += width) {
+      u64 x = 0, y = 0, z;
+      memcpy(&x, d + i, width);
+      memcpy(&y, s + i, width);
+      if (sel < 4) {
+        z = x + y;
+      } else if (sel < 8) {
+        z = x - y;
+      } else if (sel < 11) {
+        z = x == y ? ~(u64)0 : 0;
+      } else {
+        // signed per-lane compare: sign-extend both to i64
+        i64 sx = (i64)(x << (64 - 8 * width)) >> (64 - 8 * width);
+        i64 sy = (i64)(y << (64 - 8 * width)) >> (64 - 8 * width);
+        z = sx > sy ? ~(u64)0 : 0;
+      }
+      memcpy(d + i, &z, width);
+    }
+    return;
+  }
+  if (op >= 19 && op <= 26) {  // packed float/double add/sub/mul/div
+    unsigned sel = (op - 19) >> 1;
+    if ((op - 19) & 1) {  // pd
+      double x[2], y[2];
+      memcpy(x, d, 16);
+      memcpy(y, s, 16);
+      for (i = 0; i < 2; ++i) {
+        switch (sel) {
+          case 0: x[i] = x[i] + y[i]; break;
+          case 1: x[i] = x[i] - y[i]; break;
+          case 2: x[i] = x[i] * y[i]; break;
+          case 3: x[i] = x[i] / y[i]; break;
+          default: __builtin_unreachable();
+        }
+      }
+      memcpy(d, x, 16);
+    } else {  // ps
+      float x[4], y[4];
+      memcpy(x, d, 16);
+      memcpy(y, s, 16);
+      for (i = 0; i < 4; ++i) {
+        switch (sel) {
+          case 0: x[i] = x[i] + y[i]; break;
+          case 1: x[i] = x[i] - y[i]; break;
+          case 2: x[i] = x[i] * y[i]; break;
+          case 3: x[i] = x[i] / y[i]; break;
+          default: __builtin_unreachable();
+        }
+      }
+      memcpy(d, x, 16);
+    }
+    return;
+  }
+  if (op >= 27 && op <= 30) {  // scalar double, lane 0, upper preserved
+    double x, y;
+    memcpy(&x, d, 8);
+    memcpy(&y, s, 8);
+    switch (op) {
+      case 27: x = x + y; break;
+      case 28: x = x - y; break;
+      case 29: x = x * y; break;
+      case 30: x = x / y; break;
+      default: __builtin_unreachable();
+    }
+    memcpy(d, &x, 8);
+    return;
+  }
+  if (op >= 31 && op <= 34) {  // scalar float, lane 0, upper preserved
+    float x, y;
+    memcpy(&x, d, 4);
+    memcpy(&y, s, 4);
+    switch (op) {
+      case 31: x = x + y; break;
+      case 32: x = x - y; break;
+      case 33: x = x * y; break;
+      case 34: x = x / y; break;
+      default: __builtin_unreachable();
+    }
+    memcpy(d, &x, 4);
+    return;
+  }
+}
+
+// Decode (mop, Osz, Rep) into a kind-12 opsel and operand direction, or -1.
+// Strictly SSE/SSE2 xmm forms: MMX aliases (missing 66 on the integer rows,
+// plain 0x16F/0x17F) and scalar movs/movd forms are rejected.
+static int XmmOpsel(u64 rde, bool *store_dir) {
+  int mop = Mopcode(rde);
+  unsigned rep = Rep(rde);
+  bool osz = !!Osz(rde);
+  *store_dir = false;
+  switch (mop) {
+    case 0x110:  // movups/movupd (F3/F2 are scalar movss/movsd: reject)
+    case 0x128:  // movaps/movapd
+      return rep ? -1 : 0;
+    case 0x111:
+    case 0x129:
+      *store_dir = true;
+      return rep ? -1 : 0;
+    case 0x16F:  // 66=movdqa, F3=movdqu; plain is MMX movq
+      return osz || rep == 3 ? 0 : -1;
+    case 0x17F:
+      *store_dir = true;
+      return osz || rep == 3 ? 0 : -1;
+    case 0x1DB: return osz && !rep ? 1 : -1;   // pand
+    case 0x1EB: return osz && !rep ? 2 : -1;   // por
+    case 0x1EF: return osz && !rep ? 3 : -1;   // pxor
+    case 0x1DF: return osz && !rep ? 4 : -1;   // pandn
+    case 0x1FC: return osz && !rep ? 5 : -1;   // paddb
+    case 0x1FD: return osz && !rep ? 6 : -1;   // paddw
+    case 0x1FE: return osz && !rep ? 7 : -1;   // paddd
+    case 0x1D4: return osz && !rep ? 8 : -1;   // paddq
+    case 0x1F8: return osz && !rep ? 9 : -1;   // psubb
+    case 0x1F9: return osz && !rep ? 10 : -1;  // psubw
+    case 0x1FA: return osz && !rep ? 11 : -1;  // psubd
+    case 0x1FB: return osz && !rep ? 12 : -1;  // psubq
+    case 0x174: return osz && !rep ? 13 : -1;  // pcmpeqb
+    case 0x175: return osz && !rep ? 14 : -1;  // pcmpeqw
+    case 0x176: return osz && !rep ? 15 : -1;  // pcmpeqd
+    case 0x164: return osz && !rep ? 16 : -1;  // pcmpgtb
+    case 0x165: return osz && !rep ? 17 : -1;  // pcmpgtw
+    case 0x166: return osz && !rep ? 18 : -1;  // pcmpgtd
+    case 0x158:  // add
+    case 0x159:  // mul
+    case 0x15C:  // sub
+    case 0x15E: {  // div
+      int f = mop == 0x158 ? 0 : mop == 0x15C ? 1 : mop == 0x159 ? 2 : 3;
+      if (rep == 2) return 27 + f;             // sd
+      if (rep == 3) return 31 + f;             // ss
+      if (rep) return -1;
+      return 19 + f * 2 + (osz ? 1 : 0);       // ps/pd
+    }
+    default:
+      return -1;
+  }
+}
+
+// SSE/SSE2 xmm reg-reg ops (no EFLAGS, no MXCSR sensitivity in blink's
+// helpers) → kind-12 records the host lowers to v128 / scalar-float wasm.
+static int TryAppendXmmReg(P, struct JitBlock *jb) {
+  int opsel;
+  bool store_dir;
+  unsigned dst, src;
+  u64 ctl;
+  if (rde & RDE_VEX) return 0;
+  if (!IsModrmRegister(rde)) return 0;
+  if ((opsel = XmmOpsel(rde, &store_dir)) < 0) return 0;
+  if (store_dir) {
+    dst = RexbRm(rde);
+    src = RexrReg(rde);
+  } else {
+    dst = RexrReg(rde);
+    src = RexbRm(rde);
+  }
+  ctl = (u64)offsetof(struct Machine, xmm) | (u64)dst << 32 |
+        (u64)src << 36 | (u64)opsel << 40;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindXmmReg, kOwcJitSigM3,
+                                (void *)OwcJitXmmRegLayout, ctl, 0, 0)
+             ? 1
+             : -1;
+}
+
 // mov r,imm — 0xB8 row (imm32/imm64) and reg-direct 0xC7/0 (imm32,
 // sign-extended for r64 by the decoder). Flag-free, so no liveness gate.
 static int TryAppendMovImm(P, struct JitBlock *jb) {
@@ -450,7 +650,11 @@ int OwcJitTryAppendAluReg(P) {
   unsigned dst, src;
   struct JitBlock *jb = m->path.jb;
   if (!jb || AluLowerDisabled()) return 0;
-  if (Mode(rde) != XED_MODE_LONG || Osz(rde) || Lock(rde)) return 0;
+  if (Mode(rde) != XED_MODE_LONG || Lock(rde)) return 0;
+  // xmm ops interpret 66/F2/F3 prefixes themselves, so they are tried
+  // before the Osz gate that protects the 16-bit GPR forms below.
+  if ((shifted = TryAppendXmmReg(A, jb))) return shifted;
+  if (Osz(rde)) return 0;
   if ((shifted = TryAppendShiftReg(A, jb))) return shifted;
   if ((shifted = TryAppendMovImm(A, jb))) return shifted;
   if ((shifted = TryAppendImulReg(A, jb))) return shifted;
