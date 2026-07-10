@@ -73,6 +73,33 @@ enum OwcJitKind {
   // excluded — they read CF — and a masked count of zero is still correct:
   // the destination is rewritten with its unchanged value).
   kOwcJitKindShiftReg = 8,
+  // mov r32/r64, imm (0xB8 row and reg-direct 0xC7/0). args[0] control word:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] dst register index
+  //   bit[43]     wide (r64) — else r32 with zero-extended writeback
+  // args[1] = the value to store, already truncated/sign-extended by the
+  // producer (r32: (u32)imm; r64 0xC7/0: (i64)(i32)imm; r64 0xB8: imm64).
+  // No flags are involved, so no liveness gate is needed.
+  kOwcJitKindMovImm = 9,
+  // Flag-dead imul (0x1AF reg,rm and 0x69/0x6B reg,rm,imm — reg-direct
+  // only). args[0] control word matches kind 7 exactly (dst, src, wide,
+  // bit[44] immediate form with args[1] = imm); the selector bits[42:40]
+  // are 0. dst = low bits of (signed) src1*src2 — identical to unsigned
+  // multiply, so hosts lower to i64.mul/i32.mul. AluImul writes only CF/OF
+  // (both set to the same overflow bit), so the record is emitted only when
+  // GetNeededFlags() proves CF|OF dead.
+  kOwcJitKindImulReg = 10,
+  // cmovcc r32/r64, r (reg-direct only, parity conditions excluded —
+  // blink's PF is a lazy parity byte, not a plain flags bit). args[0]:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] dst register index
+  //   bits[39:36] src register index
+  //   bits[43:40] condition code nibble (Jcc/cmovcc encoding; never A/B)
+  //   bit[44]     wide (r64)
+  // args[1] = offsetof(struct Machine, flags). Reads m->flags, writes no
+  // flags. NOTE r32 cmov writes (zero-extends) the destination even when
+  // the condition is false, exactly like WriteRegister().
+  kOwcJitKindCmovReg = 11,
 };
 
 enum OwcJitLayoutWord {
@@ -109,6 +136,9 @@ void OwcJitEndOpLayout(struct Machine *, u64, u64, u64);
 void OwcJitMovRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitAluRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitShiftRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitMovImmLayout(struct Machine *, u64, u64, u64);
+void OwcJitImulRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitCmovRegLayout(struct Machine *, u64, u64, u64);
 // Returns 1 if the op was appended as a lowered flag-dead register-ALU or
 // shift record, -1 if appending failed, 0 if the op does not qualify.
 int OwcJitTryAppendAluReg(struct Machine *, u64 rde, i64 disp, u64 uimm0);

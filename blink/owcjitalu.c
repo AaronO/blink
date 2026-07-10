@@ -233,6 +233,161 @@ void OwcJitShiftRegLayout(struct Machine *m, u64 ctl, u64 cnt, u64 reserved) {
   }
 }
 
+// M3 fallback for kOwcJitKindMovImm records: dst = value (r32 zero-extends,
+// exactly like WriteRegister). The producer already truncated/extended the
+// value, so wide simply selects the store width. See owcjit.h.
+void OwcJitMovImmLayout(struct Machine *m, u64 ctl, u64 val, u64 reserved) {
+  unsigned dst = ctl >> 32 & 15;
+  bool wide = ctl >> 43 & 1;
+  (void)reserved;
+  Put64(m->weg[dst], wide ? val : (u32)val);
+}
+
+// M3 fallback for kOwcJitKindImulReg records: low-bits multiply, no flag
+// writes (CF|OF proved dead at record time). Register form multiplies
+// dst*src; the immediate form multiplies src*imm. See owcjit.h.
+void OwcJitImulRegLayout(struct Machine *m, u64 ctl, u64 imm, u64 reserved) {
+  unsigned dst = ctl >> 32 & 15;
+  unsigned src = ctl >> 36 & 15;
+  bool wide = ctl >> 43 & 1;
+  bool hasimm = ctl >> 44 & 1;
+  u64 x, y, z;
+  (void)reserved;
+  if (hasimm) {
+    x = wide ? Get64(m->weg[src]) : Get32(m->weg[src]);
+    y = imm;
+  } else {
+    x = wide ? Get64(m->weg[dst]) : Get32(m->weg[dst]);
+    y = wide ? Get64(m->weg[src]) : Get32(m->weg[src]);
+  }
+  z = x * y;  // low bits: signed and unsigned multiply are identical
+  Put64(m->weg[dst], wide ? z : (u32)z);
+}
+
+// Evaluate a (non-parity) x86 condition code nibble against m->flags —
+// bit-for-bit the same logic as blink's kConditionCode helpers (flags.h).
+static bool OwcJitEvalCc(u32 f, unsigned cc) {
+  bool r;
+  switch (cc >> 1) {
+    case 0:  // O / NO
+      r = (f >> FLAGS_OF) & 1;
+      break;
+    case 1:  // B / NB (AE)
+      r = (f >> FLAGS_CF) & 1;
+      break;
+    case 2:  // Z / NZ
+      r = (f >> FLAGS_ZF) & 1;
+      break;
+    case 3:  // BE / NBE (A)
+      r = ((f >> FLAGS_CF) | (f >> FLAGS_ZF)) & 1;
+      break;
+    case 4:  // S / NS
+      r = (f >> FLAGS_SF) & 1;
+      break;
+    case 6:  // L / NL (GE)
+      r = ((f >> FLAGS_SF) ^ (f >> FLAGS_OF)) & 1;
+      break;
+    case 7:  // LE / NLE (G)
+      r = ((f >> FLAGS_ZF) | ((f >> FLAGS_SF) ^ (f >> FLAGS_OF))) & 1;
+      break;
+    default:  // parity: never recorded
+      __builtin_unreachable();
+  }
+  return r ^ (cc & 1);
+}
+
+// M3 fallback for kOwcJitKindCmovReg records. Note the r32 form writes
+// (zero-extends) the destination even when the condition is false, exactly
+// like OpCmovImpl + WriteRegister. See owcjit.h.
+void OwcJitCmovRegLayout(struct Machine *m, u64 ctl, u64 flags_off,
+                         u64 reserved) {
+  unsigned dst = ctl >> 32 & 15;
+  unsigned src = ctl >> 36 & 15;
+  unsigned cc = ctl >> 40 & 15;
+  bool wide = ctl >> 44 & 1;
+  u64 x;
+  (void)flags_off;
+  (void)reserved;
+  x = OwcJitEvalCc(m->flags, cc) ? Get64(m->weg[src]) : Get64(m->weg[dst]);
+  Put64(m->weg[dst], wide ? x : (u32)x);
+}
+
+// mov r,imm — 0xB8 row (imm32/imm64) and reg-direct 0xC7/0 (imm32,
+// sign-extended for r64 by the decoder). Flag-free, so no liveness gate.
+static int TryAppendMovImm(P, struct JitBlock *jb) {
+  unsigned dst;
+  u64 ctl, val;
+  int mop = Mopcode(rde);
+  if (mop >= 0x0B8 && mop <= 0x0BF) {
+    dst = RexbSrm(rde);
+  } else if (mop == 0x0C7) {
+    if (!IsModrmRegister(rde) || ModrmReg(rde) != 0) return 0;
+    dst = RexbRm(rde);
+  } else {
+    return 0;
+  }
+  // WriteRegister() stores uimm0 as-is for r64 and (u32)uimm0 for r32; bake
+  // the same value into the record so host and fallback just store it.
+  val = Rexw(rde) ? uimm0 : (u32)uimm0;
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)dst << 32 |
+        (u64)!!Rexw(rde) << 43;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindMovImm, kOwcJitSigM3,
+                                (void *)OwcJitMovImmLayout, ctl, val, 0)
+             ? 1
+             : -1;
+}
+
+// imul reg forms: 0x1AF (dst *= src) and 0x69/0x6B (dst = src * imm).
+// AluImul writes only CF/OF, so those two flags must be provably dead.
+static int TryAppendImulReg(P, struct JitBlock *jb) {
+  bool hasimm;
+  u64 ctl, imm;
+  switch (Mopcode(rde)) {
+    case 0x1AF:  // imul Gvqp,Evqp
+      hasimm = false;
+      break;
+    case 0x069:  // imul Gvqp,Evqp,Ivds
+    case 0x06B:  // imul Gvqp,Evqp,Ibs
+      hasimm = true;
+      break;
+    default:
+      return 0;
+  }
+  if (!IsModrmRegister(rde)) return 0;
+  if (GetNeededFlags(m, m->ip, CF | OF) != 0) return 0;
+  jb->owc_flags_stale |= (u32)(CF | OF);
+  imm = hasimm ? uimm0 : 0;
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)RexrReg(rde) << 32 |
+        (u64)RexbRm(rde) << 36 | (u64)!!Rexw(rde) << 43 |
+        (u64)hasimm << 44;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindImulReg, kOwcJitSigM3,
+                                (void *)OwcJitImulRegLayout, ctl, imm, 0)
+             ? 1
+             : -1;
+}
+
+// cmovcc r,r (reg-direct, non-parity conditions). Reads m->flags, writes no
+// flags, so no liveness gate; the flags word is always architecturally
+// current at record boundaries (flag-dead lowerings only skip writes whose
+// readers were proven absent by the same crawl that would have seen us).
+static int TryAppendCmovReg(P, struct JitBlock *jb) {
+  unsigned cc;
+  u64 ctl;
+  int mop = Mopcode(rde);
+  if (mop < 0x140 || mop > 0x14F) return 0;
+  cc = mop & 15;
+  if (cc == 0xA || cc == 0xB) return 0;  // parity: lazy byte, not a bit
+  if (!IsModrmRegister(rde)) return 0;
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)RexrReg(rde) << 32 |
+        (u64)RexbRm(rde) << 36 | (u64)cc << 40 | (u64)!!Rexw(rde) << 44;
+  return OwcJitAppendRecordKind(
+             jb, kOwcJitKindCmovReg, kOwcJitSigM3,
+             (void *)OwcJitCmovRegLayout, ctl,
+             (u64)offsetof(struct Machine, flags), 0)
+             ? 1
+             : -1;
+}
+
 // Map the BSU ModrmReg selector to the kind-8 control selector, or -1 when
 // the form is not lowerable (rcl/rcr read CF).
 static int ShiftSelector(unsigned bsu) {
@@ -297,6 +452,9 @@ int OwcJitTryAppendAluReg(P) {
   if (!jb || AluLowerDisabled()) return 0;
   if (Mode(rde) != XED_MODE_LONG || Osz(rde) || Lock(rde)) return 0;
   if ((shifted = TryAppendShiftReg(A, jb))) return shifted;
+  if ((shifted = TryAppendMovImm(A, jb))) return shifted;
+  if ((shifted = TryAppendImulReg(A, jb))) return shifted;
+  if ((shifted = TryAppendCmovReg(A, jb))) return shifted;
   switch (Mopcode(rde)) {
     case 0x001:  // add rm,r
     case 0x009:  // or  rm,r
