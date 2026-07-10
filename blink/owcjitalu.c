@@ -708,6 +708,48 @@ static int TryAppendShiftReg(P, struct JitBlock *jb) {
              : -1;
 }
 
+// Architectural nops append NOTHING: the op body is empty, so no record is
+// emitted at all (dynamic profiling: nop was 7.4% of esbuild's generic
+// helper calls, each a call_indirect into an empty function). This is safe
+// because AddPath_StartOp carries ALL of the per-op IP bookkeeping
+// (AddIp/SkewIp records or pure skew accumulation) before the body record
+// would be appended, and a nop touches no register, no flag, no memory
+// (m->reserving stays false, so no EndOp record is owed either). Covered
+// forms, mirroring machine.c's dispatch exactly:
+//   0x090 nop           — minus xchg-r8 (Rexb) and pause (REP);
+//                         66-prefixed 0x90 (xchg ax,ax) is still a nop
+//   0x11F nopEv (0F1F)  — minus blink's bofram (mod/reg/rm 0105) and
+//                         binbase (0007/0107/0207) magic forms
+//   0x10D, 0x118-0x11E  — OpHintNopEv rows (empty handler)
+// Returns 1 to report "appended successfully" with zero records.
+static int TryAppendNop(P) {
+  switch (Mopcode(rde)) {
+    case 0x090:
+      return !Rexb(rde) && Rep(rde) != 3 ? 1 : 0;
+    case 0x11F:
+      switch (ModrmMod(rde) << 6 | ModrmReg(rde) << 3 | ModrmRm(rde)) {
+        case 0105:  // OpBofram
+        case 0007:  // OpBinbase
+        case 0107:
+        case 0207:
+          return 0;
+        default:
+          return 1;
+      }
+    case 0x10D:
+    case 0x118:
+    case 0x119:
+    case 0x11A:
+    case 0x11B:
+    case 0x11C:
+    case 0x11D:
+    case 0x11E:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 // If the op is a flag-dead r32/r64 add/or/and/sub/xor with register or
 // immediate source, append it as a kind-7 record (host lowers to a handful
 // of straight-line wasm instructions; old hosts call the layout helper).
@@ -719,6 +761,9 @@ int OwcJitTryAppendAluReg(P) {
   struct JitBlock *jb = m->path.jb;
   if (!jb || AluLowerDisabled()) return 0;
   if (Mode(rde) != XED_MODE_LONG || Lock(rde)) return 0;
+  // nops first (they carry 66/F2/F3 prefixes of their own, so they must
+  // precede the Osz gate) — an elided nop emits no record at all.
+  if ((shifted = TryAppendNop(A))) return shifted;
   // xmm ops interpret 66/F2/F3 prefixes themselves, so they are tried
   // before the Osz gate that protects the 16-bit GPR forms below.
   if ((shifted = TryAppendXmmReg(A, jb))) return shifted;
