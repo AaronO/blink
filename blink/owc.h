@@ -442,6 +442,13 @@ __attribute__((import_module("owc"), import_name("jit_compile"))) int32_t
 OwcImportJitCompile(const void *, int32_t);
 __attribute__((import_module("owc"), import_name("jit_free"))) int32_t
 OwcImportJitFree(uintptr_t);
+// jit_chain_ready(virt, fnptr): the hook for `virt` points at `fnptr` and the
+// block is safe to enter WITHOUT Actor mediation (first-run differential
+// verify already cleared, or was never armed). The host may now patch pending
+// block-chaining exit cells that target `virt`, and admit virt->fnptr for
+// edges installed later. Purely advisory for hosts without wasm tail calls.
+__attribute__((import_module("owc"), import_name("jit_chain_ready"))) void
+OwcImportJitChainReady(uint64_t, int32_t);
 __attribute__((import_module("owc"), import_name("spawn_sync"))) int32_t
 OwcImportSpawnSync(const char *, int32_t, const char *, int32_t, const char *,
                    int32_t, const char *, int32_t, char *, int32_t);

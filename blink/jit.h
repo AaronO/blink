@@ -204,6 +204,11 @@ struct JitBlock {
   bool owc_verify_safe;
   bool owc_needs_end_op;
   bool owc_has_layout;
+  bool owc_terminal_jcc;  // block ends in an absorbed terminal JE/JNE
+  u64 owc_chain_next;     // static fall-through successor virt (0 = none)
+  u64 owc_chain_taken;    // static taken-branch successor virt (terminal Jcc)
+  void *owc_chain_cells;  // calloc'd chain exit cells; ownership moves to the
+                          // hook on FinishJit success (freed here otherwise)
 #endif
 };
 
@@ -217,6 +222,9 @@ struct OwcJitHook {
   bool verify;
   bool verify_safe;
   bool blacklisted;
+  void *chain_cells;  // chain exit cells owned by this hook; freed AFTER
+                      // FreeCompiled (the host drops all cell references
+                      // inside jit_free, before it returns)
 };
 
 struct JitHooks {

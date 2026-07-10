@@ -740,6 +740,16 @@ void CompletePath(P) {
   FlushSkew(A);
 #ifndef OWC_JIT
   AppendJitJump(m->path.jb, (void *)m->system->ender);
+#else
+  // Every CompletePath call site leaves m->ip at the block's unique static
+  // fall-through successor: pre-op completion runs before m->ip advances
+  // past the op NOT in the path, and the hook-collision site completes with
+  // m->ip at the already-hooked address. Absorbed terminal JE/JNE blocks
+  // captured their two successors in OwcJitAppendTerminalJcc instead (their
+  // CompletePath runs after the branch may have moved m->ip).
+  if (m->path.jb && !m->path.jb->owc_terminal_jcc) {
+    m->path.jb->owc_chain_next = m->ip;
+  }
 #endif
   FinishPath(m);
 }
@@ -748,6 +758,7 @@ void FinishPath(struct Machine *m) {
   unassert(IsMakingPath(m));
 #ifdef OWC_JIT
   OwcJitAppendEndOpIfNeeded(m->path.jb);
+  OwcJitAppendChain(m->path.jb);
 #endif
   FlushCod(m->path.jb);
   STATISTIC(path_longest_bytes =

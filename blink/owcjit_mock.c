@@ -427,6 +427,13 @@ int owc_jit_free(uintptr_t fnptr) {
   return -EINVAL;
 }
 
+// The mock host runs every record's carried helper (a chain record's helper
+// is a no-op), and never chains — chain-ready is advisory, so ignore it.
+void owc_jit_chain_ready(u64 virt, uintptr_t fnptr) {
+  (void)virt;
+  (void)fnptr;
+}
+
 static void OwcJitMockRunSlot(unsigned slot, struct Machine *m) {
   unsigned i;
   struct OwcJitMockRecord *r;

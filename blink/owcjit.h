@@ -114,6 +114,27 @@ enum OwcJitKind {
   //   bits[63:48] must be 0
   // args[1] = args[2] = 0. VEX-encoded and memory forms never lower.
   kOwcJitKindXmmReg = 12,
+  // Block-chaining exit descriptor. Appended by FinishPath as the LAST
+  // record (kind 14, when present, directly follows kind 13). The carried
+  // helper is an address-taken no-op, so old hosts execute nothing extra;
+  // new hosts with wasm tail calls emit a chained epilogue instead:
+  //   if (m->attention) return;               // side-exit to Actor
+  //   return_call_indirect(table[*cell]);     // tail-call the successor
+  // Exit cells live in guest linear memory (blink callocs them, the hook
+  // owns them); the HOST initializes every cell to its return-trampoline
+  // slot at jit_compile time and only patches in a successor slot after
+  // BOTH endpoints reported owc.jit_chain_ready (hook installed AND the
+  // first-run differential verify cleared or never armed). jit_free MUST
+  // repoint dependent cells back to the trampoline before returning.
+  //   kind 13 (sig M3): args[0] = block start virt;
+  //     args[1] = offsetof(struct Machine, attention) << 32 | cell_base;
+  //     args[2] = fall-through successor virt (0 = none).
+  //   kind 14 (sig M1): args[0] = taken-branch successor virt, for blocks
+  //     ending in an absorbed terminal JE/JNE. Cell layout: cell_base[0] =
+  //     fall-through, cell_base[1] = taken (u32 table-slot indices).
+  // OWC_JIT_CHAIN=0 in the guest env suppresses these records entirely.
+  kOwcJitKindChain = 13,
+  kOwcJitKindChainTaken = 14,
 };
 
 enum OwcJitLayoutWord {
@@ -134,6 +155,7 @@ enum OwcJitLayoutWord {
 #ifdef OWC_JIT_MOCK
 intptr_t owc_jit_compile(const void *, int);
 int owc_jit_free(uintptr_t);
+void owc_jit_chain_ready(u64, uintptr_t);
 bool OwcJitMockRememberFunction(u32, void *);
 #else
 #include "blink/owc.h"
@@ -154,6 +176,11 @@ void OwcJitMovImmLayout(struct Machine *, u64, u64, u64);
 void OwcJitImulRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitCmovRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitXmmRegLayout(struct Machine *, u64, u64, u64);
+// No-op fallbacks carried by the chain records so pre-chaining hosts stay
+// correct (they ignore `kind` and call the record's fn helper).
+void OwcJitChainInfo(struct Machine *, u64, u64, u64);
+void OwcJitChainTakenInfo(struct Machine *, u64);
+bool OwcJitAppendChain(struct JitBlock *);
 // Returns 1 if the op was appended as a lowered flag-dead register-ALU or
 // shift record, -1 if appending failed, 0 if the op does not qualify.
 int OwcJitTryAppendAluReg(struct Machine *, u64 rde, i64 disp, u64 uimm0);

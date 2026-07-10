@@ -358,6 +358,68 @@ bool OwcJitAppendEndOpIfNeeded(struct JitBlock *jb) {
   return true;
 }
 
+// Address-taken no-op fallbacks for the kind-13/14 chain records: hosts that
+// predate block chaining ignore `kind` and call these, which must not touch
+// any Machine state (the successor dispatch stays with the Actor loop).
+void OwcJitChainInfo(struct Machine *m, u64 virt, u64 attn_cells, u64 next) {
+  (void)m;
+  (void)virt;
+  (void)attn_cells;
+  (void)next;
+}
+
+void OwcJitChainTakenInfo(struct Machine *m, u64 taken) {
+  (void)m;
+  (void)taken;
+}
+
+// Kill switch: OWC_JIT_CHAIN=0 (or false/off/no) in the guest env suppresses
+// chain records entirely, so blocks always return to the Actor loop.
+static bool OwcJitChainDisabled(void) {
+  static int off = -1;
+  if (off < 0) {
+    const char *s = getenv("OWC_JIT_CHAIN");
+    off = s && (!strcmp(s, "0") || !strcmp(s, "false") || !strcmp(s, "off") ||
+                !strcmp(s, "no"));
+  }
+  return off;
+}
+
+// Append the block-chaining exit descriptor (kind 13 [+ kind 14]) as the
+// final record(s) and calloc the exit cells the generated epilogue will read.
+// A cell allocation failure just skips chaining (the block stays correct);
+// a record append failure poisons the block like any other append.
+bool OwcJitAppendChain(struct JitBlock *jb) {
+  u32 *cells;
+  u64 attn_cells;
+  unsigned ncells;
+  _Static_assert(offsetof(struct Machine, attention) <= UINT32_MAX,
+                 "OJIT chain Machine.attention offset");
+  if (!jb || jb->owc_failed || !jb->owc_records || !jb->virt) return true;
+  if (!jb->owc_terminal_jcc && !jb->owc_chain_next) return true;
+  if (OwcJitChainDisabled()) return true;
+  unassert(!jb->owc_chain_cells);
+  ncells = jb->owc_terminal_jcc ? 2 : 1;
+  if (!(cells = (u32 *)calloc(ncells, sizeof(u32)))) return true;
+  attn_cells = (u64)(u32)offsetof(struct Machine, attention) << 32 |
+               (u32)(uintptr_t)cells;
+  if (!OwcJitAppendRecordKind(jb, kOwcJitKindChain, kOwcJitSigM3,
+                              (void *)OwcJitChainInfo, (u64)jb->virt,
+                              attn_cells, jb->owc_chain_next)) {
+    free(cells);
+    return false;
+  }
+  if (jb->owc_terminal_jcc &&
+      !OwcJitAppendRecordKind(jb, kOwcJitKindChainTaken, kOwcJitSigM1,
+                              (void *)OwcJitChainTakenInfo,
+                              jb->owc_chain_taken, 0, 0)) {
+    free(cells);
+    return false;
+  }
+  jb->owc_chain_cells = cells;
+  return true;
+}
+
 bool OwcJitIsTerminalJcc(u64 rde) {
   int op = Mopcode(rde);
   return op == 0x074 || op == 0x075 || op == 0x184 || op == 0x185;
@@ -409,9 +471,19 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
   layout1 = (u32)offsetof(struct Machine, attention) | (u64)(u32)ZF << 32;
   branch = (u32)(i32)disp | (u64)(u8)Oplength(rde) << 32 |
            (u64)(op == 0x075 || op == 0x185) << 40;
-  return OwcJitAppendRecordKind(
-      jb, kOwcJitKindTerminalJcc, kOwcJitSigM3,
-      (void *)OwcJitEndOpLayout, layout0, layout1, branch);
+  if (!OwcJitAppendRecordKind(jb, kOwcJitKindTerminalJcc, kOwcJitSigM3,
+                              (void *)OwcJitEndOpLayout, layout0, layout1,
+                              branch)) {
+    return false;
+  }
+  // Stash the two static successors for the chain descriptor. This append
+  // site runs inside OpJcc, after GeneralDispatch advanced m->ip past the
+  // branch: m->ip == fall-through, m->ip + disp == taken target (both proved
+  // on-page by OwcJitCanAbsorbTerminalJcc).
+  jb->owc_terminal_jcc = true;
+  jb->owc_chain_next = m->ip;
+  jb->owc_chain_taken = m->ip + disp;
+  return true;
 }
 
 static bool OwcJitCanVerifyOp(u64 rde) {
@@ -544,6 +616,7 @@ static struct JitBlock *NewJitBlock(void) {
 
 static void FreeJitBlock(struct JitBlock *jb) {
   if (jb) {
+    free(jb->owc_chain_cells);  // still owned iff FinishJit didn't install it
     free(jb->addr);
     free(jb);
     STATISTIC(++jit_frees);
@@ -616,6 +689,20 @@ static int OwcJitHostFree(uintptr_t func) {
 #endif
 }
 
+// Tell the host `virt` resolves to `func` and the block may be chain-entered
+// (hook installed AND first-run verify cleared or never armed). Idempotent
+// on the host side; suppressed by the OWC_JIT_CHAIN=0 kill switch alongside
+// the chain records themselves.
+static void OwcJitHostChainReady(u64 virt, uintptr_t func) {
+  if (!func || func == (uintptr_t)JitlessDispatch) return;
+  if (OwcJitChainDisabled()) return;
+#ifdef OWC_JIT_MOCK
+  owc_jit_chain_ready(virt, func);
+#else
+  OwcImportJitChainReady(virt, (int32_t)func);
+#endif
+}
+
 static void FreeCompiled(uintptr_t func) {
   if (func && func != (uintptr_t)JitlessDispatch) {
     OwcJitHostFree(func);
@@ -652,7 +739,8 @@ static struct JitPage *GetOrCreateJitPage(struct Jit *jit, i64 addr) {
 
 static bool SetHookUnlocked(struct Jit *jit, u64 virt, uintptr_t func,
                             bool blacklisted, bool verify_safe,
-                            unsigned steps, u32 flags_stale) {
+                            unsigned steps, u32 flags_stale,
+                            void *chain_cells) {
   struct JitPage *jp;
   struct OwcJitHook *h;
   if (!virt) return true;
@@ -660,6 +748,12 @@ static bool SetHookUnlocked(struct Jit *jit, u64 virt, uintptr_t func,
   if (h->func && h->func != func) {
     FreeCompiled(h->func);
   }
+  if (h->chain_cells && h->chain_cells != chain_cells) {
+    // Freed strictly AFTER FreeCompiled above: the host drops every
+    // reference to these cells inside jit_free, before it returns.
+    free(h->chain_cells);
+  }
+  h->chain_cells = chain_cells;
   h->func = func;
   h->steps = steps;
   h->flags_stale = flags_stale;
@@ -675,11 +769,12 @@ static bool SetHookUnlocked(struct Jit *jit, u64 virt, uintptr_t func,
 }
 
 static bool SetHook(struct Jit *jit, u64 virt, uintptr_t func, bool blacklisted,
-                    bool verify_safe, unsigned steps, u32 flags_stale) {
+                    bool verify_safe, unsigned steps, u32 flags_stale,
+                    void *chain_cells) {
   bool ok;
   LockJit(jit);
   ok = SetHookUnlocked(jit, virt, func, blacklisted, verify_safe, steps,
-                       flags_stale);
+                       flags_stale, chain_cells);
   UnlockJit(jit);
   return ok;
 }
@@ -696,6 +791,10 @@ static void DeleteHookUnlocked(struct Jit *jit, u64 virt) {
   struct OwcJitHook *h;
   if ((h = FindHook(jit, virt))) {
     FreeCompiled(h->func);
+    // AFTER FreeCompiled: jit_free repointed all dependent chain cells and
+    // dropped its references to ours before returning.
+    free(h->chain_cells);
+    h->chain_cells = 0;
     h->func = 0;
     h->steps = 0;
     h->flags_stale = 0;
@@ -725,6 +824,7 @@ int DestroyJit(struct Jit *jit) {
   LockJit(jit);
   for (i = 0; i < jit->hooks.n; ++i) {
     FreeCompiled(jit->hooks.p[i].func);
+    free(jit->hooks.p[i].chain_cells);
   }
   for (e = dll_first(jit->pages); e; e = e2) {
     e2 = dll_next(jit->pages, e);
@@ -802,7 +902,7 @@ struct JitBlock *StartJit(struct Jit *jit, i64 opt_virt) {
   jb->virt = opt_virt;
   jb->pagegen = atomic_load_explicit(&jit->pagegen, memory_order_acquire);
   if (opt_virt) {
-    SetHook(jit, opt_virt, (uintptr_t)JitlessDispatch, false, false, 0, 0);
+    SetHook(jit, opt_virt, (uintptr_t)JitlessDispatch, false, false, 0, 0, 0);
     STATISTIC(++jit_hooks_staged);
   }
   return jb;
@@ -833,7 +933,7 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
       StrictVerifyPolicy()) {
     STATISTIC(++owc_jit_verify_skipped);
     STATISTIC(++owc_jit_blacklists);
-    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0);
+    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0, 0);
     FreeJitBlock(jb);
     return false;
   }
@@ -843,20 +943,28 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
     func = OwcJitHostCompile(jb->addr, jb->index);
     if (func > 0) {
       ok = SetHook(jit, jb->virt, (uintptr_t)func, false, jb->owc_verify_safe,
-                   jb->owc_steps, jb->owc_flags_stale);
+                   jb->owc_steps, jb->owc_flags_stale, jb->owc_chain_cells);
       if (ok) {
+        jb->owc_chain_cells = 0;  // ownership moved to the hook
         STATISTIC(++jit_hooks_installed);
+        // Chain-ready NOW iff OwcJitEnter would clear verify on the first
+        // Actor entry anyway (mirror its skip conditions); otherwise the
+        // verify-success path reports it, preserving the invariant that a
+        // block is never chain-entered before its differential check ran.
+        if (!OWC_JIT_VERIFY || !jb->owc_steps || !jb->owc_verify_safe) {
+          OwcJitHostChainReady(jb->virt, (uintptr_t)func);
+        }
       } else {
         FreeCompiled((uintptr_t)func);
       }
     } else {
       STATISTIC(++owc_jit_compile_fails);
       STATISTIC(++owc_jit_blacklists);
-      SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0);
+      SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0, 0);
     }
   } else if (jb->virt) {
     STATISTIC(++owc_jit_blacklists);
-    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0);
+    SetHook(jit, jb->virt, (uintptr_t)JitlessDispatch, true, false, 0, 0, 0);
   }
   FreeJitBlock(jb);
   return ok;
@@ -1049,6 +1157,9 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
   if (EqualMachineState(&si, &sj, flags_stale)) {
     STATISTIC(++owc_jit_verify_ok);
     ClearVerify(&m->system->jit, virt, func);
+    // The differential check passed on an Actor entry — the block may now be
+    // entered via chained tail calls that bypass OwcJitEnter entirely.
+    OwcJitHostChainReady(virt, func);
     RestoreMachineState(m, &sj);
   } else {
     STATISTIC(++owc_jit_verify_mismatch);
