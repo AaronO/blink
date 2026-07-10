@@ -1110,9 +1110,23 @@ static void Bitscan(P, u64 op(u64, struct Machine *)) {
   }
 }
 
+// BSF/BSR leave the destination architecturally UNCHANGED when the source
+// is zero (Intel documents the destination as "undefined" but every real
+// CPU preserves it, and compilers rely on that: LLVM's pre-BMI cttz idiom
+// is `mov $64, %dst; bsf %src, %dst`). Only ZF may be updated. There is
+// deliberately no Jitter fast path here — the generic path calls this op
+// so the conditional write stays correct under the JIT as well.
+static void BitscanPreserveOnZero(P, u64 op(u64, struct Machine *)) {
+  u64 x = ReadMemory(rde, GetModrmRegisterWordPointerReadOszRexw(A));
+  u64 r = op(x, m);
+  if (x) {
+    WriteRegister(rde, RegRexrReg(m, rde), r);
+  }
+}
+
 static void OpBsf(P) {
-  u64 (*op)(u64, struct Machine *);
   if (Rep(rde) == 3) {
+    u64 (*op)(u64, struct Machine *);
     if (Rexw(rde)) {
       op = AluLzcnt64;
     } else if (!Osz(rde)) {
@@ -1120,15 +1134,15 @@ static void OpBsf(P) {
     } else {
       op = AluLzcnt16;
     }
+    Bitscan(A, op);
   } else {
-    op = AluBsf;
+    BitscanPreserveOnZero(A, AluBsf);
   }
-  Bitscan(A, op);
 }
 
 static void OpBsr(P) {
-  u64 (*op)(u64, struct Machine *);
   if (Rep(rde) == 3) {
+    u64 (*op)(u64, struct Machine *);
     if (Rexw(rde)) {
       op = AluTzcnt64;
     } else if (!Osz(rde)) {
@@ -1136,10 +1150,10 @@ static void OpBsr(P) {
     } else {
       op = AluTzcnt16;
     }
+    Bitscan(A, op);
   } else {
-    op = AluBsr;
+    BitscanPreserveOnZero(A, AluBsr);
   }
-  Bitscan(A, op);
 }
 
 static void Op1b8(P) {
