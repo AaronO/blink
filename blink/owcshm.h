@@ -31,8 +31,13 @@ struct OwcShmMapping {
 };
 
 // memfd_create(2): creates a real VFS-backed file under
-// /dev/shm/memfd:<name>.<pid>.<counter> so the OWC kernel (and
-// SCM_RIGHTS path-capability fd passing) can see it by path.
+// OWC_MEMFD_DIR/memfd:<name>.<pid>.<counter> so the OWC kernel (and
+// SCM_RIGHTS path-capability fd passing) can see it by path. The dir
+// MUST live on hostfs: /dev is a blink-internal devfs mount, so files
+// under /dev/shm never reach the OWC kernel VFS and their fds carry no
+// host filefd for SCM_RIGHTS translation (EOPNOTSUPP from sendmsg).
+#define OWC_MEMFD_DIR "/tmp/.owc-shm"
+#define OWC_MEMFD_PATH_PREFIX OWC_MEMFD_DIR "/memfd:"
 int SysMemfdCreate(struct Machine *, i64 nameaddr, i32 flags);
 
 // Records a writable MAP_SHARED file mapping. Takes its own dup of

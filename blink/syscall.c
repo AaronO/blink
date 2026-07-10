@@ -7031,7 +7031,8 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
     // (weston seals F_SEAL_SHRINK after memfd_create and checks the
     // return value), F_GET_SEALS reports no seals. Files that didn't
     // come from memfd_create get EINVAL like Linux.
-    if (fd->path && !strncmp(fd->path, "/dev/shm/memfd:", 15)) {
+    if (fd->path && !strncmp(fd->path, OWC_MEMFD_PATH_PREFIX,
+                             strlen(OWC_MEMFD_PATH_PREFIX))) {
       rc = 0;
     } else {
       rc = einval();

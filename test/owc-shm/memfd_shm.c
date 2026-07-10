@@ -3,7 +3,7 @@
 // Exercises the exact sequence a libwayland shm client performs:
 //   memfd_create -> (F_ADD_SEALS) -> posix_fallocate/ftruncate ->
 //   mmap(MAP_SHARED) -> close(fd) -> draw -> socket write (commit)
-// and then verifies, through an INDEPENDENT open of the /dev/shm file
+// and then verifies, through an INDEPENDENT open of the /tmp/.owc-shm file
 // by path, that the guest's pixel writes reached the file at each of
 // the three flush boundaries: socket send, msync, munmap.
 //
@@ -33,17 +33,17 @@ static int fail_msg(const char *what) {
   return 1;
 }
 
-// The memfd backing file lives at /dev/shm/memfd:<name>.<pid>.<counter>;
+// The memfd backing file lives at /tmp/.owc-shm/memfd:<name>.<pid>.<counter>;
 // find it by prefix scan since the counter isn't observable.
 static int find_backing_path(const char *name, char *out, size_t outlen) {
   DIR *d;
   struct dirent *e;
   char prefix[128];
   snprintf(prefix, sizeof(prefix), "memfd:%s.%d.", name, (int)getpid());
-  if (!(d = opendir("/dev/shm"))) return -1;
+  if (!(d = opendir("/tmp/.owc-shm"))) return -1;
   while ((e = readdir(d))) {
     if (!strncmp(e->d_name, prefix, strlen(prefix))) {
-      snprintf(out, outlen, "/dev/shm/%s", e->d_name);
+      snprintf(out, outlen, "/tmp/.owc-shm/%s", e->d_name);
       closedir(d);
       return 0;
     }
@@ -123,7 +123,7 @@ int main(void) {
   if (ftruncate(fd, POOL_SIZE) == -1) return fail_errno("ftruncate");
 
   if (find_backing_path("wl-pool", path, sizeof(path)) == -1)
-    return fail_msg("backing file not found under /dev/shm");
+    return fail_msg("backing file not found under /tmp/.owc-shm");
   printf("backing file: %s\n", path);
 
   // --- map shared, then close the fd like weston does ---

@@ -68,9 +68,9 @@ int SysMemfdCreate(struct Machine *m, i64 nameaddr, i32 flags) {
   // The file must live at a real path: OWC's SCM_RIGHTS fd passing
   // serializes fds as path-based capabilities, and the compositor reads
   // the pool through the OWC kernel VFS by path.
-  VfsMkdir(AT_FDCWD, "/dev", 0755);       // ignore EEXIST
-  VfsMkdir(AT_FDCWD, "/dev/shm", 01777);  // ignore EEXIST
-  snprintf(path, sizeof(path), "/dev/shm/memfd:%s.%d.%" PRIu64, clean,
+  VfsMkdir(AT_FDCWD, "/tmp", 01777);          // ignore EEXIST
+  VfsMkdir(AT_FDCWD, OWC_MEMFD_DIR, 01777);   // ignore EEXIST
+  snprintf(path, sizeof(path), OWC_MEMFD_PATH_PREFIX "%s.%d.%" PRIu64, clean,
            m->system->pid, ++g_owc_memfd_counter);
   sysflags = O_RDWR | O_CREAT | O_EXCL;
   if (flags & MFD_CLOEXEC_LINUX) sysflags |= O_CLOEXEC;
@@ -86,7 +86,7 @@ int SysMemfdCreate(struct Machine *m, i64 nameaddr, i32 flags) {
   fd->path = strdup(path);
   UNLOCK(&m->system->fds.lock);
   // NOTE: the backing file is intentionally NOT unlinked, and is leaked
-  // until /dev/shm is cleaned externally: the path is the capability
+  // until OWC_MEMFD_DIR is cleaned externally: the path is the capability
   // that keeps SCM_RIGHTS passing and compositor-side reads working,
   // and dup()/fork()/SCM_RIGHTS make "last close" unknowable here.
   return fildes;
