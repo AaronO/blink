@@ -37,6 +37,7 @@
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/ndelay.h"
+#include "blink/owcpty.h"
 #include "blink/syscall.h"
 #include "blink/thread.h"
 #include "blink/types.h"
@@ -264,6 +265,105 @@ static int IoctlTiocnotty(int fildes) {
 #endif
 
 #ifdef OWC_WASM
+// ioctls for blink-internal pseudo-terminal fds (see blink/owcpty.h).
+// `fd` is the guest's struct Fd whose fd->fildes holds the pty registry
+// key. all termios/winsize structs are kept in guest format, so no host
+// xlat round-trip is needed.
+static int OwcPtyIoctl(struct Machine *m, struct Fd *fd, u64 request,
+                       i64 addr) {
+  u8 *p;
+  int val;
+  const u8 *q;
+  struct OwcPtyFd *pfd;
+  struct OwcPty *pty;
+  struct termios_linux gtio;
+  struct winsize_linux gws;
+  if (!(pfd = OwcPtyFindKey(fd->fildes))) return ebadf();
+  pty = pfd->pty;
+  // musl passes the request as a (signed) int, so TIOCGPTN (0x80045430)
+  // arrives sign-extended; compare the low 32 bits.
+  switch ((u32)request) {
+    case TIOCGPTN_LINUX:
+      if (!pfd->master) goto Enotty;
+      if (!(p = (u8 *)SchlepW(m, addr, 4))) return -1;
+      Write32(p, pty->unit);
+      return 0;
+    case TIOCSPTLCK_LINUX:
+      if (!pfd->master) goto Enotty;
+      if (!(q = (const u8 *)SchlepR(m, addr, 4))) return -1;
+      pty->locked = !!Read32(q);
+      return 0;
+    case TCGETS_LINUX:
+      return CopyToUserWrite(m, addr, &pty->termios, sizeof(pty->termios));
+    case TCSETS_LINUX:
+    case TCSETSW_LINUX:
+    case TCSETSF_LINUX:
+      if (CopyFromUserRead(m, &gtio, addr, sizeof(gtio)) == -1) return -1;
+      OwcPtySetTermios(pty, &gtio, request == TCSETSF_LINUX);
+      return 0;
+    case TIOCGWINSZ_LINUX:
+      return CopyToUserWrite(m, addr, &pty->winsize, sizeof(pty->winsize));
+    case TIOCSWINSZ_LINUX:
+      if (CopyFromUserRead(m, &gws, addr, sizeof(gws)) == -1) return -1;
+      OwcPtySetWinsize(pty, &gws);
+      return 0;
+    case TIOCSCTTY_LINUX:
+      pty->sid = OwcSystemSid(m->system);
+      if (pty->fgpgrp <= 0) pty->fgpgrp = OwcSystemPgid(m->system);
+      return 0;
+    case TIOCNOTTY_LINUX:
+      if (pty->sid == OwcSystemSid(m->system)) {
+        pty->sid = 0;
+        pty->fgpgrp = 0;
+      }
+      return 0;
+    case TIOCGPGRP_LINUX:
+      val = pty->fgpgrp > 0 ? pty->fgpgrp : pty->sid;
+      if (val <= 0) goto Enotty;
+      if (!(p = (u8 *)SchlepW(m, addr, 4))) return -1;
+      Write32(p, val);
+      return 0;
+    case TIOCSPGRP_LINUX:
+      if (!(q = (const u8 *)SchlepR(m, addr, 4))) return -1;
+      pty->fgpgrp = (i32)Read32(q);
+      return 0;
+    case TIOCGSID_LINUX:
+      if (pty->sid <= 0) goto Enotty;
+      if (!(p = (u8 *)SchlepW(m, addr, 4))) return -1;
+      Write32(p, pty->sid);
+      return 0;
+    case FIONREAD_LINUX:
+      if (!(p = (u8 *)SchlepW(m, addr, 4))) return -1;
+      Write32(p, pfd->master ? (u32)MIN(pty->out.len, (size_t)0x7fffffff)
+                             : (u32)OwcPtyInputReadable(pty));
+      return 0;
+    case TCFLSH_LINUX:
+      if (addr != TCIFLUSH_LINUX && addr != TCOFLUSH_LINUX &&
+          addr != TCIOFLUSH_LINUX) {
+        return einval();
+      }
+      OwcPtyFlushQueue(pty, (int)addr);
+      return 0;
+    case FIONBIO_LINUX:
+      if (!(q = (const u8 *)SchlepR(m, addr, 4))) return -1;
+      if (Read32(q)) {
+        fd->oflags |= O_NDELAY;
+      } else {
+        fd->oflags &= ~O_NDELAY;
+      }
+      return 0;
+    case TCSBRK_LINUX:
+    case TCXONC_LINUX:
+      return 0;
+    default:
+      LOGF("missing pty ioctl %#" PRIx64, request);
+      return einval();
+  }
+Enotty:
+  errno = ENOTTY;
+  return -1;
+}
+
 static int IsOwcTtyIoctl(u64 request) {
   switch (request) {
     case TIOCGWINSZ_LINUX:
@@ -372,6 +472,9 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
   }
   UNLOCK(&m->system->fds.lock);
 #ifdef OWC_WASM
+  if (fd && OwcPtyIsCb(fd->cb)) {
+    return OwcPtyIoctl(m, fd, request, addr);
+  }
   if (!fd &&
       (!IsOwcTtyIoctl(request) || OwcTtyIsatty(ttyfildes) <= 0)) {
     return -1;

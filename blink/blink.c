@@ -151,6 +151,19 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
   int syssig;
   struct sigaction sa;
   unassert(!IsSignalIgnoredByDefault(sig));
+#ifdef OWC_COOP_SCHED
+  if (OwcSchedIsActive()) {
+    // under the cooperative scheduler a fatal signal must only kill THIS
+    // guest process (recorded as a WIFSIGNALED wait status via the
+    // negative-rc convention), not the whole wasm instance — unless it's
+    // the root process, in which case OwcSchedExitGroup exits 128+sig.
+    if (IsSignalSerious(sig)) {
+      ERRF("pid %d terminating due to %s (rip=%#" PRIx64 " code=%d)",
+           m->system->pid, DescribeSignal(sig), m->ip, code);
+    }
+    OwcSchedExitGroup(m, -sig);
+  }
+#endif
   KillOtherThreads(m->system);
 #ifdef HAVE_JIT
   DisableJit(&m->system->jit);  // unmapping exec pages is slow

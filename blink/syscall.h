@@ -82,6 +82,9 @@ int mkfifo_(const char *, mode_t);
 bool OwcSpawnProbeIsActive(struct Machine *);
 int OwcSpawnProbeClose(struct Machine *, int);
 int OwcSpawnProbeCloseRange(struct Machine *, u32, u32, u32);
+// pty open interception (defined in syscall.c, used by open.c): returns a
+// guest fd, -1 with errno set, or INT_MIN when the path isn't pty-related.
+int OwcPtySysOpen(struct Machine *, const char *, i32, int);
 #endif
 
 void Strace(struct Machine *, const char *, bool, const char *, ...);

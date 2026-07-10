@@ -31,14 +31,10 @@
 #include "blink/owc.h"
 #endif
 
-// While every task is blocked we park the whole wasm instance in the host
-// (owc.idle_wait) instead of spinning on zero-timeout probes. Readiness that
-// only surfaces via re-probing (epoll/pipe-read/eventfd host fds) bounds the
-// park at kOwcIdleReadinessMs; pure timer waits park until their deadline;
-// an outer kOwcIdleMaxParkMs bounds everything (the host additionally wakes
-// early on stdin input and pending signals).
-#define kOwcIdleReadinessMs 10
-#define kOwcIdleMaxParkMs   250
+// The readiness epoch wakes external waits without periodic probes. Finite
+// deadlines are still clamped below; infinite waits normally wake through
+// Atomics.notify and use INT_MAX only as a defensive host timeout.
+#define kOwcIdleMaxParkMs 0x7fffffff
 
 #define kOwcSchedYield     10001
 #define kOwcSchedBlock     10002
@@ -58,8 +54,11 @@ enum OwcTaskState {
   kOwcTaskFutex,
   kOwcTaskEpoll,
   kOwcTaskEventfdRead,
+  kOwcTaskTimerfdRead,
 #ifdef OWC_WASM
   kOwcTaskRead,
+  kOwcTaskWrite,  // blocked pty write (reuses the read_* park fields)
+  kOwcTaskPoll,   // blocked poll()/ppoll(); re-probed by OwcPollFinishWait
 #endif
   kOwcTaskSleep,
   kOwcTaskWait,
@@ -82,9 +81,11 @@ struct OwcTask {
   i64 eventfd_readaddr;
   u64 eventfd_readsize;
 #ifdef OWC_WASM
-  int read_fd;
+  int read_fd;  // also the write fd while in kOwcTaskWrite
   i64 read_addr;
   u64 read_size;
+  i64 poll_fdsaddr;
+  u64 poll_nfds;
 #endif
   int wait_pid;
   i64 wait_wstatus_addr;
@@ -258,6 +259,8 @@ static void OwcSchedMakeRunnable(struct OwcTask *t, int rc) {
   t->read_fd = -1;
   t->read_addr = 0;
   t->read_size = 0;
+  t->poll_fdsaddr = 0;
+  t->poll_nfds = 0;
 #endif
   t->wait_pid = 0;
   t->wait_wstatus_addr = 0;
@@ -371,7 +374,9 @@ static void OwcSchedRecordProcessExit(struct System *s, int rc) {
   if (!(z = (struct OwcZombie *)calloc(1, sizeof(*z)))) return;
   z->pid = s->pid;
   z->ppid = OwcSchedGetPpid(s);
-  z->status = (rc & 255) << 8;
+  // negative rc = killed by signal -rc (WIFSIGNALED wait status);
+  // otherwise a normal exit code (WIFEXITED).
+  z->status = rc < 0 ? (-rc & 0x7f) : (rc & 255) << 8;
   z->next = g_owc_zombies;
   g_owc_zombies = z;
   OwcSchedReparentChildren(s->pid);
@@ -383,8 +388,11 @@ static bool OwcSchedIsBlocked(const struct OwcTask *t) {
     case kOwcTaskFutex:
     case kOwcTaskEpoll:
     case kOwcTaskEventfdRead:
+    case kOwcTaskTimerfdRead:
 #ifdef OWC_WASM
     case kOwcTaskRead:
+    case kOwcTaskWrite:
+    case kOwcTaskPoll:
 #endif
     case kOwcTaskSleep:
     case kOwcTaskWait:
@@ -420,12 +428,32 @@ static void OwcSchedWakeExpired(void) {
       rc = OwcEventfdFinishRead(t->machine, t->eventfd,
                                 t->eventfd_readaddr, t->eventfd_readsize);
       if (rc) OwcSchedMakeRunnable(t, rc);
+    } else if (t->state == kOwcTaskTimerfdRead) {
+      i64 read_rc;
+      if (OwcReadFinishWait(t->machine, t->eventfd, t->eventfd_readaddr,
+                            t->eventfd_readsize, &read_rc)) {
+        OwcSchedMakeRunnable(t, read_rc);
+      }
 #ifdef OWC_WASM
     } else if (t->state == kOwcTaskRead) {
       i64 read_rc;
       if (OwcReadFinishWait(t->machine, t->read_fd, t->read_addr,
                             t->read_size, &read_rc)) {
         OwcSchedMakeRunnable(t, read_rc);
+      }
+    } else if (t->state == kOwcTaskWrite) {
+      i64 write_rc;
+      if (OwcWriteFinishWait(t->machine, t->read_fd, t->read_addr,
+                             t->read_size, &write_rc)) {
+        OwcSchedMakeRunnable(t, write_rc);
+      }
+    } else if (t->state == kOwcTaskPoll) {
+      rc = OwcPollFinishWait(t->machine, t->poll_fdsaddr, t->poll_nfds);
+      if (rc) {
+        OwcSchedMakeRunnable(t, rc);
+      } else if (t->has_deadline &&
+                 CompareTime(OwcSchedNow(t->clock), t->deadline) >= 0) {
+        OwcSchedMakeRunnable(t, 0);
       }
 #endif
     } else if ((t->state == kOwcTaskFutex || t->state == kOwcTaskSleep) &&
@@ -460,13 +488,6 @@ int OwcSchedIdleParkMs(struct Machine *self, int want_ms) {
       return 0;
     }
     if (!OwcSchedIsBlocked(t)) continue;
-    if (t->state == kOwcTaskEpoll || t->state == kOwcTaskEventfdRead
-#ifdef OWC_WASM
-        || t->state == kOwcTaskRead
-#endif
-    ) {
-      if (cap > kOwcIdleReadinessMs) cap = kOwcIdleReadinessMs;
-    }
     if (t->has_deadline) {
       now = OwcSchedNow(t->clock);
       if (CompareTime(now, t->deadline) >= 0) return 0;
@@ -482,9 +503,9 @@ int OwcSchedIdleParkMs(struct Machine *self, int want_ms) {
 // Parks the host thread for up to `ms` milliseconds. On wasm this blocks in
 // the owc.idle_wait import (which returns early on stdin input or a pending
 // signal); the native coop-test build simply sleeps.
-static void OwcSchedIdlePark(int ms) {
+static void OwcSchedIdlePark(int epoch, int ms) {
 #ifdef OWC_WASM
-  OwcIdleWait(ms);
+  OwcIdleWait(epoch, ms);
 #else
   struct timespec ts;
   ts.tv_sec = ms / 1000;
@@ -599,7 +620,8 @@ static void OwcSchedRemoveSystem(struct System *s, int rc) {
 
 static _Noreturn void OwcSchedFinish(int rc) {
   OwcSchedResetTasks();
-  exit(rc);
+  // negative rc = terminated by signal -rc: exit 128+sig like a shell
+  exit(rc < 0 ? 128 + (-rc & 0x7f) : rc);
 }
 
 void OwcSchedAfterSyscall(struct Machine *m) {
@@ -790,6 +812,25 @@ int OwcSchedEventfdRead(struct Machine *m, int fildes, i64 addr, u64 size) {
   siglongjmp(m->onhalt, kOwcSchedBlock);
 }
 
+int OwcSchedTimerfdRead(struct Machine *m, int fildes, i64 addr, u64 size,
+                        const struct timespec *deadline, int clock) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  t->state = kOwcTaskTimerfdRead;
+  t->eventfd = fildes;
+  t->eventfd_readaddr = addr;
+  t->eventfd_readsize = size;
+  t->clock = clock;
+  t->has_deadline = deadline != 0;
+  if (deadline) t->deadline = *deadline;
+  t->wake_rc = 0;
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+
 #ifdef OWC_WASM
 int OwcSchedReadWait(struct Machine *m, int fildes, i64 addr, u64 size) {
   struct OwcTask *t;
@@ -804,6 +845,141 @@ int OwcSchedReadWait(struct Machine *m, int fildes, i64 addr, u64 size) {
   t->has_deadline = false;
   Put64(m->ax, 0);
   siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+
+int OwcSchedWriteWait(struct Machine *m, int fildes, i64 addr, u64 size) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  t->state = kOwcTaskWrite;
+  t->read_fd = fildes;
+  t->read_addr = addr;
+  t->read_size = size;
+  t->has_deadline = false;
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+
+int OwcSchedPollWait(struct Machine *m, i64 fdsaddr, u64 nfds,
+                     const struct timespec *deadline, int clock,
+                     bool restore_sigmask, u64 old_sigmask) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  t->state = kOwcTaskPoll;
+  t->poll_fdsaddr = fdsaddr;
+  t->poll_nfds = nfds;
+  t->clock = clock;
+  t->wake_rc = 0;
+  t->restore_sigmask = restore_sigmask;
+  t->old_sigmask = old_sigmask;
+  if (deadline) {
+    if (CompareTime(OwcSchedNow(clock), *deadline) >= 0) {
+      t->state = kOwcTaskRunning;
+      t->restore_sigmask = false;
+      return 0;
+    }
+    t->has_deadline = true;
+    t->deadline = *deadline;
+  } else {
+    t->has_deadline = false;
+  }
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+#endif
+
+// finds a live process (thread group) by pid.
+struct System *OwcSchedFindSystemPid(int pid) {
+  struct OwcTask *t;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->state != kOwcTaskExited && t->machine->system->pid == pid) {
+      return t->machine->system;
+    }
+  }
+  return 0;
+}
+
+#ifdef OWC_WASM
+// enqueues a process-directed signal on one machine of the given system.
+static void OwcSchedSignalSystem(struct System *s, int sig) {
+  struct OwcTask *t;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->state != kOwcTaskExited && t->machine->system == s) {
+      EnqueueSignal(t->machine, sig);
+      return;
+    }
+  }
+}
+
+// delivers `sig` to every process whose (resolved) process group is pgid.
+// returns the number of processes signaled.
+int OwcSchedSignalPgrp(int pgid, int sig) {
+  int n = 0;
+  struct OwcTask *t;
+  struct System *last = 0;
+  if (pgid <= 0) return 0;
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->state == kOwcTaskExited) continue;
+    if (t->machine->system == last) continue;  // one signal per process
+    if (OwcSystemPgid(t->machine->system) == pgid) {
+      EnqueueSignal(t->machine, sig);
+      last = t->machine->system;
+      ++n;
+    }
+  }
+  return n;
+}
+
+// delivers `sig` to the process with the given pid; esrch if unknown.
+int OwcSchedSignalPid(int pid, int sig) {
+  struct System *s;
+  if (!(s = OwcSchedFindSystemPid(pid))) return esrch();
+  if (sig) OwcSchedSignalSystem(s, sig);
+  return 0;
+}
+
+// polls the host for externally raised signals (owc.pending_signals) and
+// delivers them like an in-guest kill(2) to the foreground process group
+// of the console tty, falling back to the root process. called from
+// CheckInterrupt (syscall paths), from the scheduler quantum boundary
+// (CPU-spinning guests) and from the scheduler idle loop (all-blocked
+// guests, before/after idle_wait parks).
+void OwcSchedPollHostSignals(void) {
+  int sig, pgid;
+  uint64_t mask;
+  if (!(mask = OwcPendingSignals())) return;
+  pgid = (int)OwcTtyForegroundPgrp();
+  for (sig = 1; sig <= 64; ++sig) {
+    if (!(mask & ((uint64_t)1 << (sig - 1)))) continue;
+    if (g_owc_sched.active) {
+      if (pgid > 0 && OwcSchedSignalPgrp(pgid, sig) > 0) continue;
+      if (g_owc_sched.system) {
+        OwcSchedSignalSystem(g_owc_sched.system, sig);
+        continue;
+      }
+    }
+    if (g_machine) EnqueueSignal(g_machine, sig);
+  }
+}
+#else
+void OwcSchedPollHostSignals(void) {
+}
+
+int OwcSchedSignalPgrp(int pgid, int sig) {
+  (void)pgid;
+  (void)sig;
+  return 0;
+}
+
+int OwcSchedSignalPid(int pid, int sig) {
+  (void)pid;
+  (void)sig;
+  return esrch();
 }
 #endif
 
@@ -865,6 +1041,7 @@ _Noreturn void OwcSchedStart(struct Machine *m) {
   g_owc_sched.system = m->system;
   if (OwcSchedAddMachine(m) == -1) exit(127);
   for (;;) {
+    int readiness_epoch = OwcReadinessEpoch();
     if (g_owc_sched.exiting_group) {
       OwcSchedFinish(g_owc_sched.exitcode);
     }
@@ -873,8 +1050,12 @@ _Noreturn void OwcSchedStart(struct Machine *m) {
       if (!g_owc_sched.live) {
         OwcSchedFinish(g_owc_sched.exitcode);
       }
+      // all tasks are blocked: this is where host-raised signals must be
+      // noticed (idle_wait returns early when one becomes pending, and
+      // OwcSchedWakeExpired then EINTR-wakes the target task).
+      OwcSchedPollHostSignals();
       if ((park = OwcSchedIdleParkMs(0, kOwcIdleMaxParkMs)) > 0) {
-        OwcSchedIdlePark(park);
+        OwcSchedIdlePark(readiness_epoch, park);
       } else {
         OwcSchedHostYield();
       }
@@ -894,6 +1075,10 @@ _Noreturn void OwcSchedStart(struct Machine *m) {
           CheckForSignals(t->machine);
         }
         if (ops >= OWC_SCHED_QUANTUM) {
+          // a guest spinning in pure computation never blocks and never
+          // calls CheckInterrupt, so host-raised signals (Ctrl+C) are
+          // polled here, once per quantum.
+          OwcSchedPollHostSignals();
           if (OwcSchedHasOtherRunnable(t)) {
             t->state = kOwcTaskRunnable;
             siglongjmp(t->machine->onhalt, kOwcSchedYield);

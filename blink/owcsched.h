@@ -32,9 +32,23 @@ int OwcSchedFutexRequeue(struct Machine *, i64, u32, u32, i64, u32, bool);
 int OwcSchedEpollWait(struct Machine *, int, i64, i32,
                       const struct timespec *, int, bool, u64);
 int OwcSchedEventfdRead(struct Machine *, int, i64, u64);
+int OwcSchedTimerfdRead(struct Machine *, int, i64, u64,
+                        const struct timespec *, int);
 #ifdef OWC_WASM
 int OwcSchedReadWait(struct Machine *, int, i64, u64);
+int OwcSchedWriteWait(struct Machine *, int, i64, u64);
+int OwcSchedPollWait(struct Machine *, i64, u64, const struct timespec *, int,
+                     bool, u64);
 #endif
+
+// process lookup + signal fan-out for kill(2), pty job control (ISIG,
+// SIGWINCH, SIGHUP) and host-raised signals (owc.pending_signals).
+struct System *OwcSchedFindSystemPid(int pid);
+int OwcSchedSignalPgrp(int pgid, int sig);
+int OwcSchedSignalPid(int pid, int sig);
+// drains owc.pending_signals and delivers to the console foreground
+// process group (fallback: the root process). no-op outside OWC_WASM.
+void OwcSchedPollHostSignals(void);
 _Noreturn void OwcSchedSleep(struct Machine *, const struct timespec *, int);
 _Noreturn void OwcSchedThreadExit(struct Machine *, int);
 _Noreturn void OwcSchedExitGroup(struct Machine *, int);
@@ -52,6 +66,10 @@ int OwcEpollFinishWait(struct Machine *, int, i64, i32);
 int OwcEventfdFinishRead(struct Machine *, int, i64, u64);
 #ifdef OWC_WASM
 int OwcReadFinishWait(struct Machine *, int, i64, u64, i64 *);
+int OwcWriteFinishWait(struct Machine *, int, i64, u64, i64 *);
+// re-probes a parked poll(): returns ready count (>0), -errno_linux, or 0
+// to keep waiting. defined in syscall.c.
+int OwcPollFinishWait(struct Machine *, i64, u64);
 #endif
 
 #endif /* OWC_WASM || OWC_COOP_TEST */

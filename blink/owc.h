@@ -431,13 +431,33 @@ __attribute__((import_module("owc"), import_name("boot_info"))) int32_t
 OwcImportBootInfo(char *, int32_t);
 __attribute__((import_module("owc"), import_name("sched_yield"))) int32_t
 OwcImportSchedYield(void);
-// idle_wait(max_ms): host may block the calling thread for up to max_ms
-// milliseconds. The host is allowed to return early for ANY reason (stdin
-// input arrived, a signal became pending, spurious wakeup) — callers must
-// re-probe their wait condition afterwards. Replaces zero-timeout probe
-// spins when the cooperative scheduler has nothing runnable.
+// readiness_epoch() snapshots the shared external-readiness generation.
+__attribute__((import_module("owc"), import_name("readiness_epoch"))) int32_t
+OwcImportReadinessEpoch(void);
+// idle_wait(expected_epoch, max_ms) sleeps only if the generation is still
+// unchanged, closing the readiness-probe-to-sleep lost-wakeup race. The host
+// may return early for any reason and callers must always re-probe.
 __attribute__((import_module("owc"), import_name("idle_wait"))) int32_t
-OwcImportIdleWait(int32_t);
+OwcImportIdleWait(int32_t, int32_t);
+// pending_signals() -> i64 bitmask (bit N-1 = Linux signal N pending on the
+// host side, e.g. terminal Ctrl+C -> SIGINT). Reading CONSUMES the returned
+// bits. Polled from CheckInterrupt (syscall paths) and from the cooperative
+// scheduler (quantum boundaries + idle loop) so host-raised signals reach
+// spinning and blocked guests alike.
+__attribute__((import_module("owc"), import_name("pending_signals"))) int64_t
+OwcImportPendingSignals(void);
+__attribute__((import_module("owc"), import_name("inotify_create"))) int32_t
+OwcImportInotifyCreate(int32_t);
+__attribute__((import_module("owc"), import_name("inotify_add"))) int32_t
+OwcImportInotifyAdd(int32_t, const char *, int32_t, uint32_t);
+__attribute__((import_module("owc"), import_name("inotify_rm"))) int32_t
+OwcImportInotifyRm(int32_t, int32_t);
+__attribute__((import_module("owc"), import_name("inotify_read"))) int32_t
+OwcImportInotifyRead(int32_t, void *, int32_t);
+__attribute__((import_module("owc"), import_name("inotify_poll"))) int32_t
+OwcImportInotifyPoll(int32_t);
+__attribute__((import_module("owc"), import_name("inotify_close"))) int32_t
+OwcImportInotifyClose(int32_t);
 __attribute__((import_module("owc"), import_name("jit_compile"))) int32_t
 OwcImportJitCompile(const void *, int32_t);
 __attribute__((import_module("owc"), import_name("jit_free"))) int32_t
@@ -504,6 +524,11 @@ pid_t OwcTtyGetsid(int);
 pid_t OwcTtyGetpgrp(int);
 int OwcTtySetpgrp(int, pid_t);
 int OwcTtyCtty(int);
+// foreground pgrp of the HOST console tty (0 if never set); host-raised
+// signals (owc.pending_signals) are directed at this group first.
+pid_t OwcTtyForegroundPgrp(void);
+// destructive read of the host-pending signal bitmask (owc.pending_signals)
+uint64_t OwcPendingSignals(void);
 void OwcStatToHost(struct stat *, const u8 *);
 int OwcStatPath(const char *, struct stat *, bool);
 int OwcFstat(int, struct stat *);
@@ -532,7 +557,8 @@ int OwcDup2(int, int);
 int OwcPipe(int[2]);
 int OwcFcntl(int, int, int);
 int OwcPoll(struct pollfd *, nfds_t, int);
-int OwcIdleWait(int);
+int OwcReadinessEpoch(void);
+int OwcIdleWait(int, int);
 int OwcTtyWinsize(int, struct winsize *);
 int OwcReadDirJson(const char *, char **);
 int OwcDirentNext(char *, size_t *, struct dirent *);

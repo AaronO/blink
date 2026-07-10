@@ -70,6 +70,7 @@
 #include "blink/map.h"
 #include "blink/ndelay.h"
 #include "blink/overlays.h"
+#include "blink/owcpty.h"
 #include "blink/owcsched.h"
 #include "blink/owcshm.h"
 #include "blink/pml4t.h"
@@ -412,6 +413,13 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
 bool CheckInterrupt(struct Machine *m, bool restartable) {
   bool res, restart;
   int sig, delivered;
+#ifdef OWC_WASM
+  // host-raised signals (terminal Ctrl+C -> SIGINT via owc.pending_signals)
+  // surface here: blocking host paths return -EINTR when one is pending,
+  // and INTERRUPTIBLE/RESTARTABLE call us. deliver them to the foreground
+  // process before consuming this machine's queue.
+  OwcSchedPollHostSignals();
+#endif
   // an actual i/o call just received EINTR from the kernel
 HandleSomeMoreInterrupts:
   // determine if there's any signals pending for our guest
@@ -877,6 +885,10 @@ static void OwcCopySystemProcessState(struct System *dst, struct System *src,
   memcpy(dst->hands, src->hands, sizeof(dst->hands));
   dst->blinksigs = src->blinksigs;
   memcpy(dst->rlim, src->rlim, sizeof(dst->rlim));
+  // fork() keeps the parent's session and process group (resolved to
+  // concrete ids, since the defaults are "own pid").
+  dst->owc_sid = OwcSystemSid(src);
+  dst->owc_pgid = OwcSystemPgid(src);
   // fork() preserves both cwd and the running executable identity; see
   // VfsInheritCwd / owc_cwdinfo / owc_selfexeinfo comments in
   // vfs.c/machine.h for why these can't just be process-wide globals
@@ -1970,6 +1982,7 @@ struct OwcEventfd {
 
 struct OwcEpollEntry {
   int fd;
+  int ofd;
   u32 events;
   u64 data;
   struct OwcEpollEntry *next;
@@ -1991,7 +2004,7 @@ struct OwcTimerfd {
 
 struct OwcSignalfd {
   int refs;
-  struct Machine *machine;
+  struct System *system;
   u64 mask;
 };
 
@@ -2024,6 +2037,7 @@ struct OwcInotifyEvent {
 
 struct OwcInotify {
   int refs;
+  int host;
   int next_wd;
   struct OwcInotifyWatch *watches;
   struct OwcInotifyEvent *events_head;
@@ -2036,7 +2050,7 @@ struct itimerspec_linux {
 };
 
 struct OwcSyntheticFd {
-  int fildes;
+  int key;
   int kind;
   void *object;
   struct OwcSyntheticFd *next;
@@ -2124,6 +2138,7 @@ static const struct FdCb kFdCbOwcInotify = {
 };
 
 static struct OwcSyntheticFd *g_owc_synthetic_fds;
+static int g_owc_synthetic_key = 0x40000000;
 
 static bool OwcFdNumberUsedLocked(struct Fds *fds, int fildes) {
   struct Dll *e;
@@ -2151,10 +2166,10 @@ static int OwcAllocSyntheticFdLocked(struct System *s, int min, bool high) {
   return emfile();
 }
 
-static struct OwcSyntheticFd *OwcFindSyntheticFd(int fildes) {
+static struct OwcSyntheticFd *OwcFindSyntheticFd(int key) {
   struct OwcSyntheticFd *sfd;
   for (sfd = g_owc_synthetic_fds; sfd; sfd = sfd->next) {
-    if (sfd->fildes == fildes) return sfd;
+    if (sfd->key == key) return sfd;
   }
   return 0;
 }
@@ -2183,8 +2198,23 @@ static bool OwcFdIsInotifyFd(const struct Fd *fd) {
   return fd && fd->cb == &kFdCbOwcInotify;
 }
 
-static bool OwcFdIsSynthetic(int fildes) {
-  return OwcFindSyntheticFd(fildes) != 0;
+static bool OwcFdIsSynthetic(struct Machine *m, int fildes) {
+  struct Fd *fd;
+  LOCK(&m->system->fds.lock);
+  fd = GetFd(&m->system->fds, fildes);
+  UNLOCK(&m->system->fds.lock);
+  return OwcFdIsSyntheticFd(fd);
+}
+
+static int OwcSyntheticKey(struct Machine *m, int fildes) {
+  int key = -1;
+  struct Fd *fd;
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, fildes)) && OwcFdIsSyntheticFd(fd)) {
+    key = fd->fildes;
+  }
+  UNLOCK(&m->system->fds.lock);
+  return key;
 }
 
 static struct OwcEventfd *OwcGetEventfd(int fildes) {
@@ -2287,6 +2317,7 @@ static void OwcFreeInotify(struct OwcInotify *ino) {
     free(w);
   }
   OwcFreeInotifyEvents(ino->events_head);
+  if (ino->host >= 0) OwcImportInotifyClose(ino->host);
   free(ino);
 }
 
@@ -2312,7 +2343,7 @@ static void OwcSyntheticDecref(int kind, void *object) {
 static int OwcSyntheticClose(int fildes) {
   struct OwcSyntheticFd **p, *sfd;
   for (p = &g_owc_synthetic_fds; (sfd = *p); p = &sfd->next) {
-    if (sfd->fildes == fildes) {
+    if (sfd->key == fildes) {
       *p = sfd->next;
       OwcSyntheticDecref(sfd->kind, sfd->object);
       free(sfd);
@@ -2329,7 +2360,9 @@ static struct Fd *OwcAddSyntheticFdLocked(struct Machine *m, int fildes,
   struct Fd *fd;
   if ((fd = AddFd(&m->system->fds, fildes, oflags))) {
     fd->cb = OwcSyntheticFdCb(kind);
-    sfd->fildes = fildes;
+    sfd->key = g_owc_synthetic_key++;
+    if (g_owc_synthetic_key < 0x40000000) g_owc_synthetic_key = 0x40000000;
+    fd->fildes = sfd->key;
     sfd->kind = kind;
     sfd->object = object;
     sfd->next = g_owc_synthetic_fds;
@@ -2357,31 +2390,101 @@ static int OwcInstallSyntheticFd(struct Machine *m, int oflags, int kind,
 }
 
 static void OwcCloseSyntheticForReplace(struct Fd *fd) {
-  if (OwcFdIsSyntheticFd(fd)) {
-    OwcSyntheticClose(FdGuestFd(fd));
-  }
+  (void)fd;  // CloseFd releases the shared open-file-description exactly once.
 }
+
+#ifdef OWC_WASM
+// installs a pty endpoint as a guest fd. the guest NUMBER comes from the
+// same high range the synthetic fds use (it can't collide with VFS fds),
+// but fd->fildes is overwritten with the endpoint's globally unique
+// registry key so dup()/fork() sharing via ShareFd keeps working across
+// Systems (see owcpty.h).
+static int OwcPtyInstallFd(struct Machine *m, struct OwcPtyFd *pfd,
+                           int oflags) {
+  int fildes;
+  struct Fd *fd;
+  LOCK(&m->system->fds.lock);
+  if ((fildes = OwcAllocSyntheticFdLocked(m->system, 0, true)) != -1) {
+    if ((fd = AddFd(&m->system->fds, fildes, oflags))) {
+      fd->cb = &kFdCbOwcPty;
+      fd->fildes = pfd->key;
+    } else {
+      fildes = enomem();
+    }
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (fildes == -1) kFdCbOwcPty.close(pfd->key);
+  return fildes;
+}
+
+// intercepts open() of /dev/ptmx, /dev/pts/<n> and (when the caller's
+// session has a controlling pty) /dev/tty. returns a guest fd, -1 with
+// errno set, or INT_MIN when the path is not pty-related (caller falls
+// through to the VFS).
+int OwcPtySysOpen(struct Machine *m, const char *path, i32 goflags,
+                  int sysflags) {
+  int err, unit;
+  char *end;
+  struct OwcPty *pty;
+  struct OwcPtyFd *pfd;
+  if (!path || path[0] != '/') return INT_MIN;
+  if (!strcmp(path, "/dev/ptmx")) {
+    if (!(pfd = OwcPtyOpenMaster())) return enomem();
+    return OwcPtyInstallFd(m, pfd, (sysflags & ~O_ACCMODE) | O_RDWR);
+  }
+  if (!strncmp(path, "/dev/pts/", 9) && path[9]) {
+    unit = (int)strtol(path + 9, &end, 10);
+    if (*end || unit < 0) return INT_MIN;  // not a pts node (e.g. ptmx)
+    if (!(pfd = OwcPtyOpenSlave(unit, &err))) {
+      switch (-err) {
+        case EIO_LINUX:
+          errno = EIO;
+          break;
+        case ENOMEM_LINUX:
+          errno = ENOMEM;
+          break;
+        default:
+          errno = ENOENT;
+          break;
+      }
+      return -1;
+    }
+    goto InstallSlave;
+  }
+  if (!strcmp(path, "/dev/tty")) {
+    // only claim /dev/tty when this session's controlling terminal is one
+    // of our ptys; otherwise fall through to the host console.
+    if (!(pty = OwcPtyFindSession(OwcSystemSid(m->system)))) return INT_MIN;
+    if (!(pfd = OwcPtyOpenSlaveOf(pty))) return enomem();
+    goto InstallSlave;
+  }
+  return INT_MIN;
+InstallSlave:
+  // Linux: opening a slave makes it the controlling tty if the opener is
+  // a session leader without one and O_NOCTTY wasn't given.
+  pty = pfd->pty;
+  if (!(goflags & O_NOCTTY_LINUX) && pty->sid <= 0 &&
+      OwcSystemSid(m->system) == m->system->pid &&
+      !OwcPtyFindSession(m->system->pid)) {
+    pty->sid = m->system->pid;
+    if (pty->fgpgrp <= 0) pty->fgpgrp = OwcSystemPgid(m->system);
+  }
+  return OwcPtyInstallFd(m, pfd, sysflags);
+}
+#endif /* OWC_WASM */
 
 static int OwcDupSynthetic(struct Machine *m, int fildes, int minfildes,
                            bool exact, int exactfildes, bool cloexec) {
-  int newfildes, oflags, kind;
-  void *object;
+  int newfildes, oflags;
   struct Fd *fd, *old;
-  struct OwcSyntheticFd *src, *sfd;
-  if (!(sfd = (struct OwcSyntheticFd *)calloc(1, sizeof(*sfd)))) {
-    return enomem();
-  }
   LOCK(&m->system->fds.lock);
-  if (!(fd = GetFd(&m->system->fds, fildes)) ||
-      !(src = OwcFindSyntheticFd(fildes))) {
+  if (!(fd = GetFd(&m->system->fds, fildes)) || !OwcFdIsSyntheticFd(fd)) {
     UNLOCK(&m->system->fds.lock);
-    free(sfd);
     return -1;
   }
   if (exact) {
     if (exactfildes >= GetFileDescriptorLimit(m->system)) {
       UNLOCK(&m->system->fds.lock);
-      free(sfd);
       return ebadf();
     }
     newfildes = exactfildes;
@@ -2389,33 +2492,23 @@ static int OwcDupSynthetic(struct Machine *m, int fildes, int minfildes,
     newfildes = OwcAllocSyntheticFdLocked(m->system, minfildes, false);
     if (newfildes == -1) {
       UNLOCK(&m->system->fds.lock);
-      free(sfd);
       return -1;
     }
   }
   if (newfildes == fildes) {
     UNLOCK(&m->system->fds.lock);
-    free(sfd);
     return newfildes;
   }
   if ((old = GetFd(&m->system->fds, newfildes))) {
     dll_remove(&m->system->fds.list, &old->elem);
-    if (OwcFdIsSyntheticFd(old)) {
-      OwcSyntheticClose(FdGuestFd(old));
-    }
     CloseFd(old);
   }
   oflags = fd->oflags & ~O_CLOEXEC;
   if (cloexec) oflags |= O_CLOEXEC;
-  kind = src->kind;
-  object = src->object;
-  OwcSyntheticIncref(kind, object);
-  if (!OwcAddSyntheticFdLocked(m, newfildes, oflags, kind, object, sfd)) {
-    OwcSyntheticDecref(kind, object);
+  if (!ShareFd(&m->system->fds, fd, newfildes, oflags)) {
     newfildes = enomem();
   }
   UNLOCK(&m->system->fds.lock);
-  if (newfildes == -1) free(sfd);
   return newfildes;
 }
 
@@ -2478,7 +2571,7 @@ static int OwcEventfdReadValue(struct Machine *m, int fildes, i64 addr,
   struct OwcEventfd *efd;
   if (size < 8) return einval();
   if (!IsValidMemory(m, addr, 8, PROT_WRITE)) return efault();
-  if (!(efd = OwcGetEventfd(fildes))) return ebadf();
+  if (!(efd = OwcGetEventfd(OwcSyntheticKey(m, fildes)))) return ebadf();
   if (!efd->counter) return 0;
   if (efd->semaphore) {
     value = 1;
@@ -2525,7 +2618,7 @@ static i64 OwcSysEventfdWrite(struct Machine *m, int fildes, i64 addr,
   if (size < 8) return einval();
   if (CopyFromUserRead(m, buf, addr, sizeof(buf)) == -1) return -1;
   value = Read64(buf);
-  rc = OwcEventfdWriteValue(fildes, value);
+  rc = OwcEventfdWriteValue(OwcSyntheticKey(m, fildes), value);
   if (rc != -1) SetReadAddr(m, addr, sizeof(buf));
   return rc;
 }
@@ -2642,7 +2735,7 @@ static int OwcTimerfdReadValue(struct Machine *m, int fildes, i64 addr,
   struct OwcTimerfd *tfd;
   if (size < 8) return einval();
   if (!IsValidMemory(m, addr, 8, PROT_WRITE)) return efault();
-  if (!(tfd = OwcGetTimerfd(fildes))) return ebadf();
+  if (!(tfd = OwcGetTimerfd(OwcSyntheticKey(m, fildes)))) return ebadf();
   OwcTimerfdUpdate(tfd);
   if (!tfd->expirations) return 0;
   Write64(buf, tfd->expirations);
@@ -2666,14 +2759,13 @@ static i64 OwcSysTimerfdRead(struct Machine *m, int fildes, i64 addr, u64 size,
                              int oflags) {
   int rc;
   struct OwcTimerfd *tfd;
-  for (;;) {
-    if ((rc = OwcTimerfdReadValue(m, fildes, addr, size))) return rc;
-    if (oflags & O_NDELAY) return eagain();
-    if (!(tfd = OwcGetTimerfd(fildes))) return ebadf();
-    if (!tfd->armed) return eagain();
-    OwcSleepUntil(tfd->next, tfd->clock);
-    if (CheckInterrupt(m, false)) return -1;
-  }
+  if ((rc = OwcTimerfdReadValue(m, fildes, addr, size))) return rc;
+  if (oflags & O_NDELAY) return eagain();
+  if (!(tfd = OwcGetTimerfd(OwcSyntheticKey(m, fildes)))) return ebadf();
+  rc = OwcSchedTimerfdRead(m, fildes, addr, size,
+                           tfd->armed ? &tfd->next : 0, tfd->clock);
+  if (rc == -1 && errno == ENOSYS) return eagain();
+  return rc;
 }
 
 static ssize_t OwcTimerfdReadv(int fildes, const struct iovec *iov,
@@ -2749,11 +2841,13 @@ static int OwcTimerfdGettime(struct Machine *m, struct OwcTimerfd *tfd,
 static i32 SysTimerfdCreate(struct Machine *m, i32 clockid, i32 flags) {
   int fildes, oflags;
   struct OwcTimerfd *tfd;
+  if (clockid == CLOCK_REALTIME_ALARM_LINUX ||
+      clockid == CLOCK_BOOTTIME_ALARM_LINUX) {
+    return eperm();
+  }
   if (clockid != CLOCK_MONOTONIC_LINUX &&
       clockid != CLOCK_REALTIME_LINUX &&
-      clockid != CLOCK_BOOTTIME_LINUX &&
-      clockid != CLOCK_REALTIME_ALARM_LINUX &&
-      clockid != CLOCK_BOOTTIME_ALARM_LINUX) {
+      clockid != CLOCK_BOOTTIME_LINUX) {
     return einval();
   }
   if (flags & ~(OWC_TFD_CLOEXEC | OWC_TFD_NONBLOCK)) return einval();
@@ -2775,7 +2869,7 @@ static i32 SysTimerfdSettime(struct Machine *m, i32 fildes, i32 flags,
   struct timespec interval, value;
   struct OwcTimerfd *tfd;
   if (flags & ~TIMER_ABSTIME_LINUX) return einval();
-  if (!(tfd = OwcGetTimerfd(fildes))) return einval();
+  if (!(tfd = OwcGetTimerfd(OwcSyntheticKey(m, fildes)))) return einval();
   if (oldaddr && OwcTimerfdGettime(m, tfd, oldaddr) == -1) return -1;
   if (OwcLoadItimerspec(m, newaddr, &interval, &value) == -1) return -1;
   tfd->interval = interval;
@@ -2794,7 +2888,7 @@ static i32 SysTimerfdSettime(struct Machine *m, i32 fildes, i32 flags,
 
 static i32 SysTimerfdGettime(struct Machine *m, i32 fildes, i64 curraddr) {
   struct OwcTimerfd *tfd;
-  if (!(tfd = OwcGetTimerfd(fildes))) return einval();
+  if (!(tfd = OwcGetTimerfd(OwcSyntheticKey(m, fildes)))) return einval();
   return OwcTimerfdGettime(m, tfd, curraddr);
 }
 
@@ -2807,23 +2901,42 @@ static u64 OwcSignalfdCleanMask(u64 mask) {
 static int OwcSignalfdTake(struct OwcSignalfd *sfd) {
   int sig = 0;
   u64 pending;
-  if (!sfd || !sfd->machine) return 0;
-  LOCK(&sfd->machine->system->sig_lock);
-  pending = sfd->machine->signals & sfd->mask;
-  if (pending) {
-    sig = bsr(pending) + 1;
-    sfd->machine->signals &= ~((u64)1 << (sig - 1));
+  struct Dll *e;
+  struct Machine *m;
+  if (!sfd || !sfd->system) return 0;
+  LOCK(&sfd->system->machines_lock);
+  LOCK(&sfd->system->sig_lock);
+  for (e = dll_first(sfd->system->machines); e;
+       e = dll_next(sfd->system->machines, e)) {
+    m = MACHINE_CONTAINER(e);
+    pending = m->signals & sfd->mask;
+    if (pending) {
+      sig = bsr(pending) + 1;
+      m->signals &= ~((u64)1 << (sig - 1));
+      break;
+    }
   }
-  UNLOCK(&sfd->machine->system->sig_lock);
+  UNLOCK(&sfd->system->sig_lock);
+  UNLOCK(&sfd->system->machines_lock);
   return sig;
 }
 
 static bool OwcSignalfdReady(struct OwcSignalfd *sfd) {
   bool ready;
-  if (!sfd || !sfd->machine) return false;
-  LOCK(&sfd->machine->system->sig_lock);
-  ready = !!(sfd->machine->signals & sfd->mask);
-  UNLOCK(&sfd->machine->system->sig_lock);
+  struct Dll *e;
+  if (!sfd || !sfd->system) return false;
+  ready = false;
+  LOCK(&sfd->system->machines_lock);
+  LOCK(&sfd->system->sig_lock);
+  for (e = dll_first(sfd->system->machines); e;
+       e = dll_next(sfd->system->machines, e)) {
+    if (MACHINE_CONTAINER(e)->signals & sfd->mask) {
+      ready = true;
+      break;
+    }
+  }
+  UNLOCK(&sfd->system->sig_lock);
+  UNLOCK(&sfd->system->machines_lock);
   return ready;
 }
 
@@ -2832,7 +2945,7 @@ static void OwcWriteSignalfdSiginfo(u8 info[OWC_SIGNALFD_INFO_SIZE],
   memset(info, 0, OWC_SIGNALFD_INFO_SIZE);
   Write32(info + 0, sig);
   Write32(info + 8, SI_KERNEL_LINUX);
-  Write32(info + 12, sfd->machine ? sfd->machine->system->pid : 0);
+  Write32(info + 12, sfd->system ? sfd->system->pid : 0);
 }
 
 static int OwcSignalfdReadValue(struct Machine *m, int fildes, i64 addr,
@@ -2843,7 +2956,7 @@ static int OwcSignalfdReadValue(struct Machine *m, int fildes, i64 addr,
   struct OwcSignalfd *sfd;
   if (size < OWC_SIGNALFD_INFO_SIZE) return einval();
   if (!IsValidMemory(m, addr, size, PROT_WRITE)) return efault();
-  if (!(sfd = OwcGetSignalfd(fildes))) return ebadf();
+  if (!(sfd = OwcGetSignalfd(OwcSyntheticKey(m, fildes)))) return ebadf();
   while (wrote + OWC_SIGNALFD_INFO_SIZE <= size &&
          (sig = OwcSignalfdTake(sfd))) {
     OwcWriteSignalfdSiginfo(info, sfd, sig);
@@ -2859,12 +2972,8 @@ static int OwcSignalfdReadValue(struct Machine *m, int fildes, i64 addr,
 static i64 OwcSysSignalfdRead(struct Machine *m, int fildes, i64 addr,
                               u64 size, int oflags) {
   int rc;
-  for (;;) {
-    if ((rc = OwcSignalfdReadValue(m, fildes, addr, size))) return rc;
-    if (oflags & O_NDELAY) return eagain();
-    nanosleep(&(struct timespec){0, 1000000}, 0);
-    if (CheckInterrupt(m, false)) return -1;
-  }
+  if ((rc = OwcSignalfdReadValue(m, fildes, addr, size))) return rc;
+  return eagain();
 }
 
 static ssize_t OwcSignalfdReadv(int fildes, const struct iovec *iov,
@@ -2907,13 +3016,13 @@ static i32 SysSignalfd4(struct Machine *m, i32 fildes, i64 maskaddr,
   }
   mask = OwcSignalfdCleanMask(Read64(sm->sigmask));
   if (fildes != -1) {
-    if (!(sfd = OwcGetSignalfd(fildes))) return einval();
+    if (!(sfd = OwcGetSignalfd(OwcSyntheticKey(m, fildes)))) return einval();
     sfd->mask = mask;
     return fildes;
   }
   if (!(sfd = (struct OwcSignalfd *)calloc(1, sizeof(*sfd)))) return enomem();
   sfd->refs = 1;
-  sfd->machine = m;
+  sfd->system = m->system;
   sfd->mask = mask;
   oflags = O_RDONLY;
   if (flags & OWC_SFD_CLOEXEC) oflags |= O_CLOEXEC;
@@ -3119,9 +3228,11 @@ static int OwcInotifyReadValue(struct Machine *m, int fildes, i64 addr,
   if (!size) return einval();
   if (size > 0x7ffff000) return einval();
   if (!IsValidMemory(m, addr, size, PROT_WRITE)) return efault();
-  if (!(ino = OwcGetInotify(fildes))) return ebadf();
+  if (!(ino = OwcGetInotify(OwcSyntheticKey(m, fildes)))) return ebadf();
   if (!(buf = (u8 *)AddToFreeList(m, malloc(size)))) return enomem();
-  if ((rc = OwcInotifyReadBytes(ino, buf, size)) > 0) {
+  rc = OwcImportInotifyRead(ino->host, buf, size);
+  if (rc < 0) return OwcErrno(rc);
+  if (rc > 0) {
     if (CopyToUserWrite(m, addr, buf, rc) == -1) return -1;
     SetWriteAddr(m, addr, rc);
   }
@@ -3131,12 +3242,8 @@ static int OwcInotifyReadValue(struct Machine *m, int fildes, i64 addr,
 static i64 OwcSysInotifyRead(struct Machine *m, int fildes, i64 addr,
                              u64 size, int oflags) {
   int rc;
-  for (;;) {
-    if ((rc = OwcInotifyReadValue(m, fildes, addr, size))) return rc;
-    if (oflags & O_NDELAY) return eagain();
-    nanosleep(&(struct timespec){0, 1000000}, 0);
-    if (CheckInterrupt(m, false)) return -1;
-  }
+  if ((rc = OwcInotifyReadValue(m, fildes, addr, size))) return rc;
+  return eagain();
 }
 
 static ssize_t OwcInotifyReadv(int fildes, const struct iovec *iov,
@@ -3150,7 +3257,11 @@ static ssize_t OwcInotifyReadv(int fildes, const struct iovec *iov,
   if (!size) return einval();
   if (!(ino = OwcGetInotify(fildes))) return ebadf();
   if (!(buf = (u8 *)malloc(size))) return enomem();
-  rc = OwcInotifyReadBytes(ino, buf, size);
+  rc = OwcImportInotifyRead(ino->host, buf, size);
+  if (rc < 0) {
+    free(buf);
+    return OwcErrno(rc);
+  }
   if (rc > 0) OwcCopyToIov(iov, iovcnt, buf, rc);
   free(buf);
   return rc ? rc : eagain();
@@ -3164,17 +3275,23 @@ static int OwcInotifyPoll(struct pollfd *fds, nfds_t nfds, int timeout) {
     fds[0].revents = POLLNVAL;
     return 1;
   }
-  OwcInotifyRefresh(ino);
-  fds[0].revents = (fds[0].events & POLLIN) && ino->events_head ? POLLIN : 0;
+  int rc = OwcImportInotifyPoll(ino->host);
+  if (rc < 0) return OwcErrno(rc);
+  fds[0].revents = (fds[0].events & POLLIN) && rc ? POLLIN : 0;
   return fds[0].revents ? 1 : 0;
 }
 
 static i32 SysInotifyInit1(struct Machine *m, i32 flags) {
-  int fildes, oflags;
+  int fildes, host, oflags;
   struct OwcInotify *ino;
   if (flags & ~(OWC_IN_CLOEXEC | OWC_IN_NONBLOCK)) return einval();
-  if (!(ino = (struct OwcInotify *)calloc(1, sizeof(*ino)))) return enomem();
+  if ((host = OwcImportInotifyCreate(flags)) < 0) return OwcErrno(host);
+  if (!(ino = (struct OwcInotify *)calloc(1, sizeof(*ino)))) {
+    OwcImportInotifyClose(host);
+    return enomem();
+  }
   ino->refs = 1;
+  ino->host = host;
   ino->next_wd = 1;
   ino->events_tail = &ino->events_head;
   oflags = O_RDONLY;
@@ -3193,52 +3310,17 @@ static i32 SysInotifyInit(struct Machine *m) {
 
 static i32 SysInotifyAddWatch(struct Machine *m, i32 fildes, i64 pathaddr,
                               u32 mask) {
-  char *path, *copy;
-  struct stat st;
+  char *path;
   struct OwcInotify *ino;
-  struct OwcInotifyWatch *w;
-  if (!(ino = OwcGetInotify(fildes))) return einval();
+  if (!(ino = OwcGetInotify(OwcSyntheticKey(m, fildes)))) return einval();
   if (!(path = LoadStr(m, pathaddr))) return -1;
-  if (VfsStat(AT_FDCWD, path, &st, 0) == -1) return -1;
-  if ((mask & OWC_IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return enotdir();
-  if ((w = OwcInotifyFindWatchPath(ino, path))) {
-    if (mask & OWC_IN_MASK_ADD) {
-      w->mask |= mask & OWC_IN_ALL_EVENTS;
-    } else {
-      w->mask = mask & OWC_IN_ALL_EVENTS;
-    }
-    return w->wd;
-  }
-  if (!(copy = strdup(path))) return enomem();
-  if (!(w = (struct OwcInotifyWatch *)calloc(1, sizeof(*w)))) {
-    free(copy);
-    return enomem();
-  }
-  w->wd = ino->next_wd++;
-  w->mask = mask & OWC_IN_ALL_EVENTS;
-  w->path = copy;
-  w->next = ino->watches;
-  ino->watches = w;
-  OwcInotifyScanWatch(ino, w, false);
-  return w->wd;
+  return OwcReturn(OwcImportInotifyAdd(ino->host, path, strlen(path), mask));
 }
 
 static i32 SysInotifyRmWatch(struct Machine *m, i32 fildes, i32 wd) {
   struct OwcInotify *ino;
-  struct OwcInotifyWatch **p, *w;
-  (void)m;
-  if (!(ino = OwcGetInotify(fildes))) return einval();
-  for (p = &ino->watches; (w = *p); p = &w->next) {
-    if (w->wd == wd) {
-      OwcInotifyQueue(ino, w, OWC_IN_IGNORED, 0);
-      *p = w->next;
-      OwcFreeInotifyEntries(w->entries);
-      free(w->path);
-      free(w);
-      return 0;
-    }
-  }
-  return einval();
+  if (!(ino = OwcGetInotify(OwcSyntheticKey(m, fildes)))) return einval();
+  return OwcReturn(OwcImportInotifyRm(ino->host, wd));
 }
 
 static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
@@ -3288,10 +3370,11 @@ static i32 SysEpollCreate(struct Machine *m, i32 size) {
 }
 
 static struct OwcEpollEntry *OwcFindEpollEntry(struct OwcEpoll *ep, int fd,
+                                               int ofd,
                                                struct OwcEpollEntry ***prev) {
   struct OwcEpollEntry **p, *e;
   for (p = &ep->entries; (e = *p); p = &e->next) {
-    if (e->fd == fd) {
+    if (e->fd == fd && e->ofd == ofd) {
       if (prev) *prev = p;
       return e;
     }
@@ -3313,7 +3396,7 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fildes,
   fd = GetFd(&m->system->fds, fildes);
   UNLOCK(&m->system->fds.lock);
   if (!efd) return ebadf();
-  if (!(ep = OwcGetEpoll(epfd))) return einval();
+  if (!(ep = OwcGetEpoll(efd->fildes))) return einval();
   if (!fd) return -1;
   if (fildes == epfd) return einval();
   switch (op) {
@@ -3331,11 +3414,12 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fildes,
     default:
       return einval();
   }
-  e = OwcFindEpollEntry(ep, fildes, &prev);
+  e = OwcFindEpollEntry(ep, fildes, fd->fildes, &prev);
   if (op == EPOLL_CTL_ADD_LINUX) {
     if (e) return eexist();
     if (!(e = (struct OwcEpollEntry *)calloc(1, sizeof(*e)))) return enomem();
     e->fd = fildes;
+    e->ofd = fd->fildes;
     e->events = events;
     e->data = data;
     e->next = ep->entries;
@@ -3390,11 +3474,22 @@ static u32 OwcPollToEpollEvents(u32 wanted, short revents) {
 static u32 OwcEpollEntryReady(struct Machine *m, const struct OwcEpollEntry *e) {
   int rc;
   struct Fd *fd;
+  struct Dll *it;
   struct pollfd pfd;
   int (*poll_impl)(struct pollfd *, nfds_t, int);
-  (void)m;
   LOCK(&m->system->fds.lock);
-  if ((fd = GetFd(&m->system->fds, e->fd))) {
+  fd = GetFd(&m->system->fds, e->fd);
+  if (!fd || fd->fildes != e->ofd) {
+    fd = 0;
+    for (it = dll_first(m->system->fds.list); it;
+         it = dll_next(m->system->fds.list, it)) {
+      if (FD_CONTAINER(it)->fildes == e->ofd) {
+        fd = FD_CONTAINER(it);
+        break;
+      }
+    }
+  }
+  if (fd) {
     unassert(fd->cb);
     poll_impl = fd->cb->poll;
   } else {
@@ -3403,7 +3498,7 @@ static u32 OwcEpollEntryReady(struct Machine *m, const struct OwcEpollEntry *e) 
   UNLOCK(&m->system->fds.lock);
   if (!fd) return EPOLLERR_LINUX | EPOLLHUP_LINUX;
   if (!poll_impl) return 0;
-  pfd.fd = e->fd;
+  pfd.fd = fd->fildes;
   pfd.events = OwcEpollToPollEvents(e->events);
   pfd.revents = 0;
   rc = poll_impl(&pfd, 1, 0);
@@ -3436,7 +3531,7 @@ static int OwcEpollCollect(struct Machine *m, int epfd, i64 eventsaddr,
     return ebadf();
   }
   UNLOCK(&m->system->fds.lock);
-  if (!(ep = OwcGetEpoll(epfd))) return einval();
+  if (!(ep = OwcGetEpoll(OwcSyntheticKey(m, epfd)))) return einval();
   for (e = ep->entries; e && n < maxevents; e = e->next) {
     if ((revents = OwcEpollEntryReady(m, e))) {
       Write32(gepe.events, revents);
@@ -4413,7 +4508,7 @@ static int SysDup1(struct Machine *m, i32 fildes) {
 #endif
   if (fildes < 0) return ebadf();
 #ifdef OWC_SYNTH_FDS
-  if (OwcFdIsSynthetic(fildes)) {
+  if (OwcFdIsSynthetic(m, fildes)) {
     return OwcDupSynthetic(m, fildes, 0, false, 0, false);
   }
 #endif
@@ -4478,7 +4573,7 @@ static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
   } else if (newfildes >= GetFileDescriptorLimit(m->system)) {
     return ebadf();
 #ifdef OWC_SYNTH_FDS
-  } else if (OwcFdIsSynthetic(fildes)) {
+  } else if (OwcFdIsSynthetic(m, fildes)) {
     return OwcDupSynthetic(m, fildes, 0, true, newfildes, false);
 #endif
 #ifdef OWC_WASM
@@ -4522,7 +4617,7 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
   if (flags & ~O_CLOEXEC_LINUX) return einval();
   if (newfildes >= GetFileDescriptorLimit(m->system)) return ebadf();
 #ifdef OWC_SYNTH_FDS
-  if (OwcFdIsSynthetic(fildes)) {
+  if (OwcFdIsSynthetic(m, fildes)) {
     return OwcDupSynthetic(m, fildes, 0, true, newfildes,
                            !!(flags & O_CLOEXEC_LINUX));
   }
@@ -4570,7 +4665,7 @@ static int SysDupf(struct Machine *m, i32 fildes, i32 minfildes, int cmd) {
   if (minfildes < 0) return einval();
   if (minfildes >= (lim = GetFileDescriptorLimit(m->system))) return emfile();
 #ifdef OWC_SYNTH_FDS
-  if (OwcFdIsSynthetic(fildes)) {
+  if (OwcFdIsSynthetic(m, fildes)) {
     return OwcDupSynthetic(m, fildes, minfildes, false, 0,
                            cmd == F_DUPFD_CLOEXEC);
   }
@@ -5787,6 +5882,45 @@ int OwcReadFinishWait(struct Machine *m, int fildes, i64 addr, u64 size,
   *out_rc = rc;
   return 1;
 }
+
+// re-attempts a write that parked in the scheduler (only pty writes park;
+// see SysWrite). returns 0 to keep waiting, 1 with *out_rc set otherwise.
+int OwcWriteFinishWait(struct Machine *m, int fildes, i64 addr, u64 size,
+                       i64 *out_rc) {
+  i64 rc;
+  int oflags;
+  struct Fd *fd;
+  struct Iovs iv;
+  ssize_t (*writev_impl)(int, const struct iovec *, int);
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, fildes))) {
+    unassert(fd->cb);
+    writev_impl = fd->cb->writev;
+    oflags = fd->oflags;
+  } else {
+    writev_impl = 0;
+    oflags = 0;
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (!fd) {
+    *out_rc = -EBADF_LINUX;
+    return 1;
+  }
+  if (size) {
+    InitIovs(&iv);
+    if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
+      rc = writev_impl(fd->fildes, iv.p, iv.i);
+      if (rc != -1) SetReadAddr(m, addr, rc);
+    }
+    FreeIovs(&iv);
+  } else {
+    rc = 0;
+  }
+  if (rc == -1 && errno == EAGAIN && !(oflags & O_NDELAY)) return 0;
+  if (rc == -1) rc = -(XlatErrno(errno) & 0xfff);
+  *out_rc = rc;
+  return 1;
+}
 #endif
 
 static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
@@ -5822,7 +5956,14 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if ((oflags & O_ACCMODE) == O_RDONLY) return ebadf();
 #ifdef OWC_SYNTH_FDS
   if (OwcFdIsEventfdFd(fd)) {
-    return OwcSysEventfdWrite(m, fildes, addr, size);
+    rc = OwcSysEventfdWrite(m, fildes, addr, size);
+#ifdef OWC_WASM
+    if (rc == -1 && errno == EAGAIN && !(oflags & O_NDELAY) &&
+        OwcSchedIsActive()) {
+      return OwcSchedWriteWait(m, fildes, addr, size);
+    }
+#endif
+    return rc;
   }
 #endif
   if (size) {
@@ -5835,6 +5976,14 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   } else {
     rc = 0;
   }
+#ifdef OWC_WASM
+  // a full pty queue behaves like a blocked pipe: park in the scheduler
+  // and re-attempt from OwcWriteFinishWait until the peer drains it.
+  if (rc == -1 && errno == EAGAIN && OwcPtyIsCb(fd->cb) &&
+      !(oflags & O_NDELAY) && OwcSchedIsActive()) {
+    return OwcSchedWriteWait(m, fildes, addr, size);
+  }
+#endif
   return HandleSigpipe(m, rc, 0);
 }
 
@@ -5903,6 +6052,29 @@ static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
   return rc;
 }
 
+#ifdef OWC_WASM
+// finds the first non-empty guest iovec so a blocked pty readv/writev can
+// park on a contiguous (addr, size) chunk; waking with a short transfer
+// of just that chunk is valid POSIX readv/writev behavior.
+static int OwcFirstIovGuest(struct Machine *m, i64 iovaddr, u32 iovlen,
+                            i64 *out_addr, u64 *out_size) {
+  u32 i;
+  const struct iovec_linux *giov;
+  for (i = 0; i < iovlen; ++i) {
+    if (!(giov = (const struct iovec_linux *)SchlepR(
+              m, iovaddr + i * sizeof(*giov), sizeof(*giov)))) {
+      return -1;
+    }
+    if (Read64(giov->len)) {
+      *out_addr = Read64(giov->base);
+      *out_size = Read64(giov->len);
+      return 0;
+    }
+  }
+  return -1;
+}
+#endif
+
 static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                       i64 offset, i32 flags) {
   i64 rc;
@@ -5948,6 +6120,18 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   } else {
     rc = 0;
   }
+#ifdef OWC_WASM
+  // blocking pty readv (musl stdio reads via readv): park on the first
+  // non-empty iovec; a short read of just that chunk on wake is valid.
+  if (rc == -1 && errno == EAGAIN && offset == -1 && OwcPtyIsCb(fd->cb) &&
+      !(oflags & O_NDELAY) && OwcSchedIsActive()) {
+    i64 park_addr;
+    u64 park_size;
+    if (OwcFirstIovGuest(m, iovaddr, iovlen, &park_addr, &park_size) != -1) {
+      return OwcSchedReadWait(m, fildes, park_addr, park_size);
+    }
+  }
+#endif
   return rc;
 }
 
@@ -5997,6 +6181,18 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   } else {
     rc = 0;
   }
+#ifdef OWC_WASM
+  // blocking pty writev (musl stdio writes via writev): park on the first
+  // non-empty iovec; a short write of just that chunk on wake is valid.
+  if (rc == -1 && errno == EAGAIN && offset == -1 && OwcPtyIsCb(fd->cb) &&
+      !(oflags & O_NDELAY) && OwcSchedIsActive()) {
+    i64 park_addr;
+    u64 park_size;
+    if (OwcFirstIovGuest(m, iovaddr, iovlen, &park_addr, &park_size) != -1) {
+      return OwcSchedWriteWait(m, fildes, park_addr, park_size);
+    }
+  }
+#endif
   return rc;
 }
 
@@ -6348,10 +6544,64 @@ static int SysFaccessat(struct Machine *m, i32 dirfd, i64 path, i32 mode) {
   return SysFaccessat2(m, dirfd, path, mode, 0);
 }
 
+#ifdef OWC_WASM
+// fills a character-device stat for a pty node. rdev: ptmx is (5,2),
+// slaves are (136,unit), like Linux.
+static void OwcPtyFillStat(struct stat_linux *gst, bool master, int unit) {
+  memset(gst, 0, sizeof(*gst));
+  Write64(gst->dev, 0x5);
+  Write64(gst->ino, master ? 0x1000 : 0x2000 + unit);
+  Write64(gst->nlink, 1);
+  Write32(gst->mode, 020620);  // S_IFCHR | 0620
+  Write64(gst->rdev, master ? (5 << 8 | 2) : (136 << 8 | unit));
+  Write64(gst->blksize, 1024);
+}
+
+// stat/fstatat interception for pty paths; INT_MIN = not pty-related.
+static int OwcPtyStatPath(struct Machine *m, const char *path, i64 staddr) {
+  int unit;
+  char *end;
+  struct stat_linux gst;
+  if (!path || strncmp(path, "/dev/pt", 7)) return INT_MIN;
+  if (!strcmp(path, "/dev/ptmx")) {
+    OwcPtyFillStat(&gst, true, 0);
+  } else if (!strcmp(path, "/dev/pts")) {
+    memset(&gst, 0, sizeof(gst));
+    Write64(gst.dev, 0x5);
+    Write64(gst.ino, 0x3000);
+    Write64(gst.nlink, 2);
+    Write32(gst.mode, 040755);  // S_IFDIR | 0755
+    Write64(gst.blksize, 1024);
+  } else if (!strncmp(path, "/dev/pts/", 9) && path[9]) {
+    unit = (int)strtol(path + 9, &end, 10);
+    if (*end || unit < 0) return INT_MIN;
+    if (!OwcPtyFindUnit(unit)) return enoent();
+    OwcPtyFillStat(&gst, false, unit);
+  } else {
+    return INT_MIN;
+  }
+  return CopyToUserWrite(m, staddr, &gst, sizeof(gst));
+}
+#endif /* OWC_WASM */
+
 static int SysFstat(struct Machine *m, i32 fd, i64 staddr) {
   int rc;
   struct stat st;
   struct stat_linux gst;
+#ifdef OWC_WASM
+  {
+    struct Fd *f;
+    struct OwcPtyFd *pfd;
+    LOCK(&m->system->fds.lock);
+    f = GetFd(&m->system->fds, fd);
+    UNLOCK(&m->system->fds.lock);
+    if (f && OwcPtyIsCb(f->cb)) {
+      if (!(pfd = OwcPtyFindKey(f->fildes))) return ebadf();
+      OwcPtyFillStat(&gst, pfd->master, pfd->pty->unit);
+      return CopyToUserWrite(m, staddr, &gst, sizeof(gst));
+    }
+  }
+#endif
   if ((rc = VfsFstat(fd, &st)) != -1) {
     XlatStatToLinux(&gst, &st);
     if (CopyToUserWrite(m, staddr, &gst, sizeof(gst)) == -1) rc = -1;
@@ -6390,6 +6640,9 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
   const char *path;
   struct stat_linux gst;
   if (!(path = LoadStr(m, pathaddr))) return -1;
+#ifdef OWC_WASM
+  if ((rc = OwcPtyStatPath(m, path, staddr)) != INT_MIN) return rc;
+#endif
 #ifndef DISABLE_NONPOSIX
   if (flags & AT_EMPTY_PATH_LINUX) {
     flags &= ~AT_EMPTY_PATH_LINUX;
@@ -6966,7 +7219,11 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
   } else if (cmd == F_SETFD_LINUX) {
     if (!(arg & ~FD_CLOEXEC_LINUX)) {
 #ifdef OWC_SYNTH_FDS
-      if (OwcFdIsSyntheticFd(fd)) {
+      if (OwcFdIsSyntheticFd(fd)
+#ifdef OWC_WASM
+          || OwcPtyIsCb(fd->cb)
+#endif
+      ) {
         fd->oflags &= ~O_CLOEXEC;
         if (arg) fd->oflags |= O_CLOEXEC;
         rc = 0;
@@ -6989,7 +7246,11 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
       rc = -1;
     } else
 #ifdef OWC_SYNTH_FDS
-    if (OwcFdIsSyntheticFd(fd)) {
+    if (OwcFdIsSyntheticFd(fd)
+#ifdef OWC_WASM
+        || OwcPtyIsCb(fd->cb)
+#endif
+    ) {
       fd->oflags &= ~SETFL_FLAGS;
       fd->oflags |= fl;
       rc = 0;
@@ -7338,6 +7599,8 @@ static void OwcMoveFdTableForExec(struct System *dst, struct System *src) {
 static void OwcCopyExecSystemState(struct System *dst, struct System *src) {
   int i;
   dst->pid = src->pid;
+  dst->owc_sid = OwcSystemSid(src);
+  dst->owc_pgid = OwcSystemPgid(src);
   dst->exec = src->exec;
   dst->redraw = src->redraw;
   dst->onfilemap = src->onfilemap;
@@ -8397,7 +8660,8 @@ static int SaveFdSet(struct Machine *m, int nfds, const fd_set *fds, i64 addr) {
 }
 
 #ifdef OWC_WASM
-int OwcIdleWait(int);  // blink/owc.h (host may return early; re-probe after)
+int OwcReadinessEpoch(void);
+int OwcIdleWait(int, int);  // host may return early; re-probe after
 
 // Blink-on-wasm has no real nanosleep (owcrt's is a sched_yield no-op), so
 // the poll/select probe loops below would busy-spin at 100% CPU between
@@ -8409,13 +8673,11 @@ int OwcIdleWait(int);  // blink/owc.h (host may return early; re-probe after)
 // the previous eager re-probe behavior.
 static void OwcPollNap(struct Machine *m, struct timespec wait,
                        bool external_fds) {
-  int ms, park;
+  int epoch, ms, park;
+  epoch = OwcReadinessEpoch();
   ms = (int)((i64)wait.tv_sec * 1000 + (wait.tv_nsec + 999999) / 1000000);
-  // The host only wakes a park early for stdin input and pending signals.
-  // If this poll set watches anything else (sockets, pipes, timerfds — any
-  // fd > 2), bound the park so host-side readiness is re-probed promptly.
-  if (external_fds && ms > 10) ms = 10;
-  if ((park = OwcSchedIdleParkMs(m, ms)) > 0) OwcIdleWait(park);
+  (void)external_fds;
+  if ((park = OwcSchedIdleParkMs(m, ms)) > 0) OwcIdleWait(epoch, park);
 }
 #define POLL_NAP(m, wait, ext) OwcPollNap((m), (wait), (ext))
 #else
@@ -8515,7 +8777,7 @@ static i32 Select(struct Machine *m,          //
       }
       UNLOCK(&m->system->fds.lock);
       if (fd) {
-        hfds[0].fd = fildes;
+        hfds[0].fd = fd->fildes;
         hfds[0].events = ((FD_ISSET(fildes, &readfds) ? POLLIN : 0) |
                           (FD_ISSET(fildes, &writefds) ? POLLOUT : 0) |
                           (FD_ISSET(fildes, &exceptfds) ? POLLPRI : 0));
@@ -8686,8 +8948,98 @@ static i32 SysPselect(struct Machine *m, i32 nfds, i64 readfds_addr,
   return rc;
 }
 
+#ifdef OWC_COOP_SCHED
+// one zero-timeout pass over a guest pollfd array: translates events,
+// probes every fd via its FdCb (using fd->fildes, so pty registry keys
+// resolve), writes revents back to guest memory, and returns the number
+// of ready fds (POLLNVAL counts, like Linux). -1 with host errno on
+// failure. called both from the syscall path and, for parked tasks, from
+// the scheduler (OwcPollFinishWait) — so no CheckInterrupt in here.
+static int OwcPollProbe(struct Machine *m, i64 fdsaddr, u64 nfds) {
+  long i;
+  u64 gfdssize;
+  struct Fd *fd;
+  int fildes, rc, ev;
+  struct pollfd hfds[1];
+  struct pollfd_linux *gfds;
+  int (*poll_impl)(struct pollfd *, nfds_t, int);
+  if (ckd_mul(&gfdssize, nfds, sizeof(struct pollfd_linux)) ||
+      gfdssize > 0x7ffff000) {
+    return einval();
+  }
+  if (!nfds) return 0;
+  if (!(gfds = (struct pollfd_linux *)malloc(gfdssize))) return enomem();
+  if (CopyFromUserRead(m, gfds, fdsaddr, gfdssize) == -1) {
+    free(gfds);
+    return efault();
+  }
+  rc = 0;
+  for (i = 0; i < (long)nfds; ++i) {
+    fildes = Read32(gfds[i].fd);
+    if (fildes < 0) {  // negative fds are skipped, like Linux
+      Write16(gfds[i].revents, 0);
+      continue;
+    }
+    LOCK(&m->system->fds.lock);
+    if ((fd = GetFd(&m->system->fds, fildes))) {
+      unassert(fd->cb);
+      unassert(poll_impl = fd->cb->poll);
+      hfds[0].fd = fd->fildes;
+    } else {
+      poll_impl = 0;
+      hfds[0].fd = -1;
+    }
+    UNLOCK(&m->system->fds.lock);
+    if (!fd) {
+      Write16(gfds[i].revents, POLLNVAL_LINUX);
+      ++rc;
+      continue;
+    }
+    ev = Read16(gfds[i].events);
+    hfds[0].events = (((ev & POLLIN_LINUX) ? POLLIN : 0) |
+                      ((ev & POLLOUT_LINUX) ? POLLOUT : 0) |
+                      ((ev & POLLPRI_LINUX) ? POLLPRI : 0));
+    hfds[0].revents = 0;
+    switch (poll_impl(hfds, 1, 0)) {
+      case 1:
+        ev = 0;
+        if (hfds[0].revents & POLLIN) ev |= POLLIN_LINUX;
+        if (hfds[0].revents & POLLPRI) ev |= POLLPRI_LINUX;
+        if (hfds[0].revents & POLLOUT) ev |= POLLOUT_LINUX;
+        if (hfds[0].revents & POLLERR) ev |= POLLERR_LINUX;
+        if (hfds[0].revents & POLLHUP) ev |= POLLHUP_LINUX;
+        if (hfds[0].revents & POLLNVAL) ev |= POLLERR_LINUX;
+        if (!ev) ev |= POLLERR_LINUX;
+        Write16(gfds[i].revents, ev);
+        ++rc;
+        break;
+      case -1:
+        if (errno != EINTR) {
+          Write16(gfds[i].revents, POLLERR_LINUX);
+          ++rc;
+          break;
+        }
+        // fall through: treat EINTR from a zero-timeout probe as not-ready
+      default:
+        Write16(gfds[i].revents, 0);
+        break;
+    }
+  }
+  CopyToUserWrite(m, fdsaddr, gfds, gfdssize);
+  free(gfds);
+  return rc;
+}
+
+#ifdef OWC_WASM
+int OwcPollFinishWait(struct Machine *m, i64 fdsaddr, u64 nfds) {
+  int rc = OwcPollProbe(m, fdsaddr, nfds);
+  return rc != -1 ? rc : -(XlatErrno(errno) & 0xfff);
+}
+#endif
+#endif /* OWC_COOP_SCHED */
+
 static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
-                struct timespec deadline) {
+                struct timespec deadline, bool restore_sigmask, u64 oldmask) {
   long i;
   u64 gfdssize;
   struct Fd *fd;
@@ -8698,6 +9050,27 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
   bool external_fds = false;
   int (*poll_impl)(struct pollfd *, nfds_t, int);
   (void)external_fds;
+#ifdef OWC_COOP_SCHED
+  // under the cooperative scheduler a not-ready poll() must PARK the task
+  // instead of re-probing in a loop: the peer that would make an fd ready
+  // (e.g. the process on the other end of a pty or pipe) is a guest task
+  // on this same wasm thread, and a spin loop here would starve it
+  // forever. the scheduler re-probes via OwcPollFinishWait.
+  if (OwcSchedIsActive()) {
+    if (CheckInterrupt(m, false)) return -1;
+    if ((rc = OwcPollProbe(m, fdsaddr, nfds))) return rc;
+    if (CompareTime(GetTime(), deadline) >= 0) return 0;
+    // a GetMaxTime() deadline means "no timeout": park without one so the
+    // scheduler's remaining-time arithmetic can't overflow.
+    return OwcSchedPollWait(
+        m, fdsaddr, nfds,
+        CompareTime(deadline, GetMaxTime()) >= 0 ? 0 : &deadline,
+        0 /* CLOCK_REALTIME */, restore_sigmask, oldmask);
+  }
+#else
+  (void)restore_sigmask;
+  (void)oldmask;
+#endif
   if (!ckd_mul(&gfdssize, nfds, sizeof(struct pollfd_linux)) &&
       gfdssize <= 0x7ffff000) {
     if ((gfds = (struct pollfd_linux *)AddToFreeList(m, malloc(gfdssize)))) {
@@ -8728,7 +9101,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
           }
           UNLOCK(&m->system->fds.lock);
           if (fd) {
-            hfds[0].fd = fildes;
+            hfds[0].fd = fd->fildes;
             ev = Read16(gfds[i].events);
             hfds[0].events = (((ev & POLLIN_LINUX) ? POLLIN : 0) |
                               ((ev & POLLOUT_LINUX) ? POLLOUT : 0) |
@@ -8792,7 +9165,7 @@ static int SysPoll(struct Machine *m, i64 fdsaddr, u64 nfds, i32 timeout_ms) {
   } else {
     deadline = AddTime(GetTime(), FromMilliseconds(timeout_ms));
   }
-  return Poll(m, fdsaddr, nfds, deadline);
+  return Poll(m, fdsaddr, nfds, deadline, false, 0);
 }
 
 static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
@@ -8817,7 +9190,7 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
     if (timeoutaddr) {
       if (LoadTimespecRW(m, timeoutaddr, &timeout) == -1) return -1;
       deadline = AddTime(GetTime(), timeout);
-      rc = Poll(m, fdsaddr, nfds, deadline);
+      rc = Poll(m, fdsaddr, nfds, deadline, sigmaskaddr != 0, oldmask);
       now = GetTime();
       if (CompareTime(now, deadline) >= 0) {
         remain = FromMilliseconds(0);
@@ -8828,7 +9201,7 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
       Write64(timeout_linux.nsec, remain.tv_nsec);
       CopyToUserWrite(m, timeoutaddr, &timeout_linux, sizeof(timeout_linux));
     } else {
-      rc = Poll(m, fdsaddr, nfds, GetMaxTime());
+      rc = Poll(m, fdsaddr, nfds, GetMaxTime(), sigmaskaddr != 0, oldmask);
     }
   } else {
     rc = -1;
@@ -8903,7 +9276,26 @@ static int SysSigpending(struct Machine *m, i64 setaddr) {
 static int SysKill(struct Machine *m, int pid, int sig) {
 #ifdef OWC_WASM
   if (!(0 <= sig && sig <= 64)) return einval();
-  if (pid == m->system->pid || pid == 0 || pid == -1) {
+  if (pid == m->system->pid || pid == -1) {
+    // self (or best-effort "everyone": deliver to self, matching the old
+    // single-process behavior)
+    if (sig) EnqueueSignal(m, sig);
+    return 0;
+  }
+  if (OwcSchedIsActive()) {
+    if (pid > 0) return OwcSchedSignalPid(pid, sig);
+    if (pid == 0) {
+      if (sig && !OwcSchedSignalPgrp(OwcSystemPgid(m->system), sig)) {
+        // the caller's group always contains the caller
+        EnqueueSignal(m, sig);
+      }
+      return 0;
+    }
+    // pid < -1: process group -pid. EnqueueSignal ignores sig 0, so the
+    // sig==0 existence probe works through the same scan.
+    return OwcSchedSignalPgrp(-pid, sig) ? 0 : esrch();
+  }
+  if (pid == 0) {
     if (sig) EnqueueSignal(m, sig);
     return 0;
   }
@@ -9037,6 +9429,8 @@ static int SysPause(struct Machine *m) {
 static int SysSetsid(struct Machine *m) {
 #ifdef OWC_WASM
   if (OwcSpawnProbeIsActive(m)) return m->owc_spawn_probe_pid;
+  m->system->owc_sid = m->system->pid;
+  m->system->owc_pgid = m->system->pid;
   return m->system->pid;
 #endif
   return setsid();
@@ -9044,8 +9438,10 @@ static int SysSetsid(struct Machine *m) {
 
 static i32 SysGetsid(struct Machine *m, i32 pid) {
 #ifdef OWC_WASM
-  (void)pid;
-  return m->system->pid;
+  struct System *s;
+  if (!pid || pid == m->system->pid) return OwcSystemSid(m->system);
+  if ((s = OwcSchedFindSystemPid(pid))) return OwcSystemSid(s);
+  return esrch();
 #else
   return getsid(pid);
 #endif
@@ -9403,8 +9799,10 @@ static int SysSetgid(struct Machine *m, int gid) {
 
 static int SysGetpgid(struct Machine *m, int pid) {
 #ifdef OWC_WASM
-  (void)pid;
-  return m->system->pid;
+  struct System *s;
+  if (!pid || pid == m->system->pid) return OwcSystemPgid(m->system);
+  if ((s = OwcSchedFindSystemPid(pid))) return OwcSystemPgid(s);
+  return esrch();
 #else
   return getpgid(pid);
 #endif
@@ -9412,7 +9810,7 @@ static int SysGetpgid(struct Machine *m, int pid) {
 
 static int SysGetpgrp(struct Machine *m) {
 #ifdef OWC_WASM
-  return m->system->pid;
+  return OwcSystemPgid(m->system);
 #else
   return getpgid(0);
 #endif
@@ -9424,8 +9822,14 @@ static int SysAlarm(struct Machine *m, unsigned seconds) {
 
 static int SysSetpgid(struct Machine *m, int pid, int gid) {
 #ifdef OWC_WASM
-  (void)pid;
-  (void)gid;
+  struct System *s;
+  if (pid < 0 || gid < 0) return einval();
+  if (!pid || pid == m->system->pid) {
+    s = m->system;
+  } else if (!(s = OwcSchedFindSystemPid(pid))) {
+    return esrch();
+  }
+  s->owc_pgid = gid ? gid : s->pid;
   return 0;
 #endif
   return setpgid(pid, gid);

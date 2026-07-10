@@ -174,6 +174,14 @@ int OwcTtyCtty(int fd) {
   return 0;
 }
 
+pid_t OwcTtyForegroundPgrp(void) {
+  return g_owc_tty_pgrp > 0 ? g_owc_tty_pgrp : 0;
+}
+
+uint64_t OwcPendingSignals(void) {
+  return (uint64_t)OwcImportPendingSignals();
+}
+
 int gethostname(char *name, size_t len) {
   static const char kHost[] = "owc";
   if (len) {
@@ -420,9 +428,13 @@ int OwcPoll(struct pollfd *fds, nfds_t nfds, int timeout) {
   return OwcReturn(OwcImportPoll(fds, nfds, timeout));
 }
 
-int OwcIdleWait(int max_ms) {
+int OwcReadinessEpoch(void) {
+  return OwcImportReadinessEpoch();
+}
+
+int OwcIdleWait(int expected_epoch, int max_ms) {
   if (max_ms <= 0) return 0;
-  return OwcReturn(OwcImportIdleWait(max_ms));
+  return OwcReturn(OwcImportIdleWait(expected_epoch, max_ms));
 }
 
 int OwcTtyWinsize(int fd, struct winsize *ws) {

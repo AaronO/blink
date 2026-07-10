@@ -342,8 +342,25 @@ struct System {
   // Per-System (address space), NOT copied on fork (child mappings are
   // untracked; see owcshm.h), freed by OwcShmFreeAll in FreeSystem.
   struct OwcShmMapping *owc_shm_maps;
+  // per-process session id and process group id for the cooperative
+  // scheduler (setsid/setpgid/pty job control). 0 means "defaulted": the
+  // resolved value is the process's own pid (see OwcSystemSid /
+  // OwcSystemPgid below). fork and exec copy the RESOLVED values so a
+  // child inherits its parent's session/group by number.
+  int owc_sid;
+  int owc_pgid;
 #endif
 };
+
+#ifdef OWC_WASM
+static inline int OwcSystemSid(const struct System *s) {
+  return s->owc_sid > 0 ? s->owc_sid : s->pid;
+}
+
+static inline int OwcSystemPgid(const struct System *s) {
+  return s->owc_pgid > 0 ? s->owc_pgid : s->pid;
+}
+#endif
 
 // Default segment selector values in non-metal mode, per Linux 5.9
 #define USER_DS_LINUX 0x2b  // default selector for ss (N.B.)
