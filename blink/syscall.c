@@ -4159,6 +4159,9 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
       errno = EACCES;
       return -1;
     }
+    // ReserveVirtual/OwcShmTrackMapping consume the underlying VFS fd;
+    // guest numbers can differ after dup/dup2 renumbering.
+    fildes = OwcSysFdToVfs(m, fildes);
   }
   newautomap = -1;
   fixedmap = false;
@@ -4451,6 +4454,41 @@ static int OwcGuestFindFreeFdLocked(struct System *s, int minfildes) {
     if (!OwcGuestFdNumberUsedLocked(&s->fds, fildes)) return fildes;
   }
   return emfile();
+}
+
+// Installs a freshly created VFS fd in the guest fd table. Guest numbers
+// normally equal the VFS fd, but per-process dup/dup2 and pty numbering
+// can occupy a VFS-free number with no VFS-side reservation, so a later
+// VfsOpen may hand out a number this process is already using as a guest
+// fd. Duplicate guest numbers are fatal (GetFd lookups flip between the
+// entries), so renumber the new descriptor to the lowest free guest
+// number instead; fd->fildes always carries the real VFS fd.
+struct Fd *OwcAddVfsGuestFdLocked(struct System *s, int vfsfd, int oflags) {
+  int guestfd = vfsfd;
+  struct Fd *fd;
+  if (OwcGuestFdNumberUsedLocked(&s->fds, vfsfd) &&
+      (guestfd = OwcGuestFindFreeFdLocked(s, 0)) == -1) {
+    return 0;
+  }
+  if ((fd = AddFd(&s->fds, guestfd, oflags))) fd->fildes = vfsfd;
+  return fd;
+}
+
+// Resolves a guest fd number to the underlying VFS/system fd for syscalls
+// that pass the number straight to the VFS layer. Numbers with no table
+// entry pass through unchanged (early-boot fds), preserving errno.
+int OwcSysFdToVfs(struct Machine *m, int fildes) {
+  int err, rc = fildes;
+  struct Fd *fd;
+  err = errno;
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, fildes))) {
+    rc = fd->fildes;
+  } else {
+    errno = err;
+  }
+  UNLOCK(&m->system->fds.lock);
+  return rc;
 }
 
 static int OwcDupGuestFd(struct Machine *m, int fildes, int minfildes,
@@ -4764,9 +4802,17 @@ static int SysSocket(struct Machine *m, i32 family, i32 type, i32 protocol) {
     } else {
       FixupSock(fildes, flags);
       LOCK(&m->system->fds.lock);
+#ifdef OWC_WASM
+      fd = OwcAddVfsGuestFdLocked(
+          m->system, fildes,
+          O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
+              (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0));
+      fildes = FdGuestFd(fd);
+#else
       fd = AddFd(&m->system->fds, fildes,
                  O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
                      (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0));
+#endif
       fd->socktype = type;
       UNLOCK(&m->system->fds.lock);
     }
@@ -4800,10 +4846,19 @@ static int SysSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
       sysflags = O_RDWR;
       if (flags & SOCK_CLOEXEC_LINUX) sysflags |= O_CLOEXEC;
       if (flags & SOCK_NONBLOCK_LINUX) sysflags |= O_NDELAY;
+#ifdef OWC_WASM
+      unassert(fd = OwcAddVfsGuestFdLocked(m->system, fds[0], sysflags));
+      fds[0] = FdGuestFd(fd);
+      fd->socktype = type;
+      unassert(fd = OwcAddVfsGuestFdLocked(m->system, fds[1], sysflags));
+      fds[1] = FdGuestFd(fd);
+      fd->socktype = type;
+#else
       unassert(fd = AddFd(&m->system->fds, fds[0], sysflags));
       fd->socktype = type;
       unassert(fd = AddFd(&m->system->fds, fds[1], sysflags));
       fd->socktype = type;
+#endif
       UNLOCK(&m->system->fds.lock);
       Write32(fds_linux[0], fds[0]);
       Write32(fds_linux[1], fds[1]);
@@ -4871,7 +4926,8 @@ static int SysSocketName(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   socklen_t addrlen;
   struct sockaddr_storage addr;
   addrlen = sizeof(addr);
-  rc = SocketName(fildes, (struct sockaddr *)&addr, &addrlen);
+  rc = SocketName(OwcSysFdToVfs(m, fildes), (struct sockaddr *)&addr,
+                  &addrlen);
   if (rc != -1) {
     if (StoreSockaddr(m, sockaddr_addr, sockaddr_size_addr,
                       (struct sockaddr *)&addr, addrlen) == -1) {
@@ -4930,7 +4986,8 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   addrlen = sizeof(addr);
   INTERRUPTIBLE(restartable,
-                newfd = VfsAccept(fildes, (struct sockaddr *)&addr, &addrlen));
+                newfd = VfsAccept(OwcSysFdToVfs(m, fildes),
+                                  (struct sockaddr *)&addr, &addrlen));
   if (newfd != -1) {
     if (newfd >= lim) {
       VfsClose(newfd);
@@ -4938,6 +4995,28 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
     } else {
       FixupSock(newfd, flags);
       LOCK(&m->system->fds.lock);
+#ifdef OWC_WASM
+      {
+        int guestfd = newfd;
+        struct Fd *acceptfd = 0;
+        if (OwcGuestFdNumberUsedLocked(&m->system->fds, newfd)) {
+          guestfd = OwcGuestFindFreeFdLocked(m->system, 0);
+        }
+        if (guestfd == -1 || !(fd = GetFd(&m->system->fds, fildes)) ||
+            !(acceptfd = ForkFd(&m->system->fds, fd, guestfd,
+                                O_RDWR |
+                                    (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC
+                                                                : 0) |
+                                    (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY
+                                                                 : 0)))) {
+          VfsClose(newfd);
+          newfd = -1;
+        } else {
+          acceptfd->fildes = newfd;
+          newfd = guestfd;
+        }
+      }
+#else
       if (!(fd = GetFd(&m->system->fds, fildes)) ||
           !ForkFd(&m->system->fds, fd, newfd,
                   O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
@@ -4945,6 +5024,7 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
         VfsClose(newfd);
         newfd = -1;
       }
+#endif
       UNLOCK(&m->system->fds.lock);
       if (newfd != -1) {
         StoreSockaddr(m, sockaddr_addr, sockaddr_size_addr,
@@ -5170,7 +5250,7 @@ static i64 SysSendto(struct Machine *m,  //
   if ((rc = AppendIovsReal(m, &iv, bufaddr, buflen, PROT_READ)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(!norestart, rc = VfsSendmsg(fildes, &msg, hostflags));
+    INTERRUPTIBLE(!norestart, rc = VfsSendmsg(OwcSysFdToVfs(m, fildes), &msg, hostflags));
   }
   FreeIovs(&iv);
   return HandleSigpipe(m, rc, flags);
@@ -5201,7 +5281,7 @@ static i64 SysRecvfrom(struct Machine *m,  //
   if ((rc = AppendIovsReal(m, &iv, bufaddr, buflen, PROT_WRITE)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(fildes, &msg, hostflags));
+    INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(OwcSysFdToVfs(m, fildes), &msg, hostflags));
     if (rc != -1) {
       StoreSockaddr(m, sockaddr_addr, sockaddr_size_addr,
                     (struct sockaddr *)msg.msg_name, msg.msg_namelen);
@@ -5266,7 +5346,7 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(!norestart, rc = VfsSendmsg(fildes, &msg, flags));
+    INTERRUPTIBLE(!norestart, rc = VfsSendmsg(OwcSysFdToVfs(m, fildes), &msg, flags));
   }
   FreeIovs(&iv);
   return HandleSigpipe(m, rc, flags);
@@ -5309,7 +5389,7 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
       msg.msg_name = &addr;
       msg.msg_namelen = sizeof(addr);
     }
-    INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(fildes, &msg, flags));
+    INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(OwcSysFdToVfs(m, fildes), &msg, flags));
     if (rc != -1) {
       Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags));
       unassert(CopyToUserWrite(m, msgaddr, &gm, sizeof(gm)) != -1);
@@ -5441,8 +5521,9 @@ static int SysConnectBind(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   } else {
     return -1;
   }
-  INTERRUPTIBLE(!norestart,
-                (rc = impl(fildes, (const struct sockaddr *)&addr, addrlen)));
+  INTERRUPTIBLE(!norestart, (rc = impl(OwcSysFdToVfs(m, fildes),
+                                       (const struct sockaddr *)&addr,
+                                       addrlen)));
   if (rc != -1 && impl == VfsBind) {
     LOCK(&m->system->fds.lock);
     if ((fd = GetFd(&m->system->fds, fildes))) {
@@ -5479,7 +5560,8 @@ static int GetsockoptInt32(struct Machine *m, i32 fd, int level, int optname,
   optvalsize_linux = Read32(psize);
   if (!IsValidMemory(m, optvaladdr, optvalsize_linux, PROT_WRITE)) return -1;
   optvalsize = sizeof(val);
-  if ((rc = VfsGetsockopt(fd, level, optname, &val, &optvalsize)) != -1) {
+  if ((rc = VfsGetsockopt(OwcSysFdToVfs(m, fd), level, optname, &val,
+                          &optvalsize)) != -1) {
     if ((val = xlat(val)) == -1) return -1;
     Write32(gval, val);
     CopyToUserWrite(m, optvaladdr, &gval, MIN(sizeof(gval), optvalsize_linux));
@@ -5499,7 +5581,8 @@ static int SetsockoptLinger(struct Machine *m, i32 fildes, i64 optvaladdr,
   }
   hl.l_onoff = (i32)Read32(gl->onoff);
   hl.l_linger = (i32)Read32(gl->linger);
-  return VfsSetsockopt(fildes, SOL_SOCKET, SO_LINGER_, &hl, sizeof(hl));
+  return VfsSetsockopt(OwcSysFdToVfs(m, fildes), SOL_SOCKET, SO_LINGER_,
+                       &hl, sizeof(hl));
 }
 
 static int GetsockoptLinger(struct Machine *m, i32 fd, i64 optvaladdr,
@@ -5514,7 +5597,8 @@ static int GetsockoptLinger(struct Machine *m, i32 fd, i64 optvaladdr,
   optvalsize_linux = Read32(psize);
   if (!IsValidMemory(m, optvaladdr, optvalsize_linux, PROT_WRITE)) return -1;
   optvalsize = sizeof(hl);
-  if ((rc = VfsGetsockopt(fd, SOL_SOCKET, SO_LINGER_, &hl, &optvalsize)) !=
+  if ((rc = VfsGetsockopt(OwcSysFdToVfs(m, fd), SOL_SOCKET, SO_LINGER_,
+                          &hl, &optvalsize)) !=
       -1) {
     Write32(gl.onoff, hl.l_onoff);
     Write32(gl.linger, hl.l_linger);
@@ -5762,7 +5846,8 @@ static int SysSetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   if (XlatSocketLevel(level, &syslevel) == -1) return -1;
   if ((sysoptname = XlatSocketOptname(level, optname)) == -1) return -1;
   if (!(optval = SchlepR(m, optvaladdr, optvalsize))) return -1;
-  rc = VfsSetsockopt(fildes, syslevel, sysoptname, optval, optvalsize);
+  rc = VfsSetsockopt(OwcSysFdToVfs(m, fildes), syslevel, sysoptname,
+                     optval, optvalsize);
   if (rc != -1 &&                      //
       level == SOL_SOCKET_LINUX &&     //
       optname == SO_RCVTIMEO_LINUX &&  //
@@ -5816,7 +5901,8 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   optvalsize = Read32(optvalsize_linux);
   if (optvalsize > 256) return einval();
   if (!(optval = AddToFreeList(m, calloc(1, optvalsize)))) return -1;
-  rc = VfsGetsockopt(fildes, syslevel, sysoptname, optval, &optvalsize);
+  rc = VfsGetsockopt(OwcSysFdToVfs(m, fildes), syslevel, sysoptname,
+                     optval, &optvalsize);
   Write32(optvalsize_linux, optvalsize);
   CopyToUserWrite(m, optvaladdr, optval, optvalsize);
   CopyToUserWrite(m, optvalsizeaddr, optvalsize_linux,
@@ -6508,7 +6594,7 @@ static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
   if (length < 0) return einval();
   if (length > NUMERIC_MAX(off_t)) return eoverflow();
   if ((fildes = CheckFdAccess(m, fildes, true, EINVAL)) == -1) return -1;
-  RESTARTABLE(rc = VfsFtruncate(fildes, length));
+  RESTARTABLE(rc = VfsFtruncate(OwcSysFdToVfs(m, fildes), length));
   return rc;
 }
 
@@ -6602,7 +6688,7 @@ static int SysFstat(struct Machine *m, i32 fd, i64 staddr) {
     }
   }
 #endif
-  if ((rc = VfsFstat(fd, &st)) != -1) {
+  if ((rc = VfsFstat(OwcSysFdToVfs(m, fd), &st)) != -1) {
     XlatStatToLinux(&gst, &st);
     if (CopyToUserWrite(m, staddr, &gst, sizeof(gst)) == -1) rc = -1;
   }
@@ -6779,7 +6865,7 @@ static int XlatFchownatFlags(int x) {
 }
 
 static int SysFchown(struct Machine *m, i32 fildes, u32 uid, u32 gid) {
-  return VfsFchown(fildes, uid, gid);
+  return VfsFchown(OwcSysFdToVfs(m, fildes), uid, gid);
 }
 
 static int SysFchownat(struct Machine *m, i32 dirfd, i64 pathaddr, u32 uid,
@@ -7027,15 +7113,15 @@ static int XlatLock(int x) {
 
 static int SysFlock(struct Machine *m, i32 fd, i32 lock) {
   if ((lock = XlatLock(lock)) == -1) return -1;
-  return VfsFlock(fd, lock);
+  return VfsFlock(OwcSysFdToVfs(m, fd), lock);
 }
 
 static int SysShutdown(struct Machine *m, i32 fd, i32 how) {
-  return VfsShutdown(fd, XlatShutdown(how));
+  return VfsShutdown(OwcSysFdToVfs(m, fd), XlatShutdown(how));
 }
 
 static int SysListen(struct Machine *m, i32 fd, i32 backlog) {
-  return VfsListen(fd, backlog);
+  return VfsListen(OwcSysFdToVfs(m, fd), backlog);
 }
 
 static int SysMkdirat(struct Machine *m, i32 dirfd, i64 path, i32 mode) {

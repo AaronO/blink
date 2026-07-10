@@ -74,8 +74,20 @@ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
       rc = emfile();
     } else {
       LOCK(&m->system->fds.lock);
+#ifdef OWC_WASM
+      {
+        struct Fd *fd;
+        unassert(fd = OwcAddVfsGuestFdLocked(m->system, fds[0],
+                                             O_RDONLY | oflags));
+        fds[0] = FdGuestFd(fd);
+        unassert(fd = OwcAddVfsGuestFdLocked(m->system, fds[1],
+                                             O_WRONLY | oflags));
+        fds[1] = FdGuestFd(fd);
+      }
+#else
       unassert(AddFd(&m->system->fds, fds[0], O_RDONLY | oflags));
       unassert(AddFd(&m->system->fds, fds[1], O_WRONLY | oflags));
+#endif
       UNLOCK(&m->system->fds.lock);
       Write32(fds_linux[0], fds[0]);
       Write32(fds_linux[1], fds[1]);

@@ -93,7 +93,15 @@ static int SysTmpfile(struct Machine *m, i32 dirfildes, i64 pathaddr,
           unassert(!VfsFcntl(fildes, F_SETFD, FD_CLOEXEC));
         }
         LOCK(&m->system->fds.lock);
+#ifdef OWC_WASM
+        {
+          struct Fd *tmpfd;
+          unassert(tmpfd = OwcAddVfsGuestFdLocked(m->system, fildes, oflags));
+          fildes = FdGuestFd(tmpfd);
+        }
+#else
         unassert(AddFd(&m->system->fds, fildes, oflags));
+#endif
         UNLOCK(&m->system->fds.lock);
       } else {
         unassert(!VfsClose(tmpdir));
@@ -142,7 +150,14 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
       fildes = emfile();
     } else {
       LOCK(&m->system->fds.lock);
+#ifdef OWC_WASM
+      // the guest number may differ from the VFS fd if this process's
+      // numbering diverged (dup/dup2/pty); see OwcAddVfsGuestFdLocked.
+      unassert(fd = OwcAddVfsGuestFdLocked(m->system, fildes, sysflags));
+      fildes = FdGuestFd(fd);
+#else
       unassert(fd = AddFd(&m->system->fds, fildes, sysflags));
+#endif
       fd->path = JoinPath(GetDirFildesPath(m->system, dirfildes), path);
       UNLOCK(&m->system->fds.lock);
     }

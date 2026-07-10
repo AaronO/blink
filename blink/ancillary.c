@@ -34,6 +34,8 @@
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/owc.h"
+#include "blink/syscall.h"
+#include "blink/thread.h"
 #include "blink/util.h"
 #include "blink/vfs.h"
 
@@ -121,6 +123,22 @@ static int SendScmRights(struct Machine *m, struct msghdr *msg,
   }
   for (i = 0; i < elements; ++i) {
     fd[i] = Read32(payload + i * 4);
+#ifdef OWC_WASM
+    // The payload carries GUEST fd numbers, which are per-process and can
+    // differ from the underlying VFS fd (dup/dup2/pty renumbering, e.g.
+    // libwayland dups every fd it marshals). hostfs's SCM_RIGHTS
+    // translation consumes VFS fds, so resolve through the sender's fd
+    // table; a raw guest number here can silently alias ANOTHER process's
+    // open file (havoc's wl_shm pools landed on the wrong backing file).
+    {
+      struct Fd *gfd;
+      LOCK(&m->system->fds.lock);
+      gfd = GetFd(&m->system->fds, fd[i]);
+      UNLOCK(&m->system->fds.lock);
+      if (!gfd) return ebadf();
+      fd[i] = gfd->fildes;
+    }
+#endif
     SYS_LOGF("SendScmRights(fd=%d)", fd[i]);
   }
   return AppendCmsg(m, msg, SOL_SOCKET, SCM_RIGHTS, &fd, i * sizeof(int));
@@ -250,18 +268,32 @@ static i64 CopyCmsg(struct Machine *m, struct msghdr_linux *gm, int level,
   return hdrspace + ROUNDUP(len, 8);
 }
 
-static void TrackScmRightsFd(struct Machine *m, int fildes, int flags) {
-  int oflags;
+// registers a received VFS fd in the guest fd table and returns the guest
+// number the application will see (may differ from the VFS fd when this
+// process's numbering diverged; see OwcAddVfsGuestFdLocked).
+static int TrackScmRightsFd(struct Machine *m, int fildes, int flags) {
+  int oflags, guestfd = fildes;
+#ifdef OWC_WASM
+  struct Fd *fd;
+#endif
   SYS_LOGF("ReceiveScmRights(fd=%d)", fildes);
   unassert((oflags = VfsFcntl(fildes, F_GETFL, 0)) != -1);
-  InheritFd(AddFd(
-      &m->system->fds, fildes,
-      oflags | O_RDWR | (flags & MSG_CMSG_CLOEXEC_LINUX ? O_CLOEXEC : 0)));
+  oflags |= O_RDWR | (flags & MSG_CMSG_CLOEXEC_LINUX ? O_CLOEXEC : 0);
+#ifdef OWC_WASM
+  LOCK(&m->system->fds.lock);
+  fd = OwcAddVfsGuestFdLocked(m->system, fildes, oflags);
+  if (fd) guestfd = FdGuestFd(fd);
+  UNLOCK(&m->system->fds.lock);
+  InheritFd(fd);
+#else
+  InheritFd(AddFd(&m->system->fds, fildes, oflags));
+#endif
 #ifndef MSG_CMSG_CLOEXEC
   if (flags & MSG_CMSG_CLOEXEC_LINUX) {
     unassert(!VfsFcntl(fildes, F_SETFD, FD_CLOEXEC));
   }
 #endif
+  return guestfd;
 }
 
 #ifdef SCM_RIGHTS
@@ -285,10 +317,9 @@ static i64 ReceiveScmRights(struct Machine *m, struct msghdr_linux *gm,
       LOGF("truncated %zd scm_rights fds", received - relayable);
       Write32(gm->flags, Read32(gm->flags) | MSG_CTRUNC_LINUX);
     }
-    // serialize fds
+    // serialize fds (as the GUEST numbers assigned by the tracker)
     for (i = 0; i < relayable; ++i) {
-      Write32(fd[i], p[i]);
-      TrackScmRightsFd(m, p[i], flags);
+      Write32(fd[i], TrackScmRightsFd(m, p[i], flags));
     }
     // close excess fds
     for (i = relayable; i < received; ++i) {

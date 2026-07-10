@@ -82,7 +82,8 @@ int SysMemfdCreate(struct Machine *m, i64 nameaddr, i32 flags) {
     return emfile();
   }
   LOCK(&m->system->fds.lock);
-  unassert(fd = AddFd(&m->system->fds, fildes, sysflags));
+  unassert(fd = OwcAddVfsGuestFdLocked(m->system, fildes, sysflags));
+  fildes = FdGuestFd(fd);
   fd->path = strdup(path);
   UNLOCK(&m->system->fds.lock);
   // NOTE: the backing file is intentionally NOT unlinked, and is leaked
