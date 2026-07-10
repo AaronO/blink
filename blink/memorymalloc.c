@@ -832,6 +832,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   int method;
   i64 result;
   bool mutated;
+  u8 *mugspan;
   void *got, *want;
   long i, pagesize;
   int prot, sysprot;
@@ -979,6 +980,31 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     AddFileMapViaMap(s, virt, size, fd, offset);
   }
 
+  // Batched MUG backing: with 4096-byte host paging (always the case for
+  // OWC_WASM), back the whole mapping with ONE host allocation instead of
+  // one 4096-byte AllocateBig per page. This turns ~size/4096 host pread
+  // crossings plus as many arena range nodes per file mapping into a
+  // single populate pass over a single range (the arena's sorted range
+  // list made the per-page inserts O(n^2) per mapping, and the list is
+  // shared by every guest System). Per-page frees remain sound: FreePage
+  // munmaps exact 4096-byte subranges, and OwcMmapRemoveRanges splits
+  // ranges on interior removal, returning pages to the arena free list
+  // individually. Hosts with larger pages keep the per-page path below,
+  // whose per-page mugskew dance they require.
+  mugspan = 0;
+  if ((flags & PAGE_MUG) && FLAG_pagesize == 4096) {
+    int mugflags = (shared ? MAP_SHARED : MAP_PRIVATE) |
+                   (fd == -1 ? MAP_ANONYMOUS_ : 0);
+    mugspan = (u8 *)AllocateBig(size, sysprot, mugflags, fd,
+                                fd != -1 ? offset : 0);
+    if (!mugspan) {
+      ERRF("mmap(virt=%" PRIx64 ", size=%" PRIx64
+           ", flags=%#x, fd=%d, offset=%#" PRIx64 ") span crisis: %s",
+           virt, size, mugflags, fd, (u64)offset, DescribeHostErrno(errno));
+      PanicDueToMmap();
+    }
+  }
+
   // add pml4t entries ensuring intermediary tables exist
   for (result = virt, end = virt + size;;) {
     for (pt = s->cr3, level = 39; level >= 12; level -= 9) {
@@ -999,32 +1025,36 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
         u64 real;
         if (flags & PAGE_MAP) {
           if (flags & PAGE_MUG) {
-            u8 *mug;
-            off_t mugoff;
-            int mugflags;
-            long mugsize;
-            long mugskew;
-            mugsize = MIN(4096, end - virt);
-            if (fd != -1) {
-              mugskew = offset - ROUNDDOWN(offset, pagesize);
-              mugoff = ROUNDDOWN(offset, pagesize);
-              mugsize += mugskew;
+            if (mugspan) {
+              real = TrackHostPage(mugspan + (virt - result));
             } else {
-              mugoff = 0;
-              mugskew = 0;
+              u8 *mug;
+              off_t mugoff;
+              int mugflags;
+              long mugsize;
+              long mugskew;
+              mugsize = MIN(4096, end - virt);
+              if (fd != -1) {
+                mugskew = offset - ROUNDDOWN(offset, pagesize);
+                mugoff = ROUNDDOWN(offset, pagesize);
+                mugsize += mugskew;
+              } else {
+                mugoff = 0;
+                mugskew = 0;
+              }
+              mugflags = (shared ? MAP_SHARED : MAP_PRIVATE) |
+                         (fd == -1 ? MAP_ANONYMOUS_ : 0);
+              mug = AllocateBig(mugsize, sysprot, mugflags, fd, mugoff);
+              if (!mug) {
+                ERRF("mmap(virt=%" PRIx64
+                     ", size=%ld, flags=%#x, fd=%d, offset=%#" PRIx64
+                     ") crisis: %s",
+                     virt, mugsize, mugflags, fd, (u64)mugoff,
+                     DescribeHostErrno(errno));
+                PanicDueToMmap();
+              }
+              real = TrackHostPage(mug + mugskew);
             }
-            mugflags = (shared ? MAP_SHARED : MAP_PRIVATE) |
-                       (fd == -1 ? MAP_ANONYMOUS_ : 0);
-            mug = AllocateBig(mugsize, sysprot, mugflags, fd, mugoff);
-            if (!mug) {
-              ERRF("mmap(virt=%" PRIx64
-                   ", size=%ld, flags=%#x, fd=%d, offset=%#" PRIx64
-                   ") crisis: %s",
-                   virt, mugsize, mugflags, fd, (u64)mugoff,
-                   DescribeHostErrno(errno));
-              PanicDueToMmap();
-            }
-            real = TrackHostPage(mug + mugskew);
             offset += 4096;
           } else {
             real = (uintptr_t)ToHost(virt);
