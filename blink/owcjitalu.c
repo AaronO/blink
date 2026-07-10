@@ -36,6 +36,7 @@
 #include <string.h>
 
 #include "blink/alu.h"
+#include "blink/bitscan.h"
 #include "blink/bus.h"
 #include "blink/endian.h"
 #include "blink/flags.h"
@@ -676,6 +677,61 @@ static int ShiftSelector(unsigned bsu) {
   }
 }
 
+// kind-21 fallback: execute one bitscan exactly like machine.c's handlers.
+// sel 0/1 (bsf/bsr): ZF = !x; dst written only when x != 0 (a zero source
+// preserves the destination, r32 upper half included). sel 2/3 (rep forms):
+// r = x ? scan(x) : width; CF = !x; ZF = !r; dst always written. All other
+// flags (and the lazy parity byte) are untouched.
+void OwcJitBitscanLayout(struct Machine *m, u64 ctl, u64 flags_off,
+                         u64 reserved) {
+  unsigned dst = ctl >> 32 & 15;
+  unsigned src = ctl >> 36 & 15;
+  unsigned sel = ctl >> 40 & 3;
+  bool wide = ctl >> 43 & 1;
+  u64 x = wide ? Get64(m->weg[src]) : Get32(m->weg[src]);
+  u64 r;
+  (void)flags_off;
+  (void)reserved;
+  if (sel & 2) {
+    r = x ? (sel & 1 ? (u64)bsr(x) : (u64)bsf(x)) : (wide ? 64 : 32);
+    m->flags = SetFlag(m->flags, FLAGS_CF, !x);
+    m->flags = SetFlag(m->flags, FLAGS_ZF, !r);
+    Put64(m->weg[dst], wide ? r : (u32)r);
+  } else {
+    m->flags = SetFlag(m->flags, FLAGS_ZF, !x);
+    if (x) {
+      r = sel & 1 ? (u64)bsr(x) : (u64)bsf(x);
+      Put64(m->weg[dst], wide ? r : (u32)r);
+    }
+  }
+}
+
+// bsf/bsr/tzcnt (0F BC / 0F BD, reg-direct r32/r64 — the Osz gate in
+// OwcJitTryAppendAluReg already excluded the 16-bit forms). No flag-liveness
+// gate: the record writes ZF (and CF for the rep forms) inline, exactly the
+// bits the interpreter writes, so it is unconditionally exact. bun-class
+// allocators spin on bsf (measured 812M calls in a pathological trace), and
+// the ZF is typically consumed by the following jz — a dead-flag gate would
+// leave most of those unlowered.
+static int TryAppendBitscan(P, struct JitBlock *jb) {
+  unsigned sel;
+  u64 ctl;
+  int mop = Mopcode(rde);
+  if (mop != 0x1BC && mop != 0x1BD) return 0;
+  if (!IsModrmRegister(rde)) return 0;
+  sel = (unsigned)(mop & 1) | (Rep(rde) == 3 ? 2 : 0);
+  // The record recomputes exactly the flag bits it writes; prior stale
+  // bits (from flag-dead lowerings) keep their staleness.
+  jb->owc_flags_stale &= ~(u32)(sel & 2 ? CF | ZF : ZF);
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)RexrReg(rde) << 32 |
+        (u64)RexbRm(rde) << 36 | (u64)sel << 40 | (u64)!!Rexw(rde) << 43;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindBitscan, kOwcJitSigM3,
+                                (void *)OwcJitBitscanLayout, ctl,
+                                (u64)offsetof(struct Machine, flags), 0)
+             ? 1
+             : -1;
+}
+
 static int TryAppendShiftReg(P, struct JitBlock *jb) {
   int sel, clob;
   bool cl = false;
@@ -773,6 +829,7 @@ int OwcJitTryAppendAluReg(P) {
   if ((shifted = TryAppendMovImm(A, jb))) return shifted;
   if ((shifted = TryAppendImulReg(A, jb))) return shifted;
   if ((shifted = TryAppendCmovReg(A, jb))) return shifted;
+  if ((shifted = TryAppendBitscan(A, jb))) return shifted;
   switch (Mopcode(rde)) {
     case 0x001:  // add rm,r
     case 0x009:  // or  rm,r

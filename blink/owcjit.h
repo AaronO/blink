@@ -264,6 +264,28 @@ enum OwcJitKind {
   // keeping the record individually executable as a fallback of last
   // resort; conforming hosts never call it.
   kOwcJitKindSideExitJcc = 20,
+  // BSF/BSR/TZCNT (and blink's rep-bsr "lzcnt") — reg-direct r32/r64 forms
+  // (16-bit and memory forms never lower). Semantics mirror machine.c
+  // EXACTLY, including two blink-specific quirks hosts must reproduce:
+  //   sel 0 (bsf) / sel 1 (bsr): ZF = (src == 0); dst = bit index, written
+  //     ONLY when src is nonzero — a zero source preserves the destination
+  //     bits INCLUDING the r32 upper half (BitscanPreserveOnZero: the
+  //     conditional write skips WriteRegister entirely). CF/SF/OF/AF/PF
+  //     are left untouched (blink writes only ZF).
+  //   sel 2 (rep bsf = tzcnt): r = src ? bsf(src) : width; CF = (src==0),
+  //     ZF = (r==0); dst is ALWAYS written (zero-extended for r32).
+  //   sel 3 (rep bsr): blink computes r = src ? bsr(src) : width — NOT the
+  //     architectural lzcnt (width-1-bsr)! Mirror blink, not the manual.
+  //     Same CF/ZF/dst rules as sel 2.
+  // args[0] control word:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] dst register index (ModRM reg)
+  //   bits[39:36] src register index (ModRM rm)
+  //   bits[41:40] op selector (above)
+  //   bit[43]     wide (r64) — else r32
+  // args[1] = offsetof(struct Machine, flags); args[2] = 0. The carried fn
+  // (OwcJitBitscanLayout) executes the identical transition for old hosts.
+  kOwcJitKindBitscan = 21,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
@@ -345,6 +367,7 @@ void OwcJitCmpRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitTestRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitAluFlagsLayout(struct Machine *, u64, u64, u64);
 void OwcJitLeaRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitBitscanLayout(struct Machine *, u64, u64, u64);
 void OwcJitMaterializeFlags(struct Machine *, u64, u64, u64);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitIsTerminalJcc(u64);
