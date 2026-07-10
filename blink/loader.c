@@ -855,6 +855,10 @@ static bool CanEmulateImpl(struct Machine *m, char **prog, char ***argv,
   img = VfsMmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
   VfsClose(fd);
   if (img == MAP_FAILED) goto CantEmulate;
+  // default failure reason if the data check rejects the image; nested
+  // shebang-interpreter attempts overwrite this with something specific
+  // (e.g. ENOENT when the interpreter is missing)
+  errno = ENOEXEC;
   res = !!CanEmulateData(m, prog, argv, isfirst, (char *)img, st.st_size);
   unassert(!VfsMunmap(img, st.st_size));
   return res;
@@ -865,6 +869,9 @@ bool CanEmulateExecutable(struct Machine *m, char **prog, char ***argv) {
   bool res;
   err = errno;
   res = CanEmulateImpl(m, prog, argv, true);
-  errno = err;
+  // only restore the caller's errno on success: on failure, errno carries
+  // the reason (EACCES/ENOEXEC/ENOENT/...) so execve paths report the real
+  // error instead of whatever stale value the host had lying around
+  if (res) errno = err;
   return res;
 }
