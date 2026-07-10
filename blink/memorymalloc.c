@@ -65,7 +65,17 @@ static void ClearPage(void *p) {
 }
 
 static struct HostPage *NewHostPage(void) {
-  return (struct HostPage *)malloc(sizeof(struct HostPage));
+  struct HostPage *h = (struct HostPage *)malloc(sizeof(struct HostPage));
+  if (!h) {
+    // OWC_OOB_FIX (task #33): call sites wrap this in unassert(), which in
+    // NDEBUG builds compiles to __builtin_unreachable() — a malloc failure
+    // under memory pressure would be silent UB (a store through NULL, which
+    // on wasm32 is a *valid* low address: silent corruption of blink's own
+    // data segment). Fail loudly instead.
+    WriteErrorString("blink: out of memory allocating HostPage node\n");
+    Abort();
+  }
+  return h;
 }
 
 static void FreeHostPage(struct HostPage *hp) {
@@ -78,10 +88,26 @@ static u64 TrackHostPage(u8 *ptr) {
     return (uintptr_t)ptr;
   } else {
     if (g_hostpages.n == g_hostpages.c) {
-      g_hostpages.c += 1;
-      g_hostpages.c += g_hostpages.c >> 1;
-      g_hostpages.p =
-          realloc(g_hostpages.p, g_hostpages.c * sizeof(*g_hostpages.p));
+      // OWC_OOB_FIX (task #33): this realloc had NO failure check. On a
+      // 32-bit host under memory pressure (the corruption window sits at
+      // ~1.4GB of the 2GB wasm cap, and this array grows by one slot per
+      // page allocation, reaching tens of MB that must move to a fresh
+      // contiguous block on every 1.5x growth), a failed realloc would
+      // set g_hostpages.p = NULL; the store below then writes to wasm
+      // address entry*4 — low linear memory, blink's own image — and
+      // every subsequent FindHostPage() reads garbage "page pointers"
+      // from there, making guest pages alias the host heap. Fail loudly.
+      size_t c2 = g_hostpages.c;
+      u8 **p2;
+      c2 += 1;
+      c2 += c2 >> 1;
+      p2 = (u8 **)realloc(g_hostpages.p, c2 * sizeof(*g_hostpages.p));
+      if (!p2) {
+        WriteErrorString("blink: out of memory growing g_hostpages\n");
+        Abort();
+      }
+      g_hostpages.p = p2;
+      g_hostpages.c = c2;
     }
     entry = g_hostpages.n++;
     g_hostpages.p[entry] = ptr;
