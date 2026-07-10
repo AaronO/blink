@@ -27,6 +27,17 @@ enum OwcJitSig {
   kOwcJitSigM3 = 3,
 };
 
+// Optional record semantics carried in the formerly-reserved pad byte. Hosts
+// that only understand v0 calls ignore this byte and keep dispatching `fn`, so
+// every specialized record retains a correctness-preserving fallback.
+enum OwcJitKind {
+  kOwcJitKindCall = 0,
+  kOwcJitKindAdvanceIp = 1,
+  kOwcJitKindAddIp = 2,
+  kOwcJitKindSkewIp = 3,
+  kOwcJitKindEndOp = 4,
+};
+
 #ifdef OWC_JIT_MOCK
 intptr_t owc_jit_compile(const void *, int);
 int owc_jit_free(uintptr_t);
@@ -42,8 +53,11 @@ void OwcJitAdvanceIp(struct Machine *, u64);
 void OwcJitSkewIp(struct Machine *, u64, u64);
 void OwcJitCommitStashIfNeeded(struct Machine *);
 void OwcJitEndOp(struct Machine *);
+void OwcJitEndOpLayout(struct Machine *, u64, u64, u64);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitAppendRecord(struct JitBlock *, unsigned, void *, u64, u64, u64);
+bool OwcJitAppendRecordKind(struct JitBlock *, unsigned, unsigned, void *, u64,
+                            u64, u64);
 bool OwcJitAppendEndOpIfNeeded(struct JitBlock *);
 bool OwcJitAppendOp(struct JitBlock *, void (*)(struct Machine *, u64, i64, u64),
                     u64, i64, u64);

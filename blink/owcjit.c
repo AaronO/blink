@@ -35,6 +35,11 @@ struct OwcJitMachineState {
 
 static unsigned g_owc_jit_hot_threshold;
 
+// OJIT's direct IP-update kinds are a tiny Machine ABI. Keep the build from
+// silently producing descriptors a v0 host would lower at the wrong offsets.
+_Static_assert(offsetof(struct Machine, ip) == 0, "OJIT Machine.ip ABI");
+_Static_assert(offsetof(struct Machine, oplen) == 8, "OJIT Machine.oplen ABI");
+
 static inline u64 RoundupTwoPow(u64 x) {
   return x > 1 ? (u64)2 << bsr(x - 1) : x ? 1 : 0;
 }
@@ -153,11 +158,12 @@ static size_t RecordSize(unsigned sig) {
   return 6 + sig * 8;
 }
 
-bool OwcJitAppendRecord(struct JitBlock *jb, unsigned sig, void *fn, u64 a,
-                        u64 b, u64 c) {
+bool OwcJitAppendRecordKind(struct JitBlock *jb, unsigned kind, unsigned sig,
+                            void *fn, u64 a, u64 b, u64 c) {
   u32 fn32;
   size_t n, off;
   if (!jb || jb->owc_failed) return false;
+  if (kind > 255) return FailJitBlock(jb);
   if (!(n = RecordSize(sig))) return FailJitBlock(jb);
   if (jb->owc_records == 0xffff) return FailJitBlock(jb);
   fn32 = (u32)(uintptr_t)fn;
@@ -167,7 +173,7 @@ bool OwcJitAppendRecord(struct JitBlock *jb, unsigned sig, void *fn, u64 a,
   off = jb->index;
   if (!GrowJitBuf(jb, off + n)) return FailJitBlock(jb);
   jb->addr[off + 0] = sig;
-  jb->addr[off + 1] = 0;
+  jb->addr[off + 1] = kind;
   Write32(jb->addr + off + 2, fn32);
   if (sig > 0) Write64(jb->addr + off + 6, a);
   if (sig > 1) Write64(jb->addr + off + 14, b);
@@ -176,6 +182,11 @@ bool OwcJitAppendRecord(struct JitBlock *jb, unsigned sig, void *fn, u64 a,
   Write16(jb->addr + 6, ++jb->owc_records);
   STATISTIC(++owc_jit_records);
   return true;
+}
+
+bool OwcJitAppendRecord(struct JitBlock *jb, unsigned sig, void *fn, u64 a,
+                        u64 b, u64 c) {
+  return OwcJitAppendRecordKind(jb, kOwcJitKindCall, sig, fn, a, b, c);
 }
 
 bool OwcJitAppendOp(struct JitBlock *jb,
@@ -210,9 +221,20 @@ void OwcJitEndOp(struct Machine *m) {
   m->reserving = false;
 }
 
+void OwcJitEndOpLayout(struct Machine *m, u64 stashaddr_offset,
+                       u64 oplen_offset, u64 reserving_offset) {
+  (void)stashaddr_offset;
+  (void)oplen_offset;
+  (void)reserving_offset;
+  OwcJitEndOp(m);
+}
+
 bool OwcJitAppendEndOpIfNeeded(struct JitBlock *jb) {
   if (!jb || !jb->owc_needs_end_op) return true;
-  if (!OwcJitAppendRecord(jb, kOwcJitSigM, (void *)OwcJitEndOp, 0, 0, 0)) {
+  if (!OwcJitAppendRecordKind(
+          jb, kOwcJitKindEndOp, kOwcJitSigM3, (void *)OwcJitEndOpLayout,
+          offsetof(struct Machine, stashaddr), offsetof(struct Machine, oplen),
+          offsetof(struct Machine, reserving))) {
     return false;
   }
   jb->owc_needs_end_op = false;

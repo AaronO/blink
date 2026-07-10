@@ -762,8 +762,8 @@ void FlushSkew(P) {
   if (m->path.skew) {
     JIP_LOGF("adding %" PRId64 " to ip", m->path.skew);
 #ifdef OWC_JIT
-    OwcJitAppendRecord(m->path.jb, kOwcJitSigM1, (void *)OwcJitAdvanceIp,
-                       m->path.skew, 0, 0);
+    OwcJitAppendRecordKind(m->path.jb, kOwcJitKindAdvanceIp, kOwcJitSigM1,
+                           (void *)OwcJitAdvanceIp, m->path.skew, 0, 0);
 #else
     Jitter(A,
            "a1i"  // arg1 = skew
@@ -780,11 +780,12 @@ void AddPath_StartOp(P) {
   OwcJitMarkPathOp(m->path.jb, rde);
   if (MustUpdateIp(A)) {
     if (!m->path.skew) {
-      OwcJitAppendRecord(m->path.jb, kOwcJitSigM1, (void *)OwcJitAddIp,
-                         Oplength(rde), 0, 0);
+      OwcJitAppendRecordKind(m->path.jb, kOwcJitKindAddIp, kOwcJitSigM1,
+                             (void *)OwcJitAddIp, Oplength(rde), 0, 0);
     } else {
-      OwcJitAppendRecord(m->path.jb, kOwcJitSigM2, (void *)OwcJitSkewIp,
-                         Oplength(rde), m->path.skew + Oplength(rde), 0);
+      OwcJitAppendRecordKind(m->path.jb, kOwcJitKindSkewIp, kOwcJitSigM2,
+                             (void *)OwcJitSkewIp, Oplength(rde),
+                             m->path.skew + Oplength(rde), 0);
       m->path.skew = 0;
     }
   } else {
