@@ -39,6 +39,15 @@ _Noreturn void OwcSchedSleep(struct Machine *, const struct timespec *, int);
 _Noreturn void OwcSchedThreadExit(struct Machine *, int);
 _Noreturn void OwcSchedExitGroup(struct Machine *, int);
 
+// Computes how many milliseconds the whole wasm instance may safely park in
+// the host (owc.idle_wait) without delaying any guest task: 0 while any task
+// other than `self` is runnable, clamped to the earliest blocked-task
+// deadline, and capped when a task waits on host-probed readiness
+// (epoll/pipe-read/eventfd) that only re-probes on wakeup. `self` may be
+// NULL (scheduler idle loop) or the machine of the currently-running task
+// (in-syscall poll/select spin loops).
+int OwcSchedIdleParkMs(struct Machine *self, int want_ms);
+
 int OwcEpollFinishWait(struct Machine *, int, i64, i32);
 int OwcEventfdFinishRead(struct Machine *, int, i64, u64);
 #ifdef OWC_WASM

@@ -420,6 +420,11 @@ int OwcPoll(struct pollfd *fds, nfds_t nfds, int timeout) {
   return OwcReturn(OwcImportPoll(fds, nfds, timeout));
 }
 
+int OwcIdleWait(int max_ms) {
+  if (max_ms <= 0) return 0;
+  return OwcReturn(OwcImportIdleWait(max_ms));
+}
+
 int OwcTtyWinsize(int fd, struct winsize *ws) {
   u8 out[4];
   int rc;

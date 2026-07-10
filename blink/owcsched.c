@@ -27,6 +27,19 @@
 #include <sched.h>
 #endif
 
+#ifdef OWC_WASM
+#include "blink/owc.h"
+#endif
+
+// While every task is blocked we park the whole wasm instance in the host
+// (owc.idle_wait) instead of spinning on zero-timeout probes. Readiness that
+// only surfaces via re-probing (epoll/pipe-read/eventfd host fds) bounds the
+// park at kOwcIdleReadinessMs; pure timer waits park until their deadline;
+// an outer kOwcIdleMaxParkMs bounds everything (the host additionally wakes
+// early on stdin input and pending signals).
+#define kOwcIdleReadinessMs 10
+#define kOwcIdleMaxParkMs   250
+
 #define kOwcSchedYield     10001
 #define kOwcSchedBlock     10002
 #define kOwcSchedExit      10003
@@ -432,6 +445,54 @@ static bool OwcSchedHasOtherRunnable(struct OwcTask *self) {
   return false;
 }
 
+int OwcSchedIdleParkMs(struct Machine *self, int want_ms) {
+  i64 ms;
+  int cap;
+  struct OwcTask *t;
+  struct timespec now, left;
+  cap = want_ms;
+  if (cap <= 0) return 0;
+  if (!g_owc_sched.active) return cap;
+  OwcSchedWakeExpired();
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->machine == self) continue;
+    if (t->state == kOwcTaskRunnable || t->state == kOwcTaskRunning) {
+      return 0;
+    }
+    if (!OwcSchedIsBlocked(t)) continue;
+    if (t->state == kOwcTaskEpoll || t->state == kOwcTaskEventfdRead
+#ifdef OWC_WASM
+        || t->state == kOwcTaskRead
+#endif
+    ) {
+      if (cap > kOwcIdleReadinessMs) cap = kOwcIdleReadinessMs;
+    }
+    if (t->has_deadline) {
+      now = OwcSchedNow(t->clock);
+      if (CompareTime(now, t->deadline) >= 0) return 0;
+      left = SubtractTime(t->deadline, now);
+      ms = (i64)left.tv_sec * 1000 + left.tv_nsec / 1000000;
+      if (ms <= 0) return 0;
+      if (cap > ms) cap = (int)ms;
+    }
+  }
+  return cap;
+}
+
+// Parks the host thread for up to `ms` milliseconds. On wasm this blocks in
+// the owc.idle_wait import (which returns early on stdin input or a pending
+// signal); the native coop-test build simply sleeps.
+static void OwcSchedIdlePark(int ms) {
+#ifdef OWC_WASM
+  OwcIdleWait(ms);
+#else
+  struct timespec ts;
+  ts.tv_sec = ms / 1000;
+  ts.tv_nsec = (long)(ms % 1000) * 1000000;
+  nanosleep(&ts, 0);
+#endif
+}
+
 static struct OwcTask *OwcSchedPick(void) {
   struct OwcTask *start, *t;
   OwcSchedWakeExpired();
@@ -808,10 +869,15 @@ _Noreturn void OwcSchedStart(struct Machine *m) {
       OwcSchedFinish(g_owc_sched.exitcode);
     }
     if (!(t = OwcSchedPick())) {
+      int park;
       if (!g_owc_sched.live) {
         OwcSchedFinish(g_owc_sched.exitcode);
       }
-      OwcSchedHostYield();
+      if ((park = OwcSchedIdleParkMs(0, kOwcIdleMaxParkMs)) > 0) {
+        OwcSchedIdlePark(park);
+      } else {
+        OwcSchedHostYield();
+      }
       continue;
     }
     g_owc_sched.current = t;

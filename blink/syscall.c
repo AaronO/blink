@@ -8343,6 +8343,32 @@ static int SaveFdSet(struct Machine *m, int nfds, const fd_set *fds, i64 addr) {
   return CopyToUserWrite(m, addr, p, FD_SETSIZE_LINUX / 8);
 }
 
+#ifdef OWC_WASM
+int OwcIdleWait(int);  // blink/owc.h (host may return early; re-probe after)
+
+// Blink-on-wasm has no real nanosleep (owcrt's is a sched_yield no-op), so
+// the poll/select probe loops below would busy-spin at 100% CPU between
+// zero-timeout fd probes. When the cooperative scheduler confirms nothing
+// else can run before `wait` elapses, park the probe interval in the host
+// instead (the host wakes early on stdin input or a pending signal; socket/
+// pipe/timerfd readiness re-probes on wake, bounded by the scheduler's
+// readiness cap). If another task is runnable this is a no-op, preserving
+// the previous eager re-probe behavior.
+static void OwcPollNap(struct Machine *m, struct timespec wait,
+                       bool external_fds) {
+  int ms, park;
+  ms = (int)((i64)wait.tv_sec * 1000 + (wait.tv_nsec + 999999) / 1000000);
+  // The host only wakes a park early for stdin input and pending signals.
+  // If this poll set watches anything else (sockets, pipes, timerfds — any
+  // fd > 2), bound the park so host-side readiness is re-probed promptly.
+  if (external_fds && ms > 10) ms = 10;
+  if ((park = OwcSchedIdleParkMs(m, ms)) > 0) OwcIdleWait(park);
+}
+#define POLL_NAP(m, wait, ext) OwcPollNap((m), (wait), (ext))
+#else
+#define POLL_NAP(m, wait, ext) nanosleep(&(wait), 0)
+#endif
+
 static i32 Select(struct Machine *m,          //
                   i32 nfds,                   //
                   i64 readfds_addr,           //
@@ -8358,7 +8384,9 @@ static i32 Select(struct Machine *m,          //
   struct pollfd hfds[1];
   struct timespec now, wait, remain, deadline = {0};
   struct Fd *fd;
+  bool external_fds = false;
   int (*poll_impl)(struct pollfd *, nfds_t, int);
+  (void)external_fds;
   if (timeoutp) {
     deadline = AddTime(GetTime(), *timeoutp);
   }
@@ -8391,6 +8419,19 @@ static i32 Select(struct Machine *m,          //
   FD_ZERO(&readyreadfds);
   FD_ZERO(&readywritefds);
   FD_ZERO(&readyexceptfds);
+#ifdef OWC_WASM
+  {
+    int xfd;
+    external_fds = false;
+    for (xfd = 3; xfd < nfds; ++xfd) {
+      if (FD_ISSET(xfd, &readfds) || FD_ISSET(xfd, &writefds) ||
+          FD_ISSET(xfd, &exceptfds)) {
+        external_fds = true;
+        break;
+      }
+    }
+  }
+#endif
   if (sigmaskp_guest) {
     oldmask_guest = m->sigmask;
     m->sigmask = *sigmaskp_guest;
@@ -8470,7 +8511,7 @@ static i32 Select(struct Machine *m,          //
     } else {
       wait = FromMilliseconds(kPollingMs);
     }
-    nanosleep(&wait, 0);
+    POLL_NAP(m, wait, external_fds);
   }
   if (sigmaskp_guest) {
     m->sigmask = oldmask_guest;
@@ -8601,12 +8642,22 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
   struct pollfd hfds[1];
   struct pollfd_linux *gfds;
   struct timespec now, wait, remain;
+  bool external_fds = false;
   int (*poll_impl)(struct pollfd *, nfds_t, int);
+  (void)external_fds;
   if (!ckd_mul(&gfdssize, nfds, sizeof(struct pollfd_linux)) &&
       gfdssize <= 0x7ffff000) {
     if ((gfds = (struct pollfd_linux *)AddToFreeList(m, malloc(gfdssize)))) {
       rc = 0;
       CopyFromUserRead(m, gfds, fdsaddr, gfdssize);
+#ifdef OWC_WASM
+      for (i = 0; i < nfds; ++i) {
+        if (Read32(gfds[i].fd) > 2) {
+          external_fds = true;
+          break;
+        }
+      }
+#endif
       for (;;) {
         for (i = 0; i < nfds; ++i) {
         TryAgain:
@@ -8667,7 +8718,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
         if (CompareTime(remain, wait) < 0) {
           wait = remain;
         }
-        nanosleep(&wait, 0);
+        POLL_NAP(m, wait, external_fds);
       }
       if (rc != -1) {
         CopyToUserWrite(m, fdsaddr, gfds, nfds * sizeof(*gfds));

@@ -386,6 +386,13 @@ __attribute__((import_module("owc"), import_name("boot_info"))) int32_t
 OwcImportBootInfo(char *, int32_t);
 __attribute__((import_module("owc"), import_name("sched_yield"))) int32_t
 OwcImportSchedYield(void);
+// idle_wait(max_ms): host may block the calling thread for up to max_ms
+// milliseconds. The host is allowed to return early for ANY reason (stdin
+// input arrived, a signal became pending, spurious wakeup) — callers must
+// re-probe their wait condition afterwards. Replaces zero-timeout probe
+// spins when the cooperative scheduler has nothing runnable.
+__attribute__((import_module("owc"), import_name("idle_wait"))) int32_t
+OwcImportIdleWait(int32_t);
 __attribute__((import_module("owc"), import_name("jit_compile"))) int32_t
 OwcImportJitCompile(const void *, int32_t);
 __attribute__((import_module("owc"), import_name("jit_free"))) int32_t
@@ -461,6 +468,7 @@ int OwcDup2(int, int);
 int OwcPipe(int[2]);
 int OwcFcntl(int, int, int);
 int OwcPoll(struct pollfd *, nfds_t, int);
+int OwcIdleWait(int);
 int OwcTtyWinsize(int, struct winsize *);
 int OwcReadDirJson(const char *, char **);
 int OwcDirentNext(char *, size_t *, struct dirent *);
