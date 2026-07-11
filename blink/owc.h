@@ -474,6 +474,11 @@ OwcImportSpawnSync(const char *, int32_t, const char *, int32_t, const char *,
                    int32_t, const char *, int32_t, char *, int32_t);
 __attribute__((import_module("owc"), import_name("socket_open"))) int32_t
 OwcImportSocketOpen(int32_t, int32_t, int32_t);
+// socket_pair(domain, type, protocol, fds_out): create two pre-connected
+// AF_UNIX stream sockets (Linux socketpair(2)); writes two i32 host fds at
+// fds_out. tokio's signal driver builds its self-pipe with this.
+__attribute__((import_module("owc"), import_name("socket_pair"))) int32_t
+OwcImportSocketPair(int32_t, int32_t, int32_t, void *);
 __attribute__((import_module("owc"), import_name("socket_connect"))) int32_t
 OwcImportSocketConnect(int32_t, const void *, int32_t);
 __attribute__((import_module("owc"), import_name("socket_bind"))) int32_t
@@ -568,6 +573,7 @@ int OwcSpawnSync(const char *, char *const *, char *const *, const char *,
                  struct OwcSpawnResult *);
 void OwcSpawnResultFree(struct OwcSpawnResult *);
 int OwcSocketOpen(int, int, int);
+int OwcSocketPair(int, int, int, int[2]);
 int OwcSocketConnect(int, const void *, int);
 int OwcSocketBind(int, const void *, int);
 int OwcSocketListen(int, int);

@@ -3144,14 +3144,58 @@ cleananddie:
 
 int HostfsSocketpair(int domain, int type, int protocol,
                      struct VfsInfo *infos[2]) {
-  (void)domain;
-  (void)type;
-  (void)protocol;
-  if (infos) {
-    infos[0] = NULL;
-    infos[1] = NULL;
+  int i;
+  int fds[2];
+  struct HostfsInfo *hostinfo;
+  VFS_LOGF("HostfsSocketpair(%d, %d, %d, %p)", domain, type, protocol, infos);
+  if (infos == NULL) return efault();
+  infos[0] = infos[1] = NULL;
+  if (domain != AF_UNIX) {
+    // Linux only supports socketpair(2) for AF_UNIX.
+    errno = EOPNOTSUPP;
+    return -1;
   }
-  return enosys();
+  if (type != SOCK_STREAM || protocol != 0) {
+    // Datagram/seqpacket unix pairs are not supported by the host backend
+    // (same restriction as HostfsSocket for AF_UNIX).
+    errno = EPROTONOSUPPORT;
+    return -1;
+  }
+  if (OwcSocketPair(OwcLinuxSocketFamily(domain), OwcLinuxSocketType(type), 0,
+                    fds) == -1) {
+    return -1;
+  }
+  for (i = 0; i < 2; ++i) {
+    hostinfo = NULL;
+    if (HostfsCreateInfo(&hostinfo) == -1) goto cleananddie;
+    if (VfsCreateInfo(&infos[i]) == -1) {
+      unassert(!HostfsFreeInfo(hostinfo));
+      goto cleananddie;
+    }
+    hostinfo->filefd = fds[i];
+    hostinfo->mode = S_IFSOCK | 0600;
+    hostinfo->socketfamily = domain;
+    hostinfo->sockettype = type;
+    hostinfo->socketprotocol = protocol;
+    infos[i]->data = hostinfo;
+    infos[i]->dev = -1;
+    infos[i]->ino = fds[i] >= 0 ? fds[i] : 1;
+    infos[i]->mode = hostinfo->mode;
+    infos[i]->refcount = 1;
+    unassert(!VfsAcquireDevice(&g_anondevice, &infos[i]->device));
+    fds[i] = -1;  // now owned by infos[i]
+  }
+  return 0;
+cleananddie:
+  for (i = 0; i < 2; ++i) {
+    if (infos[i] != NULL) {
+      unassert(!VfsFreeInfo(infos[i]));
+      infos[i] = NULL;
+    } else if (fds[i] != -1) {
+      OwcSocketClose(fds[i]);
+    }
+  }
+  return -1;
 }
 
 #else

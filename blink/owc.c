@@ -1060,6 +1060,10 @@ int OwcSocketOpen(int domain, int type, int protocol) {
   return OwcReturn(OwcImportSocketOpen(domain, type, protocol));
 }
 
+int OwcSocketPair(int domain, int type, int protocol, int fds[2]) {
+  return OwcReturn(OwcImportSocketPair(domain, type, protocol, fds));
+}
+
 int OwcSocketConnect(int fd, const void *addr, int addrlen) {
   return OwcReturn(OwcImportSocketConnect(fd, addr, addrlen));
 }
