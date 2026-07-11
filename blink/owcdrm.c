@@ -18,14 +18,17 @@
 #include <string.h>
 #include <termios.h>
 
+#include "blink/assert.h"
 #include "blink/endian.h"
 #include "blink/errno.h"
 #include "blink/fds.h"
+#include "blink/hostfs.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/owc.h"
 #include "blink/owcshm.h"
 #include "blink/thread.h"
+#include "blink/syscall.h"
 #include "blink/vfs.h"
 
 #define OWC_DRM_REFRESH_CHUNK 65536
@@ -277,6 +280,25 @@ static int OwcDrmGetCaps(struct Machine *m, struct OwcDrmFd *drm, u64 request,
   return rc;
 }
 
+// drm_virtgpu_getparam.value is a guest pointer, not an inline result. The TS
+// host intentionally returns the u64 value in the scratch struct's second
+// word; copy that word through the saved guest pointer before restoring the
+// original ABI struct. Real Mesa relies on this for capset/context discovery.
+static int OwcDrmGetparam(struct Machine *m, struct OwcDrmFd *drm, u64 request,
+                          i64 addr, u32 size) {
+  u8 arg[16];
+  u64 valueva;
+  int rc;
+  if (size < sizeof(arg)) return einval();
+  if (CopyFromUserRead(m, arg, addr, sizeof(arg)) == -1) return -1;
+  valueva = Read64(arg + 8);
+  rc = OwcReturn(OwcImportDrmIoctl(drm->dev, (int64_t)request, arg,
+                                   sizeof(arg), 0, 0));
+  if (rc == -1) return -1;
+  if (!valueva) return efault();
+  return CopyToUserWrite(m, (i64)valueva, arg + 8, 8);
+}
+
 // DRM_IOCTL_VIRTGPU_EXECBUFFER: linearize the command buffer and the
 // bo-handle array into ONE aux buffer [cmd bytes][bo u32s], and rewrite the
 // struct's command/bo_handles fields to aux-relative offsets so the host
@@ -317,6 +339,52 @@ static int OwcDrmExecbuffer(struct Machine *m, struct OwcDrmFd *drm, u64 request
   free(aux);
   free(arg);
   return rc;
+}
+
+// DRM_IOCTL_PRIME_HANDLE_TO_FD is unusual among the forwarded ioctls: the
+// host writes a HOST fd-table number into drm_prime_handle.fd, while Linux
+// callers expect a descriptor installed in this process's guest fd table.
+// Wrap it as an anonymous hostfs/VFS descriptor so the existing dup/close and
+// SCM_RIGHTS machinery can translate it back to the typed host capability.
+static int OwcDrmPrimeHandleToFd(struct Machine *m, struct OwcDrmFd *drm,
+                                 u64 request, i64 addr, u32 size) {
+  struct VfsInfo *info = 0;
+  struct Fd *fd = 0;
+  u8 arg[12];
+  int hostfd, vfsfd = -1, guestfd = -1, oflags;
+  int rc;
+  if (size < sizeof(arg)) return einval();
+  if (CopyFromUserRead(m, arg, addr, sizeof(arg)) == -1) return -1;
+  rc = OwcReturn(OwcImportDrmIoctl(drm->dev, (int64_t)request, arg,
+                                   sizeof(arg), 0, 0));
+  if (rc == -1) return -1;
+  hostfd = (i32)Read32(arg + 8);
+  if (hostfd < 0) return ebadf();
+  if (HostfsWrapFd(hostfd, false, &info) == -1) {
+    OwcClose(hostfd);
+    return -1;
+  }
+  if ((vfsfd = VfsAddFd(info)) == -1) {
+    unassert(!VfsFreeInfo(info));
+    return -1;
+  }
+  oflags = O_RDWR | ((Read32(arg + 4) & O_CLOEXEC) ? O_CLOEXEC : 0);
+  LOCK(&m->system->fds.lock);
+  if ((fd = OwcAddVfsGuestFdLocked(m->system, vfsfd, oflags))) {
+    guestfd = FdGuestFd(fd);
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (!fd) {
+    VfsClose(vfsfd);
+    return enomem();
+  }
+  Write32(arg + 8, (u32)guestfd);
+  if (CopyToUserWrite(m, addr, arg, sizeof(arg)) == -1) {
+    // The descriptor is installed exactly like Linux would install it before
+    // copy_to_user; leave cleanup to the process fd table on this rare EFAULT.
+    return -1;
+  }
+  return 0;
 }
 
 // DRM_IOCTL_VIRTGPU_MAP reply handler: the host wrote the mmap offset into the
@@ -395,7 +463,11 @@ int OwcDrmIoctl(struct Machine *m, struct Fd *fd, u64 request, i64 addr) {
       OwcFlushSharedMappings(m);
     }
     if (nr == OWC_VIRTGPU_NR_GET_CAPS) return OwcDrmGetCaps(m, drm, request, addr, size);
+    if (nr == OWC_VIRTGPU_NR_GETPARAM)
+      return OwcDrmGetparam(m, drm, request, addr, size);
     if (nr == OWC_VIRTGPU_NR_EXECBUFFER) return OwcDrmExecbuffer(m, drm, request, addr, size);
+    if (nr == OWC_DRM_NR_PRIME_HANDLE_TO_FD)
+      return OwcDrmPrimeHandleToFd(m, drm, request, addr, size);
   }
   return OwcDrmGeneric(m, drm, request, addr, size, nr);
 }
