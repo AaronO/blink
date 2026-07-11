@@ -408,6 +408,49 @@ enum OwcJitKind {
   // The carried fn (OwcJitGrp3Layout) executes the identical transition
   // through the interpreter's own kAlu entries for old hosts.
   kOwcJitKindGrp3 = 27,
+  // REP MOVS/STOS bulk lowering ("structural escape removal"): rep movsb/w/
+  // d/q (0x0A4 fixed-byte, 0x0A5 variable-width) and rep stosb/w/d/q (0x0AA
+  // fixed-byte, 0x0AB variable-width), long-mode Eamode, no segment
+  // override. Unlike kinds 22-25 this is NOT a single fixed-width access:
+  // args = (rde, disp, uimm0) exactly like a plain generic call (disp/uimm0
+  // are unused by these opcodes but are passed through verbatim so the
+  // record is a byte-identical fallback), and fn is the ORIGINAL opcode
+  // helper (OpMovsb/OpMovs/OpStosb/OpStos) — any host that does not lower
+  // the kind executes exact semantics as a generic call, count and all. The
+  // host re-derives width (1 << RegLog2(rde)) and direction (movs vs stos,
+  // Mopcode(rde) parity) from rde itself rather than carrying extra args.
+  // At execution time (not record time) the host must additionally check:
+  //   - RCX != 0 (else no-op; this is a normal empty-repeat, not a guard
+  //     failure — the fast arm still owns RCX=0/register-unchanged)
+  //   - DF (m->flags) clear — a set direction flag (backward copy) ALWAYS
+  //     takes the helper for v1; only forward copies are lowered
+  //   - the full destination span [rdi, rdi + rcx*width), and for MOVS the
+  //     full source span [rsi, ...), lie in the direct-map WINDOW (v4
+  //     layout only — a host without dmCeil never lowers this kind) with
+  //     every touched page's bitmap byte carrying DM_W (stores) / DM_R
+  //     (MOVS source) set — checked page-by-page, ALL of them, BEFORE any
+  //     byte is mutated (all-or-nothing: a guard failure mid-span must look
+  //     identical to a guard failure that never started, so the helper can
+  //     redo the whole op from RCX's original value)
+  //   - MOVS overlap: forward-elementwise rep movsb REPLICATES when
+  //     dst > src and the ranges overlap (x86 architectural behavior used
+  //     by real code for run-length fills), which differs from
+  //     wasm memory.copy's memmove-correct (non-replicating) semantics.
+  //     The host only takes the bulk path when dst <= src OR the ranges do
+  //     not overlap at all; the dst > src overlapping case always takes the
+  //     helper, which reproduces the interpreter's byte-at-a-time order
+  //     exactly (RepMovsbEnhanced/StringOp).
+  // The TLB-only (non-direct-map) host form is NOT implemented for v1: a
+  // per-page TLB probe loop is architecturally possible but was not measured
+  // to be worth the wasm body size for the non-direct-map artifact, which
+  // most guests no longer run (docs/audits/blink-direct-mapped-memory-
+  // plan-2026-07-11.md is the default path). TLB-only hosts execute this
+  // kind as a plain generic call, byte-identical to a host that never
+  // lowers it. RCX/RSI/RDI/flags: the fast arm advances RSI (MOVS only)
+  // and RDI by exactly rcx*width (respecting DF, always +1 here since DF
+  // is guard-required clear) and sets RCX = 0; EFLAGS are untouched (movs/
+  // stos never write flags).
+  kOwcJitKindRepString = 28,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):

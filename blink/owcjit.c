@@ -510,6 +510,40 @@ static bool OwcJitAppendStackOp(struct JitBlock *jb, unsigned kind, void *fn,
                                 uimm0);
 }
 
+// REP MOVS/STOS bulk lowering gate (kind 28, see owcjit.h). Only the
+// REP-prefixed long-mode forms with no segment override qualify; the
+// producer does not distinguish REPZ/REPNZ (Rep(rde) 2 vs 3) since MOVS/STOS
+// ignore the ZF termination modifier entirely (that's CMPS/SCAS-only). The
+// host additionally requires a direct-map (v4) layout and DF clear at
+// EXECUTION time — neither is knowable here at record time, so this gate is
+// deliberately narrow (opcode/prefix shape only) and every dynamic
+// disqualifier is the host's problem, with the exact carried helper as the
+// universal fallback.
+static bool OwcJitCanInlineRepString(u64 rde) {
+  int mop = Mopcode(rde);
+  if (g_owc_host_rejects_mem) return false;
+  if (!Rep(rde)) return false;
+  if (mop != 0x0A4 && mop != 0x0A5 && mop != 0x0AA && mop != 0x0AB) {
+    return false;
+  }
+  return Eamode(rde) == XED_MODE_LONG && !Sego(rde);
+}
+
+static bool OwcJitAppendRepString(struct JitBlock *jb, void *fn, u64 rde,
+                                  i64 disp, u64 uimm0) {
+  // MOVS/STOS bookkeeping (SetWriteAddr, and SetReadAddr for MOVS) mirrors
+  // kind 22's guarded store, so reuse the same v3+ (writeaddr/writesize)
+  // layout expansion; readaddr/readsize already live in the base 12-word
+  // form. dmBase/dmFlags/dmCeil (v4) are block-scoped (OwcJitBlockSetDm),
+  // not per-record, and are simply absent on a non-direct-map path — the
+  // host falls back to a generic call for this kind on such paths (see
+  // owcjit.h: no TLB-only lowering for v1).
+  if (!OwcJitAppendLayoutMem(jb)) return false;
+  jb->owc_mem_kinds = true;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindRepString, kOwcJitSigM3, fn,
+                                rde, (u64)disp, uimm0);
+}
+
 bool OwcJitAppendOp(struct JitBlock *jb,
                     void (*fn)(struct Machine *, u64, i64, u64), u64 rde,
                     i64 disp, u64 uimm0) {
@@ -540,6 +574,9 @@ bool OwcJitAppendOp(struct JitBlock *jb,
   if (OwcJitCanInlinePop(rde)) {
     return OwcJitAppendStackOp(jb, kOwcJitKindPop, (void *)fn, rde, disp,
                                uimm0);
+  }
+  if (OwcJitCanInlineRepString(rde)) {
+    return OwcJitAppendRepString(jb, (void *)fn, rde, disp, uimm0);
   }
   return OwcJitAppendRecord(jb, kOwcJitSigM3, (void *)fn, rde, disp, uimm0);
 }
