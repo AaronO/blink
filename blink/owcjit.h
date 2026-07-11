@@ -12,9 +12,19 @@
 // -EINVAL; FinishJit then re-marks the head `region = rejected` and the next
 // entry rebuilds a plain v1 tier-1 block (never blacklist a region failure).
 #define OWC_JIT_VERSION_REGION 2
+// Memory-ops descriptor (guarded-TLB stores): the layout record grows to 17
+// words (appends writeaddr/writesize offsets after the v2 words) and admits
+// everything v2 admits plus kind-22 store records. A pre-v3 host returns
+// -EINVAL; FinishJit then latches g_owc_host_rejects_mem process-wide and
+// deletes the hook WITHOUT blacklisting, so heat rebuilds the identical path
+// minus store-class records (kept as generic calls) as plain v1/v2.
+#define OWC_JIT_VERSION_MEM 3
 #define OWC_JIT_LAYOUT_WORDS   12
 // v2 layout appends flags/attention/region-budget offsets (words 12..14).
 #define OWC_JIT_REGION_LAYOUT_WORDS 15
+// v3 layout appends writeaddr/writesize offsets (words 15..16) after the v2
+// words (12..14 are always populated in the 17-word form, region or not).
+#define OWC_JIT_MEM_LAYOUT_WORDS 17
 #define OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER (1ull << 63)
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
@@ -286,6 +296,104 @@ enum OwcJitKind {
   // args[1] = offsetof(struct Machine, flags); args[2] = 0. The carried fn
   // (OwcJitBitscanLayout) executes the identical transition for old hosts.
   kOwcJitKindBitscan = 21,
+  // Guarded TLB store: mov [mem],r32/r64 (0x089) and mov [mem],imm (0xC7,
+  // reg-field 0), memory forms only, long-mode Eamode, no Sego/Osz/Lock, not
+  // RIP-relative. Same record shape as the sig-4 guarded load: args carry
+  // the raw (rde, disp, uimm0) and fn is the ORIGINAL opcode helper
+  // (OpMovEvqpGvqp / OpMovImm), so any host that does not lower the kind
+  // executes exact semantics as a generic call. The host fast path requires
+  // the TLB entry to have V|U|RW|HOST|XD ALL SET — an XD-CLEAR (executable)
+  // page always takes the helper, which owns the AddPageToSmcQueue /
+  // attention protocol (memory.c:283); RW-fail raises the identical
+  // SEGV_ACCERR through the helper; a page-straddling store fails the
+  // same-page term and takes the helper's stash + CommitStash-at-EndOp
+  // path. The fast arm reproduces the C path's writeaddr/writesize (v3
+  // layout words 15/16) and reserving bookkeeping before the value store
+  // (plain unaligned little-endian, 4 or 8 bytes; byte forms 0x088/0xC6
+  // never lower). Value: 0x089 stores weg[RexrReg] (low 32 for r32); 0xC7
+  // stores uimm0 verbatim (the decoder already sign-extended the r64 form).
+  // Requires the v3 (17-word) layout, hence the version bump + latch.
+  kOwcJitKindMovStore = 22,
+  // Guarded extending load: movzx/movsx/movslq (0x1B6/0x1B7/0x1BE/0x1BF/
+  // 0x063) memory forms, same gates and guard as the sig-4 MOV load, final
+  // load op is a byte/word/dword read extended per the opcode (+ the
+  // WriteRegister width rule: r32 destinations zero-extend). args =
+  // (rde, disp, uimm0), fn = the original helper, so old hosts execute the
+  // record as an exact generic call. Read-side bookkeeping only — the
+  // 12-word layout suffices and descriptors stay v1/v2 (the layout-bearing
+  // shape is still latched on compile failure like kind 22, so hosts that
+  // reject the descriptor never blacklist store/load-extended paths).
+  kOwcJitKindMovExtLoad = 23,
+  // push r64 (0x050-0x057) / pop r64 (0x058-0x05F), long mode, no Osz.
+  // args = (rde, disp, uimm0) with fn = OpPushZvq/OpPopZvq, so old hosts
+  // execute the record as an exact generic call; the register is decoded
+  // from RexbSrm on the host. Lowering (mirrors stack.c PushN/PopN, which
+  // use AccessRam WITHOUT SetWriteAddr/SetReadAddr or reserving — so the
+  // fast arms carry NO bookkeeping): push computes a = rsp-8, performs a
+  // kind-22-style guarded store of the ORIGINAL register value (push %rsp
+  // stores the pre-decrement value) and only commits rsp = a after the
+  // fast-path store retires — a faulted push takes the helper, which redoes
+  // everything including the rsp update, exactly like the interpreter. pop
+  // mirrors with a guarded load then rsp += 8; pop %rsp never lowers (its
+  // destination write would clobber the incremented rsp). The store guard
+  // requires RW|XD like kind 22 — strictly conservative: blink's own push
+  // path checks only PAGE_U and performs no SMC enqueue, so every fast-arm
+  // refusal lands in a helper with identical semantics. Same latch
+  // discipline as kinds 22/23; 12-word layout suffices.
+  kOwcJitKindPush = 24,
+  kOwcJitKindPop = 25,
+  // Tier-1 EAGER-FLAGS register/immediate cmp/test (r32/r64). Recorded on
+  // STRAIGHT-LINE paths only (region paths keep the lazy kinds 16/17 for
+  // cmp/test and leave grp3 test to kind 27): profiling showed busybox
+  // executes ~10M cmp/test generic helper calls OUTSIDE regions — the
+  // all-cc terminal absorption (kind-6 cc form) means the following Jcc is
+  // usually absorbed, leaving the cmp itself as a standalone hot record.
+  // The host computes FULL architectural EFLAGS inline in wasm — CF/ZF/SF/
+  // OF/AF and blink's lazy parity byte (the result's low byte stored in
+  // FLAGS_LP bits 24-31), byte-for-byte what kAlu[ALU_SUB]/kAlu[ALU_AND]
+  // write — so no flag-liveness gate is needed (the record writes exactly
+  // the interpreter's flag state; OWC_JIT_VERIFY's full-flags comparison is
+  // the oracle). Covered forms (long mode, reg-direct, no Osz/Lock):
+  //   cmp: 0x039, 0x03B, 0x03D (rax,imm), 0x081/0x083 reg-field 7
+  //   test: 0x085, 0x0A9 (rax,imm), grp3 0x0F7 reg-field 0/1 (rm,imm)
+  // Control word shaped exactly like kinds 16/17 with the kAlu selector in
+  // bits[42:40] (ALU_SUB = cmp, ALU_AND = test) instead of zero:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] x-operand register index
+  //   bits[39:36] y-operand register index, or 0xF for the immediate form
+  //   bits[42:40] kAlu selector: 4 (ALU_AND, test) or 5 (ALU_SUB, cmp)
+  //   bit[43]     wide (r64) — else r32 (16-bit and byte forms never lower)
+  //   bit[44]     immediate form (then args[1] carries the operand)
+  // args[1] = raw uimm0 (0 for the register form);
+  // args[2] = offsetof(struct Machine, flags).
+  // The carried fn (OwcJitCmpRegLayout/OwcJitTestRegLayout — shared with
+  // kinds 16/17, which ignore args[2]) computes the identical full flags
+  // through the interpreter's own kAlu entries, so old hosts stay exact.
+  kOwcJitKindCmpTestEager = 26,
+  // grp3 (0xF6/0xF7) register-direct lowering for the sub-ops profiling
+  // paid for: byte test-imm (0xF6 reg 0/1 — compute_mix executes 1.2M of
+  // these, 60% of its generic calls), and r32/r64 NOT/NEG (0xF7 reg 2/3).
+  // The r32/r64 test-imm form (0xF7 reg 0/1) lowers as kind 26; DIV/IDIV
+  // and the widening MUL/IMUL forms stay generic (profiled cold: 82 div
+  // calls in compute_mix, ~22K mul in busybox — not worth the #DE fast-path
+  // plumbing). Recorded on tier-1 AND region paths (mix's byte tests live
+  // inside its hot loop regions). Semantics mirror the interpreter exactly:
+  //   test: full AluFlags via kAlu[ALU_AND] (flags only, no register write)
+  //   not:  dst = ~dst, NO flag writes (kAlu[ALU_NOT] writes none)
+  //   neg:  dst = -dst, full AluFlags via kAlu[ALU_NEG]
+  //         (CF=AF=(x!=0), OF=(x==sign bit), ZF/SF/LP from the result)
+  // Control word:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[39:32] operand locator: byte form → kByteReg[RexRexb(rde)], the
+  //               byte offset within Machine.weg (handles high-byte AH..BH
+  //               and REX forms uniformly); r32/r64 form → RexbRm nibble
+  //   bits[43:40] sub-op: 0 test, 2 not, 3 neg (grp3 ModrmReg encoding)
+  //   bits[45:44] width log2 - 0: 0 byte (test only), 2 r32, 3 r64
+  //   bit[46]     immediate form (test; then args[1] carries the operand)
+  // args[1] = raw uimm0 (test) or 0; args[2] = offsetof(Machine, flags).
+  // The carried fn (OwcJitGrp3Layout) executes the identical transition
+  // through the interpreter's own kAlu entries for old hosts.
+  kOwcJitKindGrp3 = 27,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
@@ -312,6 +420,9 @@ enum OwcJitLayoutWord {
   kOwcJitLayoutFlags,
   kOwcJitLayoutAttention,
   kOwcJitLayoutRegionBudget,
+  // v3 (memory-ops) extension words — only present in the 17-word form.
+  kOwcJitLayoutWriteAddr,
+  kOwcJitLayoutWriteSize,
 };
 
 #ifdef OWC_JIT_MOCK
@@ -366,6 +477,7 @@ int OwcJitTryAppendLazyFlags(struct Machine *, u64 rde, i64 disp, u64 uimm0);
 void OwcJitCmpRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitTestRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitAluFlagsLayout(struct Machine *, u64, u64, u64);
+void OwcJitGrp3Layout(struct Machine *, u64, u64, u64);
 void OwcJitLeaRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitBitscanLayout(struct Machine *, u64, u64, u64);
 void OwcJitMaterializeFlags(struct Machine *, u64, u64, u64);

@@ -113,6 +113,46 @@ void OwcJitAluFlagsLayout(struct Machine *m, u64 ctl, u64 imm, u64 matfn) {
   Put64(m->weg[dst], wide ? z : (u32)z);
 }
 
+// M3 fallback for kOwcJitKindGrp3 records (see owcjit.h for the control
+// word). Executes the identical reg-direct grp3 transition through the
+// interpreter's own kAlu entries:
+//   test (sub 0/1): flags only — byte form reads m->beg[loc] (kByteReg
+//     offset, covering AH..BH and REX forms); v forms read weg[loc].
+//   not (sub 2): dst = ~dst, NO flag writes (kAlu[ALU_NOT] writes none).
+//   neg (sub 3): dst = -dst with full AluFlags via kAlu[ALU_NEG].
+// r32 writebacks zero the destination's high half exactly like AluEvqp's
+// reg-direct arm (Store32 + Put32(p+4, 0)).
+void OwcJitGrp3Layout(struct Machine *m, u64 ctl, u64 imm, u64 flags_off) {
+  unsigned loc = ctl >> 32 & 255;
+  unsigned sub = ctl >> 40 & 15;
+  unsigned wlog = ctl >> 44 & 3;
+  u64 x, z;
+  (void)flags_off;
+  if (wlog == 0) {
+    // byte test-imm (the only lowered byte form)
+    kAlu[ALU_AND][ALU_INT8](m, m->beg[loc & 127], imm);
+    return;
+  }
+  x = wlog == 3 ? Get64(m->weg[loc & 15]) : Get32(m->weg[loc & 15]);
+  switch (sub) {
+    case 0:
+    case 1:  // test rm,imm
+      kAlu[ALU_AND][wlog == 3 ? ALU_INT64 : ALU_INT32](m, x, imm);
+      break;
+    case 2:  // not: no flags
+      z = ~x;
+      Put64(m->weg[loc & 15], wlog == 3 ? z : (u32)z);
+      break;
+    case 3:  // neg: full flags through the interpreter's own entry
+      z = (u64)kAlu[ALU_NEG][wlog == 3 ? ALU_INT64 : ALU_INT32](m, x, 0);
+      Put64(m->weg[loc & 15], wlog == 3 ? z : (u32)z);
+      break;
+    default:
+      // Malformed control word from a corrupt descriptor: do nothing.
+      break;
+  }
+}
+
 static bool LazyFlagsDisabled(void) {
   static int off = -1;
   if (off < 0) {

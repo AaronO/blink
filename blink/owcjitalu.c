@@ -18,15 +18,17 @@
 // correctness is guaranteed by the liveness crawl: a stale bit by
 // construction has no reader before its next clobber).
 //
-// cmp/test opcodes are deliberately excluded and always fall through to
-// GetOp(Mopcode(rde)) (OpAluCmp/OpAluTest/OpAlui/OpTest in machine.c and
-// alui.c): those handlers already contain FuseBranchCmp/FuseBranchTest,
-// which fold a cmp/test immediately followed by a conditional jump into
-// a single compare-and-branch that never materializes flags at all —
-// strictly cheaper than any flags-computing variant here, and a much
-// more common pattern (every loop condition) than a bare cmp/test whose
-// flags are read some other way. Recording a flags-computing handler
-// for these ops would silently defeat that fusion.
+// cmp/test opcodes are excluded from the dead-flag variants (their whole
+// point IS the flags). Historical note: this exclusion originally also
+// protected FuseBranchCmp/FuseBranchTest inside OpAluCmp/OpAluTest/OpAlui,
+// but that fusion is compiled OUT under OWC_JIT (fusion.c is `#if
+// defined(HAVE_JIT) && !defined(OWC_JIT)` — both helpers return false
+// here), and the all-cc terminal-Jcc absorption (kind-6 cc form) means
+// the branch after a cmp is usually absorbed anyway, leaving the cmp as a
+// standalone hot generic record. TryAppendCmpTest below therefore lowers
+// register/immediate r32/r64 cmp/test on STRAIGHT-LINE tier-1 paths as
+// kind-26 records whose host lowering computes FULL architectural EFLAGS
+// inline (region paths keep the lazy kinds 16/17 — see owcjitflags.c).
 #include "blink/builtin.h"
 
 #if defined(HAVE_JIT) && defined(OWC_JIT)
@@ -732,6 +734,128 @@ static int TryAppendBitscan(P, struct JitBlock *jb) {
              : -1;
 }
 
+// grp3 lowering (kind 27): the sub-ops dynamic profiling paid for —
+// byte test-imm (0xF6 reg 0/1: 1.2M calls / 60% of compute_mix's generic
+// records, living INSIDE its hot loop regions, so this records on tier-1
+// AND region paths) and r32/r64 not/neg (0xF7 reg 2/3, ~310K in busybox).
+// The v test-imm form (0xF7 reg 0/1) lowers as kind 26; div/idiv (82
+// dynamic calls in compute_mix) and the widening mul/imul forms (~22K)
+// stay generic — not worth the #DE fast-path plumbing at that heat.
+static int TryAppendGrp3(P, struct JitBlock *jb) {
+  int mop = Mopcode(rde);
+  unsigned sub, loc, wlog;
+  bool hasimm;
+  u64 ctl, imm;
+  if (mop != 0x0F6 && mop != 0x0F7) return 0;
+  if (!IsModrmRegister(rde)) return 0;
+  sub = ModrmReg(rde);
+  if (mop == 0x0F6) {
+    if (sub > 1) return 0;  // byte not/neg/mul/div: profiled cold
+    loc = kByteReg[RexRexb(rde)];
+    wlog = 0;
+    hasimm = true;
+  } else {
+    if (sub <= 1 || sub > 3) return 0;  // test → kind 26; mul/div generic
+    loc = RexbRm(rde);
+    wlog = Rexw(rde) ? 3 : 2;
+    hasimm = false;
+  }
+  // test/neg recompute every status flag exactly; not writes none (its
+  // stale mask is untouched, like any no-flags op).
+  if (sub != 2) jb->owc_flags_stale &= ~(u32)STATUS_FLAGS;
+  imm = hasimm ? uimm0 : 0;
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)loc << 32 |
+        (u64)sub << 40 | (u64)wlog << 44 | (u64)hasimm << 46;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindGrp3, kOwcJitSigM3,
+                                (void *)OwcJitGrp3Layout, ctl, imm,
+                                (u64)offsetof(struct Machine, flags))
+             ? 1
+             : -1;
+}
+
+// Tier-1 eager-flags cmp/test (kind 26): register/immediate r32/r64 forms
+// on STRAIGHT-LINE paths only. Region paths return 0 here — the lazy kinds
+// 16/17 (owcjitflags.c) own cmp/test inside regions, where the loop back
+// edge compiles to a direct operand compare instead of any flag bits. The
+// host lowering writes the FULL architectural flag state (CF/ZF/SF/OF/AF +
+// the lazy parity byte) exactly like kAlu[ALU_SUB]/kAlu[ALU_AND], so no
+// flag-liveness gate is needed and OWC_JIT_VERIFY stays exact. The carried
+// fallbacks are the kind-16/17 layout helpers (they ignore args[2], which
+// here carries offsetof(Machine, flags) for the host).
+static int TryAppendCmpTest(P, struct JitBlock *jb) {
+  bool hasimm;
+  int t;
+  unsigned dst, src;
+  u64 ctl, imm;
+  void *fn;
+  if (m->path.region) return 0;
+  switch (Mopcode(rde)) {
+    case 0x039:  // cmp rm,r
+      if (!IsModrmRegister(rde)) return 0;
+      t = ALU_SUB;
+      dst = RexbRm(rde);
+      src = RexrReg(rde);
+      hasimm = false;
+      break;
+    case 0x03B:  // cmp r,rm
+      if (!IsModrmRegister(rde)) return 0;
+      t = ALU_SUB;
+      dst = RexrReg(rde);
+      src = RexbRm(rde);
+      hasimm = false;
+      break;
+    case 0x03D:  // cmp rax,imm
+      t = ALU_SUB;
+      dst = 0;
+      src = 15;
+      hasimm = true;
+      break;
+    case 0x085:  // test rm,r
+      if (!IsModrmRegister(rde)) return 0;
+      t = ALU_AND;
+      dst = RexbRm(rde);
+      src = RexrReg(rde);
+      hasimm = false;
+      break;
+    case 0x0A9:  // test rax,imm
+      t = ALU_AND;
+      dst = 0;
+      src = 15;
+      hasimm = true;
+      break;
+    case 0x081:  // alu rm,imm group: only the cmp row lowers here
+    case 0x083:
+      if (!IsModrmRegister(rde) || ModrmReg(rde) != ALU_CMP) return 0;
+      t = ALU_SUB;
+      dst = RexbRm(rde);
+      src = 15;
+      hasimm = true;
+      break;
+    case 0x0F7:  // grp3: test rm,imm (reg-fields 0/1); rest is kind 27
+      if (!IsModrmRegister(rde) || ModrmReg(rde) > 1) return 0;
+      t = ALU_AND;
+      dst = RexbRm(rde);
+      src = 15;
+      hasimm = true;
+      break;
+    default:
+      return 0;
+  }
+  // The record recomputes every status flag exactly, mirroring the generic
+  // handler's effect on the stale mask.
+  jb->owc_flags_stale &= ~(u32)STATUS_FLAGS;
+  imm = hasimm ? uimm0 : 0;
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)dst << 32 |
+        (u64)src << 36 | (u64)t << 40 | (u64)!!Rexw(rde) << 43 |
+        (u64)hasimm << 44;
+  fn = t == ALU_SUB ? (void *)OwcJitCmpRegLayout : (void *)OwcJitTestRegLayout;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindCmpTestEager, kOwcJitSigM3, fn,
+                                ctl, imm,
+                                (u64)offsetof(struct Machine, flags))
+             ? 1
+             : -1;
+}
+
 static int TryAppendShiftReg(P, struct JitBlock *jb) {
   int sel, clob;
   bool cl = false;
@@ -830,6 +954,8 @@ int OwcJitTryAppendAluReg(P) {
   if ((shifted = TryAppendImulReg(A, jb))) return shifted;
   if ((shifted = TryAppendCmovReg(A, jb))) return shifted;
   if ((shifted = TryAppendBitscan(A, jb))) return shifted;
+  if ((shifted = TryAppendCmpTest(A, jb))) return shifted;
+  if ((shifted = TryAppendGrp3(A, jb))) return shifted;
   switch (Mopcode(rde)) {
     case 0x001:  // add rm,r
     case 0x009:  // or  rm,r
