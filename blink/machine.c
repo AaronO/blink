@@ -911,6 +911,16 @@ void Terminate(P, void uop(struct Machine *, u64)) {
 }
 
 static void OpJmp(P) {
+#ifdef OWC_JIT
+  if (IsMakingPath(m)) {
+    // GeneralDispatch only lets a direct jmp into a path when
+    // OwcJitCanAbsorbTerminalJmp held: append the pure-IP terminal record
+    // and skip Terminate (the legacy Jitter path machinery is unused).
+    OwcJitAppendTerminalJmp(m, rde, disp);
+    m->ip += disp;
+    return;
+  }
+#endif
   m->ip += disp;
   Terminate(A, FastJmp);
 }
@@ -2324,7 +2334,7 @@ static void GeneralDispatch(P) {
   int opclass;
   uintptr_t jitpc = 0;
 #ifdef OWC_JIT
-  bool absorb_terminal_jcc;
+  bool absorb_terminal;
 #endif
   bool op_overlaps_page_boundary;
   bool path_would_overlap_page_boundary;
@@ -2342,13 +2352,14 @@ static void GeneralDispatch(P) {
   path_would_overlap_page_boundary =
       IsMakingPath(m) && (m->ip & -4096) != (m->path.start & -4096);
 #ifdef OWC_JIT
-  absorb_terminal_jcc =
-      IsMakingPath(m) && OwcJitCanAbsorbTerminalJcc(m, rde, disp);
+  absorb_terminal =
+      IsMakingPath(m) && (OwcJitCanAbsorbTerminalJcc(m, rde, disp) ||
+                          OwcJitCanAbsorbTerminalJmp(m, rde, disp));
 #endif
   if (IsMakingPath(m) &&
       (opclass == kOpPrecious || opclass == kOpSerializing ||
 #ifdef OWC_JIT
-       (opclass == kOpBranching && !absorb_terminal_jcc) ||
+       (opclass == kOpBranching && !absorb_terminal) ||
 #endif
        op_overlaps_page_boundary || path_would_overlap_page_boundary)) {
     // complete path where last instruction in path is previously run op

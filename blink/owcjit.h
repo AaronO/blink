@@ -373,6 +373,13 @@ void OwcJitMarkPathOp(struct JitBlock *, u64);
 bool OwcJitIsTerminalJcc(u64);
 bool OwcJitCanAbsorbTerminalJcc(struct Machine *, u64, i64);
 bool OwcJitAppendTerminalJcc(struct Machine *, u64, i64);
+// Unconditional direct near jmp (0xE9 rel32 / 0xEB rel8) absorbed at path
+// end as pure IP bookkeeping: one AdvanceIp record (ip += oplen + disp,
+// statically known) and the jmp target becomes the chain fall-through
+// successor — no side exit, no condition, no new record kind.
+bool OwcJitIsTerminalJmp(u64);
+bool OwcJitCanAbsorbTerminalJmp(struct Machine *, u64, i64);
+bool OwcJitAppendTerminalJmp(struct Machine *, u64, i64);
 bool OwcJitAppendRecord(struct JitBlock *, unsigned, void *, u64, u64, u64);
 bool OwcJitAppendRecordKind(struct JitBlock *, unsigned, unsigned, void *, u64,
                             u64, u64);

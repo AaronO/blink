@@ -838,7 +838,9 @@ void FlushSkew(P) {
 
 void AddPath_StartOp(P) {
 #ifdef OWC_JIT
-  if (OwcJitIsTerminalJccForPath(m, rde)) {
+  if (OwcJitIsTerminalJccForPath(m, rde) || OwcJitIsTerminalJmp(rde)) {
+    // Terminal branches carry their own IP bookkeeping (kind-6 oplen /
+    // the jmp's fused AdvanceIp): flush the skew and skip AddIp.
     FlushSkew(A);
     m->reserving = false;
     return;

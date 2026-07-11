@@ -547,6 +547,19 @@ bool OwcJitAppendChain(struct JitBlock *jb) {
         ((jb->owc_chain_taken ^ (u64)jb->virt) & ~(u64)4095) == 0))) {
     return true;
   }
+  // A BACKWARD fall-through successor is only possible for an absorbed
+  // backward direct jmp (ordinary fall-throughs continue past the block;
+  // cross-page jmps are never absorbed). Never chain it: a fully chained
+  // jmp-closed cycle would never return to the Actor, starving the
+  // cooperative scheduler's quantum preemption and host-signal polling
+  // (both run between ExecuteInstruction calls only). Every jmp-closed
+  // cycle contains at least one such minimal-head edge, so this breaks
+  // them all; the jmp itself stays absorbed — only the edge pays the
+  // ~20ns Actor bounce.
+  if (!jb->owc_terminal_jcc && jb->owc_chain_next &&
+      jb->owc_chain_next <= (u64)jb->virt) {
+    return true;
+  }
   unassert(!jb->owc_chain_cells);
   ncells = jb->owc_terminal_jcc ? 2 : 1;
   if (!(cells = (u32 *)calloc(ncells, sizeof(u32)))) return true;
@@ -586,6 +599,57 @@ bool OwcJitIsTerminalJcc(u64 rde) {
 bool OwcJitIsTerminalJccForPath(struct Machine *m, u64 rde) {
   (void)m;
   return OwcJitIsTerminalJcc(rde);
+}
+
+// Unconditional direct near jmp (0xE9 rel32 / 0xEB rel8). At a path end the
+// whole instruction is pure IP bookkeeping — the target is statically known
+// — so absorbing it converts one interpreted instruction + Actor bounce per
+// execution into nothing, and the (single, static) edge becomes chainable.
+bool OwcJitIsTerminalJmp(u64 rde) {
+  int op = Mopcode(rde);
+  return op == 0x0E9 || op == 0x0EB;
+}
+
+bool OwcJitCanAbsorbTerminalJmp(struct Machine *m, u64 rde, i64 disp) {
+  u64 ip, next, target, page;
+  if (!m || !m->path.jb || !m->path.elements ||
+      m->mode.omode != XED_MODE_LONG || !OwcJitIsTerminalJmp(rde)) {
+    return false;
+  }
+  // Region traces keep their existing conditional-edge shape (kinds 15/20):
+  // a direct jmp still ends the trace exactly as before.
+  if (m->path.region) return false;
+  if (Mopcode(rde) == 0x0EB ? disp != (i64)(i8)disp
+                            : disp != (i64)(i32)disp) {
+    return false;
+  }
+  ip = m->ip;
+  next = ip + Oplength(rde);
+  target = next + disp;
+  // Same-page constraint as the terminal Jcc absorb: the instruction bytes
+  // and the static target must live on the path head's page (cross-page
+  // jmps stay unabsorbed). `next` itself is not a successor here.
+  page = m->path.start & -4096;
+  return (ip & -4096) == page && ((next - 1) & -4096) == page &&
+         (target & -4096) == page;
+}
+
+bool OwcJitAppendTerminalJmp(struct Machine *m, u64 rde, i64 disp) {
+  struct JitBlock *jb;
+  if (!m || !(jb = m->path.jb) || !OwcJitIsTerminalJmp(rde)) return false;
+  if (!OwcJitAppendEndOpIfNeeded(jb)) return false;
+  OwcJitMarkPathOp(jb, rde);
+  // This append site runs inside OpJmp BEFORE `m->ip += disp`, after
+  // GeneralDispatch advanced m->ip past the jmp and AddPath_StartOp flushed
+  // the skew: the record stream's IP stands at the jmp itself. One
+  // AdvanceIp record lands it on the target (ip += oplen + disp) — no
+  // attention check needed, the jmp's only effect is IP and every exit
+  // (Actor return or chain epilogue) polls attention anyway. CompletePath
+  // then captures m->ip (the target, after OpJmp moves it) as
+  // owc_chain_next, so the edge chains through the ordinary kind-13 cell.
+  return OwcJitAppendRecordKind(jb, kOwcJitKindAdvanceIp, kOwcJitSigM1,
+                                (void *)OwcJitAdvanceIp,
+                                (u64)((i64)Oplength(rde) + disp), 0, 0);
 }
 
 // Stage-3 trace caps: a region path may absorb a non-closing conditional
@@ -741,6 +805,8 @@ static bool OwcJitCanVerifyOp(u64 rde) {
     case 0x035:  // xor rax,Ivds
     case 0x03C:  // cmp al,Ib
     case 0x03D:  // cmp rax,Ivds
+    case 0x0E9:            // jmp Jvds (absorbed terminal: pure IP)
+    case 0x0EB:            // jmp Jbs (absorbed terminal: pure IP)
     case 0x090:            // nop
     case 0x091 ... 0x097:  // xchg rax,rN
     case 0x098:            // sax
