@@ -19,6 +19,7 @@ long eopnotsupp(void);
 long erange(void);
 long eperm(void);
 long esrch(void);
+long etimedout(void);
 long enodev(void);
 long eacces(void);
 long eisdir(void);

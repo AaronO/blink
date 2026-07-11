@@ -637,6 +637,18 @@ void OwcSchedAfterSyscall(struct Machine *m) {
   siglongjmp(m->onhalt, kOwcSchedYield);
 }
 
+void OwcSchedYieldCurrent(struct Machine *m) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return;
+  }
+  if (!OwcSchedHasOtherRunnable(t)) return;
+  t->state = kOwcTaskRunnable;
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedYield);
+}
+
 int OwcSchedWaitChild(struct Machine *m, int pid, int options,
                       i64 wstatus_addr, i64 rusage_addr) {
   int rc;
@@ -702,6 +714,12 @@ int OwcSchedFutexWait(struct Machine *m, i64 uaddr, u32 expect,
   }
   if (!(mem = LookupAddress(m, uaddr))) return -1;
   if (Load32(mem) != expect) return eagain();
+  // An already-expired deadline must not touch scheduler state: the task
+  // is still Running, and demoting it here would make every later blocking
+  // syscall bail with ENOSYS (JSC parking then degrades to a clock spin).
+  if (deadline && CompareTime(OwcSchedNow(clock), *deadline) >= 0) {
+    return etimedout();
+  }
   t->state = kOwcTaskFutex;
   t->futex_addr = uaddr;
   t->futex_bitset = bitset;
@@ -710,10 +728,6 @@ int OwcSchedFutexWait(struct Machine *m, i64 uaddr, u32 expect,
   if (deadline) {
     t->has_deadline = true;
     t->deadline = *deadline;
-    if (CompareTime(OwcSchedNow(clock), *deadline) >= 0) {
-      OwcSchedMakeRunnable(t, -ETIMEDOUT_LINUX);
-      return 0;
-    }
   } else {
     t->has_deadline = false;
   }

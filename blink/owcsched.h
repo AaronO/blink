@@ -19,6 +19,9 @@ bool OwcSchedIsActive(void);
 int OwcSchedAddMachine(struct Machine *);
 struct Machine *OwcSchedFindTid(struct System *, int);
 void OwcSchedAfterSyscall(struct Machine *);
+// sched_yield(2): hands the CPU to another runnable task if one exists
+// (returns to the caller with 0 in rax when the task is rescheduled).
+void OwcSchedYieldCurrent(struct Machine *);
 int OwcSchedGetPpid(struct System *);
 int OwcSchedSetPpid(struct System *, int);
 void OwcSchedForgetSystem(struct System *);

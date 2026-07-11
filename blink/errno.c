@@ -39,6 +39,10 @@ long eagain(void) {
   return ReturnErrno(EAGAIN);
 }
 
+long etimedout(void) {
+  return ReturnErrno(ETIMEDOUT);
+}
+
 long enomem(void) {
   return ReturnErrno(ENOMEM);
 }

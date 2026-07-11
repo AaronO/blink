@@ -10013,7 +10013,10 @@ static int SysSetfsgid(struct Machine *m, u32 gid) {
 
 static int SysSchedYield(struct Machine *m) {
 #ifdef OWC_COOP_SCHED
-  if (OwcSchedIsActive()) return 0;
+  if (OwcSchedIsActive()) {
+    OwcSchedYieldCurrent(m);  // longjmps out when another task is runnable
+    return 0;
+  }
 #endif
 #ifdef HAVE_SCHED_YIELD
   return sched_yield();

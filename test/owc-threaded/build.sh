@@ -25,6 +25,9 @@ mkdir -p "$OUT"
 "$ZIG" cc -target x86_64-linux-musl -static -Os \
   "$ROOT/test/owc-threaded/pipe2_probe.c" \
   -o "$OUT/pipe2_probe"
+"$ZIG" cc -target x86_64-linux-musl -static -Os -pthread \
+  "$ROOT/test/owc-threaded/futex_timeout.c" \
+  -o "$OUT/futex_timeout"
 
 if command -v go >/dev/null 2>&1; then
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
