@@ -70,6 +70,7 @@
 #include "blink/map.h"
 #include "blink/ndelay.h"
 #include "blink/overlays.h"
+#include "blink/owclocks.h"
 #include "blink/owcpty.h"
 #include "blink/owcsched.h"
 #include "blink/owcshm.h"
@@ -513,6 +514,7 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
 #ifdef OWC_WASM
   if (OwcSpawnProbeIsActive(m)) OwcSpawnProbeExit(m, rc);
+  OwcLocksDropPid(m->system->pid);
 #endif
   ClearChildTid(m);
 #ifdef OWC_COOP_SCHED
@@ -808,6 +810,23 @@ static u64 OwcCloneMemoryLeaf(struct System *dst, struct System *src,
   return (page & (PAGE_TA | PAGE_HOST)) | flags | PAGE_V;
 }
 
+// A page-table entry whose PAGE_HOST index points past the host-page
+// registry would send FindHostPage into an out-of-bounds read (a wasm
+// trap that kills the whole instance). The clone walk visits EVERY slot
+// of every table — unlike normal execution, which only walks VAs the
+// guest actually touches — so it must treat a malformed entry as data
+// corruption to report, not trust it.
+static bool OwcClonablePte(u64 entry, unsigned level, int i) {
+  if ((entry & PAGE_HOST) && !HasLinearMapping() &&
+      ((entry & PAGE_TA) >> 12) >= g_hostpages.n) {
+    OwcTraceMissing("fork bogus pte level", level);
+    OwcTraceMissing("fork bogus pte index", i);
+    OwcTraceMissing("fork bogus pte entry", entry);
+    return false;
+  }
+  return true;
+}
+
 static u64 OwcCloneMemoryTable(struct System *dst, struct System *src, u64 pt,
                                unsigned level) {
   u8 *srcpage, *dstpage;
@@ -816,14 +835,19 @@ static u64 OwcCloneMemoryTable(struct System *dst, struct System *src, u64 pt,
   if ((child = AllocatePageTable(dst)) == -1) return -1;
   srcpage = GetPageAddress(src, pt, level == 39);
   dstpage = GetPageAddress(dst, child, level == 39);
+  if (!srcpage || !dstpage) return -1;
   for (i = 0; i < 512; ++i) {
     entry = LoadPte(srcpage + i * 8);
     if (!(entry & PAGE_V)) continue;
+    if (!OwcClonablePte(entry, level, i)) return -1;
     if (level > 12 && !(entry & PAGE_PS)) {
       out = OwcCloneMemoryTable(dst, src, entry, level - 9);
     } else if (level == 12) {
       out = OwcCloneMemoryLeaf(dst, src, entry);
     } else {
+      OwcTraceMissing("fork PS-page clone at level", level);
+      OwcTraceMissing("fork PS-page entry", entry);
+      OwcTraceMissing("fork PS-page index", i);
       out = -1;
     }
     if (out == -1) return -1;
@@ -838,9 +862,18 @@ static int OwcCloneAddressSpace(struct System *dst, struct System *src) {
     memcpy(dst->real, src->real, kRealSize);
   }
   if (src->cr3) {
-    if ((dst->cr3 = OwcCloneMemoryTable(dst, src, src->cr3, 39)) == -1) {
+    u64 cr3 = OwcCloneMemoryTable(dst, src, src->cr3, 39);
+    if (cr3 == -1) {
+      // Leave cr3 = 0 so FreeSystem's teardown doesn't walk PTE -1 into
+      // an out-of-bounds host-page index (it used to trap right here
+      // when a big process's fork ran the allocator dry). Page tables
+      // allocated by the failed partial clone are recycled with the
+      // System's host pages.
+      dst->cr3 = 0;
+      OwcTraceMissing("fork clone ENOMEM, parent rss", (i64)src->rss);
       return enomem();
     }
+    dst->cr3 = cr3;
   }
   return 0;
 }
@@ -940,6 +973,13 @@ static void OwcCopyMachineForFork(struct Machine *dst, struct Machine *src,
 #ifdef OWC_WASM
   memset(dst->owc_signal_head, 0, sizeof(dst->owc_signal_head));
   memset(dst->owc_signal_tail, 0, sizeof(dst->owc_signal_tail));
+  // The whole-Machine memcpy above copied the PARENT's direct-map mirrors;
+  // the fork child's System has its own (Phase 1: paged) state. Stale
+  // nonzero mirrors would let v4 JIT blocks reached via cross-System block
+  // chaining translate the child's accesses through the PARENT's partition.
+  dst->dm_base = system->dm_base;
+  dst->dm_flags = system->dm_flags;
+  dst->dm_ceil = system->dm_ceil;
 #endif
   dst->oplen = 0;
   memset(&dst->smcqueue, 0, sizeof(dst->smcqueue));
@@ -6751,10 +6791,15 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
 
 static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
   i64 rc;
+  long hostfildes;
   if (length < 0) return einval();
   if (length > NUMERIC_MAX(off_t)) return eoverflow();
-  if ((fildes = CheckFdAccess(m, fildes, true, EINVAL)) == -1) return -1;
-  RESTARTABLE(rc = VfsFtruncate(OwcSysFdToVfs(m, fildes), length));
+  // CheckFdAccess already returns the TRANSLATED (vfs) fd — feeding it
+  // back through OwcSysFdToVfs double-translated it, silently hitting
+  // whatever guest fd happened to carry that number (EBADF for sqlite's
+  // -shm ftruncate during codex boot, where the tables don't align).
+  if ((hostfildes = CheckFdAccess(m, fildes, true, EINVAL)) == -1) return -1;
+  RESTARTABLE(rc = VfsFtruncate(hostfildes, length));
   return rc;
 }
 
@@ -7330,7 +7375,62 @@ static int SysFcntlLock(struct Machine *m, int systemfd, int cmd, i64 arg) {
   flock.l_whence = whence;
   flock.l_start = Read64(flock_linux.start);
   flock.l_len = Read64(flock_linux.len);
+#ifdef OWC_WASM
+  // The host VFS has no record-lock primitive (HostfsFcntl only handles
+  // F_GETFL/F_SETFL), so serve locks from the instance-local table in
+  // owclocks.c. sqlite is the load-bearing consumer: without this, every
+  // F_SETLK returned EINVAL and sqlite reported "disk I/O error (3850)"
+  // on any database open (codex's ~/.codex/state_5.sqlite among them).
+  {
+    struct Fd *fd;
+    struct stat st;
+    struct OwcLockInfo info;
+    int vfsfd;
+    i64 base, start, len, end;
+    if (!(fd = GetAndLockFd(m, systemfd))) return -1;
+    vfsfd = fd->fildes;
+    UnlockFd(fd);
+    if (flock.l_whence == SEEK_SET) {
+      base = 0;
+    } else if (flock.l_whence == SEEK_CUR) {
+      if ((base = VfsSeek(vfsfd, 0, SEEK_CUR)) == -1) return -1;
+    } else {
+      if (VfsFstat(vfsfd, &st) == -1) return -1;
+      base = st.st_size;
+    }
+    if (VfsFstat(vfsfd, &st) == -1) return -1;
+    start = base + flock.l_start;
+    len = flock.l_len;
+    if (len < 0) {
+      start += len;
+      len = -len;
+    }
+    if (start < 0) return einval();
+    end = len ? start + len : OWC_LOCK_EOF;
+    if (syscmd == F_GETLK) {
+      OwcLocksTest(st.st_dev, st.st_ino, m->system->pid, flock.l_type, start,
+                   end, &info);
+      if (info.type == -1) {
+        flock.l_type = F_UNLCK;
+      } else {
+        flock.l_type = info.type;
+        flock.l_whence = SEEK_SET;
+        flock.l_start = info.start;
+        flock.l_len = info.end == OWC_LOCK_EOF ? 0 : info.end - info.start;
+        flock.l_pid = info.pid;
+      }
+      rc = 0;
+    } else {
+      // F_SETLKW is served as a non-blocking attempt: a conflict returns
+      // EAGAIN and the caller retries (sqlite's busy handler polls).
+      // Blocking would need a scheduler park keyed on lock release.
+      rc = OwcLocksApply(st.st_dev, st.st_ino, m->system->pid, flock.l_type,
+                         start, end);
+    }
+  }
+#else
   RESTARTABLE(rc = VfsFcntl(systemfd, syscmd, &flock));
+#endif
   if (rc != -1 && syscmd == F_GETLK) {
     if (flock.l_type == F_RDLCK) {
       Write16(flock_linux.type, F_RDLCK_LINUX);
@@ -7549,6 +7649,9 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
 #endif
   } else {
     LOGF("missing fcntl() command %" PRId32, cmd);
+#ifdef OWC_WASM
+    OwcTraceMissing("fcntl cmd", cmd);
+#endif
     rc = einval();
   }
   UnlockFd(fd);
@@ -10322,7 +10425,7 @@ static int SysEpollWait(struct Machine *m, i32 epfd, i64 eventsaddr,
 
 void OpSyscall(P) {
   size_t mark;
-  u64 ax, di, si, dx, r0, r8, r9;
+  u64 nr, ax, di, si, dx, r0, r8, r9;
   unassert(!m->nofault);
   if (Get64(m->ax) == 0xE4) {
     // clock_gettime() is
@@ -10358,7 +10461,7 @@ void OpSyscall(P) {
   // we need to save the current mark, so we don't collect parent's data
   mark = m->freelist.n;
   m->interrupted = false;
-  ax = Get64(m->ax);
+  nr = ax = Get64(m->ax);
   di = Get64(m->di);
   si = Get64(m->si);
   dx = Get64(m->dx);
@@ -10647,10 +10750,17 @@ void OpSyscall(P) {
     default:
     DefaultCase:
       LOGF("missing syscall 0x%03" PRIx64, ax);
+#ifdef OWC_WASM
+      OwcTraceMissing("syscall", ax);
+#endif
       ax = enosys();
       break;
   }
   if (!m->interrupted) {
+#ifdef OWC_WASM
+    if (ax == -1) OwcTraceSyscallFail(nr & 0xfff, di, si, errno);
+    OwcTraceSyscallAll(nr & 0xfff, di, si, ax);
+#endif
     Put64(m->ax, ax != -1 ? ax : -(XlatErrno(errno) & 0xfff));
   }
   unassert(--m->sysdepth >= 0);

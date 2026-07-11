@@ -90,8 +90,13 @@ static int OwcHostfsLinkat(int olddirfd, const char *oldpath, int newdirfd,
 #define mkdirat(fd, path, mode)         OwcMkdir(path, mode)
 #define mkfifoat(fd, path, mode)        OwcHostfsUnsupported()
 #define fchmodat(fd, path, mode, flags) OwcChmod(path, mode)
-#define fchownat(fd, path, uid, gid, flags) OwcHostfsUnsupported()
-#define fchown(fd, uid, gid)            OwcHostfsUnsupported()
+// Ownership is a no-op success, not ENOSYS: the OWC VFS is single-user
+// and the guest runs as root, for whom Linux chown always succeeds.
+// sqlite's WAL path depends on this — running as root it fchown()s the
+// freshly created -shm file and maps failure to SQLITE_IOERR_SHMOPEN
+// (codex's state DB migration died on exactly that).
+#define fchownat(fd, path, uid, gid, flags) 0
+#define fchown(fd, uid, gid)            0
 #define ftruncate(fd, len)              OwcFtruncate(fd, len)
 #define close(fd)                       OwcClose(fd)
 #define linkat(ofd, oldp, nfd, newp, fl) OwcHostfsLinkat(ofd, oldp, nfd, newp, fl)

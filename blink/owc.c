@@ -477,6 +477,56 @@ ssize_t OwcWrite(int fd, const void *buf, size_t len) {
   return OwcReturnSsize(OwcImportWrite(fd, buf, len));
 }
 
+// OWC_TRACE_MISSING=1: report unimplemented syscalls / fcntl cmds on
+// stderr; =2 additionally reports EVERY failing syscall (nr + errno).
+// The wasm build compiles LOGF out (NDEBUG), so without this the only
+// symptom of a missing kernel surface is a mysterious guest errno.
+static int OwcTraceLevel(void) {
+  static int lvl = -1;
+  if (lvl == -1) {
+    const char *s = getenv("OWC_TRACE_MISSING");
+    lvl = s ? atoi(s) : 0;
+    if (lvl < 0) lvl = 0;
+  }
+  return lvl;
+}
+
+void OwcTraceMissing(const char *what, int64_t value) {
+  char msg[80];
+  int n, saved = errno;
+  if (OwcTraceLevel() < 1) return;
+  n = snprintf(msg, sizeof(msg), "[owc] missing %s 0x%llx (%lld)\n", what,
+               (unsigned long long)value, (long long)value);
+  if (n > 0) OwcWrite(2, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1);
+  errno = saved;
+}
+
+void OwcTraceSyscallFail(int64_t nr, int64_t arg0, int64_t arg1, int err) {
+  char msg[120];
+  int n, saved = errno;
+  if (OwcTraceLevel() < 2) return;
+  n = snprintf(msg, sizeof(msg),
+               "[owc] syscall 0x%llx(0x%llx, 0x%llx) failed errno=%d\n",
+               (unsigned long long)nr, (unsigned long long)arg0,
+               (unsigned long long)arg1, err);
+  if (n > 0) OwcWrite(2, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1);
+  errno = saved;
+}
+
+// Level 3: every syscall with args and result (grep fodder for fd-lineage
+// bugs). One line per syscall on stderr — only for debugging runs.
+void OwcTraceSyscallAll(int64_t nr, int64_t arg0, int64_t arg1, int64_t ret) {
+  char msg[120];
+  int n, saved = errno;
+  if (OwcTraceLevel() < 3) return;
+  n = snprintf(msg, sizeof(msg),
+               "[owc] sys 0x%llx(0x%llx, 0x%llx) = %lld\n",
+               (unsigned long long)nr, (unsigned long long)arg0,
+               (unsigned long long)arg1, (long long)ret);
+  if (n > 0) OwcWrite(2, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1);
+  errno = saved;
+}
+
 ssize_t OwcPread(int fd, void *buf, size_t len, off_t off) {
   return OwcReturnSsize(OwcImportPread(fd, buf, len, off));
 }

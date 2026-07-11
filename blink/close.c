@@ -29,6 +29,7 @@
 #include "blink/fds.h"
 #include "blink/log.h"
 #include "blink/machine.h"
+#include "blink/owclocks.h"
 #include "blink/syscall.h"
 #include "blink/thread.h"
 #include "blink/vfs.h"
@@ -62,6 +63,17 @@ int SysClose(struct Machine *m, i32 fildes) {
   }
   UNLOCK(&m->system->fds.lock);
   if (!fd) return -1;
+#ifdef OWC_WASM
+  // POSIX: closing any descriptor of a file drops all of this process's
+  // record locks on it. Guarded so lock-free processes (the common case)
+  // never pay the identity fstat on close.
+  if (OwcLocksPidHoldsAny(m->system->pid)) {
+    struct stat st;
+    if (fd->fildes >= 0 && VfsFstat(fd->fildes, &st) != -1) {
+      OwcLocksDropFile(st.st_dev, st.st_ino, m->system->pid);
+    }
+  }
+#endif
   return FinishClose(m, CloseFd(fd));
 }
 

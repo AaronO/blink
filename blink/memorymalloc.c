@@ -747,6 +747,26 @@ Finished:
 u64 AllocatePageTable(struct System *s) {
   u64 res;
   if ((res = AllocateAnonymousPage(s)) != -1) {
+#ifdef OWC_WASM
+    // Debug probe: page tables rely on the pool-zero invariant (free
+    // paths ClearPage before pooling). A dirty page here means some
+    // path recycled a written page unzeroed — walkers then see stale
+    // bytes as valid PTEs (fork's full-table clone trips first).
+    {
+      u8 *pp = FindHostPage(res);
+      int j, dirty = -1;
+      for (j = 0; j < 4096; ++j) {
+        if (pp[j]) {
+          dirty = j;
+          break;
+        }
+      }
+      if (dirty >= 0) {
+        OwcTraceMissing("dirty page table from pool, first byte at", dirty);
+        ClearPage(pp);
+      }
+    }
+#endif
     s->memstat.tables += 1;
     res &= ~PAGE_U;
   }
