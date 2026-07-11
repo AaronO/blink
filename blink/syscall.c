@@ -3640,6 +3640,11 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fildes,
       return einval();
   }
   target_ep = OwcGetEpoll(fd->fildes);
+  /* Linux rejects an epoll instance monitoring itself with EINVAL even when
+     the target is reached through a duplicated descriptor.  Checking only
+     the guest descriptor numbers above misses aliases and lets the nesting
+     walk misreport this as ELOOP. */
+  if (op == EPOLL_CTL_ADD_LINUX && target_ep == ep) return einval();
   if (op == EPOLL_CTL_ADD_LINUX && target_ep &&
       OwcEpollCheckNest(m->system, target_ep, ep, 1) == -1) {
     return -1;

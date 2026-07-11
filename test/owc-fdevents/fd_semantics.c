@@ -151,6 +151,13 @@ static void test_nested_epoll(void) {
   errno = 0;
   check(epoll_ctl(inner, EPOLL_CTL_ADD, inner, &ev) == -1 && errno == EINVAL,
         "self registration rejected");
+  int inner_alias = fcntl(inner, F_DUPFD_CLOEXEC, 100);
+  if (inner_alias == -1) fail("duplicate epoll descriptor");
+  errno = 0;
+  check(epoll_ctl(inner, EPOLL_CTL_ADD, inner_alias, &ev) == -1 &&
+            errno == EINVAL,
+        "aliased self registration rejected");
+  close(inner_alias);
   errno = 0;
   check(epoll_ctl(inner, EPOLL_CTL_ADD, outer, &ev) == -1 && errno == ELOOP,
         "epoll cycle rejected");
