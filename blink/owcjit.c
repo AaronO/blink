@@ -395,16 +395,29 @@ void OwcJitEndOp(struct Machine *m) {
   m->reserving = false;
 }
 
+// Kind-6 `branch` payload, two forms distinguished by bit 45:
+//   bits[31:0]  disp (i32)
+//   bits[39:32] oplen
+//   legacy (bit 45 clear, bits 41-44 clear): bit 40 = is_ne — JE/JNE keep
+//     this original encoding so pre-all-cc hosts still lower them directly.
+//   cc form (bit 45 set): bits[44:41] = condition nibble (op & 15), every
+//     non-parity cc, evaluated exactly like OwcJitEvalCc. Old hosts reject
+//     any bit above 40 and fall back to this helper, which is what keeps
+//     them correct for the widened set.
 static void OwcJitRunTerminalJcc(struct Machine *m, u64 branch) {
   i64 disp;
   unsigned oplen;
-  bool is_ne;
+  bool taken;
   if (atomic_load_explicit(&m->attention, memory_order_acquire)) return;
   disp = (i32)(u32)branch;
   oplen = (branch >> 32) & 0xff;
-  is_ne = (branch >> 40) & 1;
+  if ((branch >> 45) & 1) {
+    taken = OwcJitEvalCc(m->flags, (branch >> 41) & 15);
+  } else {
+    taken = !!(m->flags & ZF) != (bool)((branch >> 40) & 1);
+  }
   m->ip += oplen;
-  if (!!(m->flags & ZF) != is_ne) m->ip += disp;
+  if (taken) m->ip += disp;
 }
 
 void OwcJitEndOpLayout(struct Machine *m, u64 stashaddr_offset,
@@ -556,27 +569,23 @@ bool OwcJitAppendChain(struct JitBlock *jb) {
   return true;
 }
 
+// Every non-parity Jcc terminates (and is absorbed into) a path: tier-1
+// kind-6 terminals carry a cc nibble and regions close with kind 15, both
+// pure functions of m->flags. Parity (JP/JNP) is a lazy byte in blink, not
+// a flags bit — excluded the same way kind 11 (cmov) excludes it.
 bool OwcJitIsTerminalJcc(u64 rde) {
-  int op = Mopcode(rde);
-  return op == 0x074 || op == 0x075 || op == 0x184 || op == 0x185;
-}
-
-// Region paths absorb EVERY non-parity Jcc as the loop back edge: stage-1
-// regions keep eager flags, so each cc is a pure function of m->flags.
-// Parity (JP/JNP) is a lazy byte in blink, not a flags bit — excluded the
-// same way kind 11 (cmov) excludes it.
-static bool OwcJitIsRegionJcc(u64 rde) {
   int op = Mopcode(rde);
   if (op >= 0x070 && op <= 0x07F) return op != 0x07A && op != 0x07B;
   if (op >= 0x180 && op <= 0x18F) return op != 0x18A && op != 0x18B;
   return false;
 }
 
-// Path-aware terminal-Jcc predicate: tier-1 paths absorb JE/JNE only;
-// region paths additionally absorb the widened cc set (loop back edge).
+// Path-aware terminal-Jcc predicate. Since the tier-1 set widened to all
+// non-parity ccs it matches the region set exactly; kept as the seam the
+// path machinery calls (and for any future per-path narrowing).
 bool OwcJitIsTerminalJccForPath(struct Machine *m, u64 rde) {
-  if (OwcJitIsTerminalJcc(rde)) return true;
-  return m->path.region && OwcJitIsRegionJcc(rde);
+  (void)m;
+  return OwcJitIsTerminalJcc(rde);
 }
 
 // Stage-3 trace caps: a region path may absorb a non-closing conditional
@@ -610,13 +619,6 @@ bool OwcJitCanAbsorbTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
   ip = m->ip;
   next = ip + oplen;
   target = next + disp;
-  // Widened (non-JE/JNE) conditions are absorbed as a region loop back edge
-  // (taken target == the path head) or, stage 3, as a kind-20 trace side
-  // exit when the per-trace caps allow one.
-  if (!OwcJitIsTerminalJcc(rde) && target != (u64)m->path.start &&
-      !(m->path.region && OwcJitCanAppendSideExit(m->path.jb))) {
-    return false;
-  }
   page = m->path.start & -4096;
   return (ip & -4096) == page && ((next - 1) & -4096) == page &&
          (next & -4096) == page && (target & -4096) == page;
@@ -683,13 +685,22 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
     jb->owc_trace_continue = true;
     return true;
   }
-  if (!OwcJitIsTerminalJcc(rde)) return false;
   layout0 = OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER |
             (u32)offsetof(struct Machine, ip) |
             (u64)(u32)offsetof(struct Machine, flags) << 32;
   layout1 = (u32)offsetof(struct Machine, attention) | (u64)(u32)ZF << 32;
-  branch = (u32)(i32)disp | (u64)(u8)Oplength(rde) << 32 |
-           (u64)(op == 0x075 || op == 0x185) << 40;
+  branch = (u32)(i32)disp | (u64)(u8)Oplength(rde) << 32;
+  if ((op & 15) == 4 || (op & 15) == 5) {
+    // JE/JNE keep the legacy is_ne encoding (bits 41+ clear) so hosts that
+    // predate the cc nibble still lower them directly.
+    branch |= (u64)((op & 15) == 5) << 40;
+  } else {
+    // cc form: bit 45 marks it, bits 41-44 carry the condition nibble. Old
+    // hosts reject any bit above 40 and dispatch the carried helper
+    // (OwcJitEndOpLayout → OwcJitRunTerminalJcc), which evaluates the
+    // nibble via OwcJitEvalCc — exact for every non-parity cc.
+    branch |= (u64)1 << 45 | (u64)(unsigned)(op & 15) << 41;
+  }
   if (!OwcJitAppendRecordKind(jb, kOwcJitKindTerminalJcc, kOwcJitSigM3,
                               (void *)OwcJitEndOpLayout, layout0, layout1,
                               branch)) {
@@ -708,8 +719,8 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
 static bool OwcJitCanVerifyOp(u64 rde) {
   switch (Mopcode(rde)) {
     // Jcc: pure register/flags state transitions. Only absorbed terminals
-    // ever reach a path (JE/JNE for tier-1; all non-parity ccs for region
-    // back edges). JP/JNP (0x07A/0x07B/0x18A/0x18B) are never absorbed.
+    // ever reach a path (all non-parity ccs, tier-1 kind-6 and region back
+    // edges alike). JP/JNP (0x07A/0x07B/0x18A/0x18B) are never absorbed.
     case 0x070 ... 0x079:  // jcc Jbs
     case 0x07C ... 0x07F:  // jcc Jbs
     case 0x180 ... 0x189:  // jcc Jvds

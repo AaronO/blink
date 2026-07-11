@@ -769,7 +769,7 @@ void CompletePath(P) {
   // Every CompletePath call site leaves m->ip at the block's unique static
   // fall-through successor: pre-op completion runs before m->ip advances
   // past the op NOT in the path, and the hook-collision site completes with
-  // m->ip at the already-hooked address. Absorbed terminal JE/JNE blocks
+  // m->ip at the already-hooked address. Absorbed terminal-Jcc blocks
   // captured their two successors in OwcJitAppendTerminalJcc instead (their
   // CompletePath runs after the branch may have moved m->ip).
   if (m->path.jb && !m->path.jb->owc_terminal_jcc &&
