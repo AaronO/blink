@@ -12,9 +12,19 @@
 // -EINVAL; FinishJit then re-marks the head `region = rejected` and the next
 // entry rebuilds a plain v1 tier-1 block (never blacklist a region failure).
 #define OWC_JIT_VERSION_REGION 2
+// Memory-ops descriptor (guarded-TLB stores): the layout record grows to 17
+// words (appends writeaddr/writesize offsets after the v2 words) and admits
+// everything v2 admits plus kind-22 store records. A pre-v3 host returns
+// -EINVAL; FinishJit then latches g_owc_host_rejects_mem process-wide and
+// deletes the hook WITHOUT blacklisting, so heat rebuilds the identical path
+// minus store-class records (kept as generic calls) as plain v1/v2.
+#define OWC_JIT_VERSION_MEM 3
 #define OWC_JIT_LAYOUT_WORDS   12
 // v2 layout appends flags/attention/region-budget offsets (words 12..14).
 #define OWC_JIT_REGION_LAYOUT_WORDS 15
+// v3 layout appends writeaddr/writesize offsets (words 15..16) after the v2
+// words (12..14 are always populated in the 17-word form, region or not).
+#define OWC_JIT_MEM_LAYOUT_WORDS 17
 #define OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER (1ull << 63)
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
@@ -286,6 +296,24 @@ enum OwcJitKind {
   // args[1] = offsetof(struct Machine, flags); args[2] = 0. The carried fn
   // (OwcJitBitscanLayout) executes the identical transition for old hosts.
   kOwcJitKindBitscan = 21,
+  // Guarded TLB store: mov [mem],r32/r64 (0x089) and mov [mem],imm (0xC7,
+  // reg-field 0), memory forms only, long-mode Eamode, no Sego/Osz/Lock, not
+  // RIP-relative. Same record shape as the sig-4 guarded load: args carry
+  // the raw (rde, disp, uimm0) and fn is the ORIGINAL opcode helper
+  // (OpMovEvqpGvqp / OpMovImm), so any host that does not lower the kind
+  // executes exact semantics as a generic call. The host fast path requires
+  // the TLB entry to have V|U|RW|HOST|XD ALL SET — an XD-CLEAR (executable)
+  // page always takes the helper, which owns the AddPageToSmcQueue /
+  // attention protocol (memory.c:283); RW-fail raises the identical
+  // SEGV_ACCERR through the helper; a page-straddling store fails the
+  // same-page term and takes the helper's stash + CommitStash-at-EndOp
+  // path. The fast arm reproduces the C path's writeaddr/writesize (v3
+  // layout words 15/16) and reserving bookkeeping before the value store
+  // (plain unaligned little-endian, 4 or 8 bytes; byte forms 0x088/0xC6
+  // never lower). Value: 0x089 stores weg[RexrReg] (low 32 for r32); 0xC7
+  // stores uimm0 verbatim (the decoder already sign-extended the r64 form).
+  // Requires the v3 (17-word) layout, hence the version bump + latch.
+  kOwcJitKindMovStore = 22,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
@@ -312,6 +340,9 @@ enum OwcJitLayoutWord {
   kOwcJitLayoutFlags,
   kOwcJitLayoutAttention,
   kOwcJitLayoutRegionBudget,
+  // v3 (memory-ops) extension words — only present in the 17-word form.
+  kOwcJitLayoutWriteAddr,
+  kOwcJitLayoutWriteSize,
 };
 
 #ifdef OWC_JIT_MOCK

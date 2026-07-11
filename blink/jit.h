@@ -204,6 +204,12 @@ struct JitBlock {
   bool owc_verify_safe;
   bool owc_needs_end_op;
   bool owc_has_layout;
+  bool owc_mem_layout;  // layout was emitted (or upgraded) in the 17-word v3
+                        // form (guarded-store descriptors)
+  bool owc_mem_kinds;   // block carries kind-22+ memory records — a compile
+                        // failure latches g_owc_host_rejects_mem and rebuilds
+                        // without them instead of blacklisting
+  size_t owc_layout_off;  // byte offset of the layout record (v3 upgrade)
   bool owc_terminal_jcc;  // block ends in an absorbed terminal JE/JNE
   bool owc_region;        // path is being rebuilt in tier-2 region mode
   bool owc_region_closed;  // region path ended with the kind-15 loop-back

@@ -35,6 +35,11 @@ struct OwcJitMachineState {
   u32 mxcsr;
 };
 
+// Sticky process-global set when a host rejects a v3 (memory-ops)
+// descriptor with -EINVAL: store-class gating then turns off and heat
+// rebuilds affected paths as plain v1/v2 (one failed compile + one re-warm
+// process-wide; never a blacklist). See OWC_JIT_VERSION_MEM in owcjit.h.
+static bool g_owc_host_rejects_mem;
 static unsigned g_owc_jit_hot_threshold;
 static unsigned g_owc_jit_region_threshold;
 static u32 g_owc_jit_region_budget;
@@ -284,7 +289,7 @@ static bool OwcJitCanLowerMovReg(u64 rde, i64 disp, u64 uimm0) {
 }
 
 static bool OwcJitAppendLayout(struct JitBlock *jb) {
-  u32 words[OWC_JIT_REGION_LAYOUT_WORDS];
+  u32 words[OWC_JIT_MEM_LAYOUT_WORDS];
   size_t i, nwords, n, off;
   if (!jb || jb->owc_failed || jb->owc_records == 0xffff) {
     return FailJitBlock(jb);
@@ -304,14 +309,21 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
   words[kOwcJitLayoutHostPagesPointer] = (u32)(uintptr_t)&g_hostpages.p;
   // Region paths carry the extended (v2) 15-word layout: the loop back edge
   // needs flags (condition), attention (side-exit poll), and the per-entry
-  // iteration budget appended at the tail of struct Machine.
-  if (jb->owc_region) {
+  // iteration budget appended at the tail of struct Machine. Memory-ops
+  // (v3) paths carry the 17-word form: the v2 words (populated whether or
+  // not the path is a region) plus writeaddr/writesize for the store arm.
+  if (jb->owc_region || jb->owc_mem_layout) {
     words[kOwcJitLayoutFlags] = offsetof(struct Machine, flags);
     words[kOwcJitLayoutAttention] = offsetof(struct Machine, attention);
     words[kOwcJitLayoutRegionBudget] = offsetof(struct Machine, owc_region_budget);
     nwords = OWC_JIT_REGION_LAYOUT_WORDS;
   } else {
     nwords = OWC_JIT_LAYOUT_WORDS;
+  }
+  if (jb->owc_mem_layout) {
+    words[kOwcJitLayoutWriteAddr] = offsetof(struct Machine, writeaddr);
+    words[kOwcJitLayoutWriteSize] = offsetof(struct Machine, writesize);
+    nwords = OWC_JIT_MEM_LAYOUT_WORDS;
   }
   n = 6 + nwords * 4;
   off = jb->index;
@@ -322,12 +334,47 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
   for (i = 0; i < nwords; ++i) {
     Write32(jb->addr + off + 6 + i * 4, words[i]);
   }
+  jb->owc_layout_off = off;
   jb->index += n;
   jb->owc_has_layout = true;
-  Write16(jb->addr + 4,
-          jb->owc_region ? OWC_JIT_VERSION_REGION : OWC_JIT_VERSION);
+  Write16(jb->addr + 4, jb->owc_mem_layout ? OWC_JIT_VERSION_MEM
+                        : jb->owc_region  ? OWC_JIT_VERSION_REGION
+                                          : OWC_JIT_VERSION);
   Write16(jb->addr + 6, ++jb->owc_records);
   STATISTIC(++owc_jit_records);
+  return true;
+}
+
+// Ensure the descriptor carries the 17-word (v3) layout. When the layout was
+// already emitted in the 12/15-word form (an earlier guarded load), expand it
+// in place: the layout is a single fixed-shape record at a remembered offset,
+// so the tail is shifted up and the missing words filled in. The descriptor
+// version upgrades to OWC_JIT_VERSION_MEM atomically with the expansion.
+static bool OwcJitAppendLayoutMem(struct JitBlock *jb) {
+  size_t at, extra, oldwords;
+  if (!jb || jb->owc_failed) return false;
+  if (!jb->owc_has_layout) {
+    jb->owc_mem_layout = true;
+    return OwcJitAppendLayout(jb);
+  }
+  if (jb->owc_mem_layout) return true;
+  oldwords = jb->owc_region ? OWC_JIT_REGION_LAYOUT_WORDS
+                            : OWC_JIT_LAYOUT_WORDS;
+  at = jb->owc_layout_off + 6 + oldwords * 4;
+  extra = (OWC_JIT_MEM_LAYOUT_WORDS - oldwords) * 4;
+  if (!GrowJitBuf(jb, jb->index + extra)) return FailJitBlock(jb);
+  memmove(jb->addr + at + extra, jb->addr + at, jb->index - at);
+  if (oldwords == OWC_JIT_LAYOUT_WORDS) {
+    Write32(jb->addr + at + 0, offsetof(struct Machine, flags));
+    Write32(jb->addr + at + 4, offsetof(struct Machine, attention));
+    Write32(jb->addr + at + 8, offsetof(struct Machine, owc_region_budget));
+    at += 12;
+  }
+  Write32(jb->addr + at + 0, offsetof(struct Machine, writeaddr));
+  Write32(jb->addr + at + 4, offsetof(struct Machine, writesize));
+  jb->index += extra;
+  jb->owc_mem_layout = true;
+  Write16(jb->addr + 4, OWC_JIT_VERSION_MEM);
   return true;
 }
 
@@ -349,6 +396,31 @@ static bool OwcJitAppendMovLoad(struct JitBlock *jb, void *fn, u64 rde,
                               fn, rde, disp, uimm0);
 }
 
+// mov [mem],r (0x089) and mov [mem],imm (0xC7 reg-field 0), widths 4/8 only
+// (the byte forms 0x088/0xC6 involve high-byte registers and never lower).
+// Mirrors the load gate; Lock is additionally excluded (LOCK MOV is #UD).
+// The latch keeps every store on the generic-call path once a pre-v3 host
+// rejected a memory-ops descriptor.
+static bool OwcJitCanInlineMovStore(u64 rde) {
+  int mop = Mopcode(rde);
+  if (g_owc_host_rejects_mem) return false;
+  if (mop == 0x0C7) {
+    if (ModrmReg(rde) != 0) return false;
+  } else if (mop != 0x089) {
+    return false;
+  }
+  return !IsModrmRegister(rde) && Eamode(rde) == XED_MODE_LONG &&
+         !Sego(rde) && !Osz(rde) && !Lock(rde) && !IsRipRelative(rde);
+}
+
+static bool OwcJitAppendMovStore(struct JitBlock *jb, void *fn, u64 rde,
+                                 i64 disp, u64 uimm0) {
+  if (!OwcJitAppendLayoutMem(jb)) return false;
+  jb->owc_mem_kinds = true;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindMovStore, kOwcJitSigM3, fn,
+                                rde, (u64)disp, uimm0);
+}
+
 bool OwcJitAppendOp(struct JitBlock *jb,
                     void (*fn)(struct Machine *, u64, i64, u64), u64 rde,
                     i64 disp, u64 uimm0) {
@@ -365,6 +437,9 @@ bool OwcJitAppendOp(struct JitBlock *jb,
   }
   if (OwcJitCanInlineMovLoad(rde)) {
     return OwcJitAppendMovLoad(jb, (void *)fn, rde, disp, uimm0);
+  }
+  if (OwcJitCanInlineMovStore(rde)) {
+    return OwcJitAppendMovStore(jb, (void *)fn, rde, disp, uimm0);
   }
   return OwcJitAppendRecord(jb, kOwcJitSigM3, (void *)fn, rde, disp, uimm0);
 }
@@ -1337,6 +1412,25 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
         }
       } else {
         FreeCompiled((uintptr_t)func);
+      }
+    } else if (jb->owc_mem_kinds && jb->virt) {
+      // Memory-ops fallback: a pre-v3 host returns -EINVAL for the 17-word
+      // layout. Latch process-wide so store-class gating turns off, and
+      // drop the hook WITHOUT blacklisting — heat rebuilds the identical
+      // path minus the store kinds (they revert to generic calls) as plain
+      // v1/v2. Cost: one failed compile + one re-warm for the FIRST
+      // store-bearing block process-wide. Region-mode attempts demote to
+      // plain tier-1 via the existing region-reject path (conservative: the
+      // host may only lack v3, but a host that old is a transient
+      // snapshot/cache pairing under lockstep vendoring).
+      STATISTIC(++owc_jit_compile_fails);
+      g_owc_host_rejects_mem = true;
+      if (jb->owc_region) {
+        OwcJitRejectRegion(jit, jb->virt);
+      } else {
+        LockJit(jit);
+        DeleteHookUnlocked(jit, jb->virt);
+        UnlockJit(jit);
       }
     } else if (jb->owc_region && jb->virt) {
       // Tier-2 fallback (plan §1 "fallback safety"): an old host returns
