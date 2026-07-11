@@ -448,6 +448,32 @@ static bool OwcJitAppendMovExt(struct JitBlock *jb, void *fn, u64 rde,
                                 rde, (u64)disp, uimm0);
 }
 
+// push/pop r64 (long mode, no Osz — the only stack width OWC guests use).
+// pop %rsp never lowers: its destination write replaces the incremented
+// rsp (stack.c OpPopZvq's Put64 ordering), which the composed fast arm
+// cannot reproduce with one register slot.
+static bool OwcJitCanInlinePush(u64 rde) {
+  int mop = Mopcode(rde);
+  if (g_owc_host_rejects_mem) return false;
+  if (mop < 0x050 || mop > 0x057) return false;
+  return Mode(rde) == XED_MODE_LONG && !Osz(rde);
+}
+
+static bool OwcJitCanInlinePop(u64 rde) {
+  int mop = Mopcode(rde);
+  if (g_owc_host_rejects_mem) return false;
+  if (mop < 0x058 || mop > 0x05F) return false;
+  return Mode(rde) == XED_MODE_LONG && !Osz(rde) && RexbSrm(rde) != 4;
+}
+
+static bool OwcJitAppendStackOp(struct JitBlock *jb, unsigned kind, void *fn,
+                                u64 rde, i64 disp, u64 uimm0) {
+  if (!OwcJitAppendLayout(jb)) return false;
+  jb->owc_mem_kinds = true;
+  return OwcJitAppendRecordKind(jb, kind, kOwcJitSigM3, fn, rde, (u64)disp,
+                                uimm0);
+}
+
 bool OwcJitAppendOp(struct JitBlock *jb,
                     void (*fn)(struct Machine *, u64, i64, u64), u64 rde,
                     i64 disp, u64 uimm0) {
@@ -470,6 +496,14 @@ bool OwcJitAppendOp(struct JitBlock *jb,
   }
   if (OwcJitCanInlineMovExt(rde)) {
     return OwcJitAppendMovExt(jb, (void *)fn, rde, disp, uimm0);
+  }
+  if (OwcJitCanInlinePush(rde)) {
+    return OwcJitAppendStackOp(jb, kOwcJitKindPush, (void *)fn, rde, disp,
+                               uimm0);
+  }
+  if (OwcJitCanInlinePop(rde)) {
+    return OwcJitAppendStackOp(jb, kOwcJitKindPop, (void *)fn, rde, disp,
+                               uimm0);
   }
   return OwcJitAppendRecord(jb, kOwcJitSigM3, (void *)fn, rde, disp, uimm0);
 }

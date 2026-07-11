@@ -324,6 +324,24 @@ enum OwcJitKind {
   // shape is still latched on compile failure like kind 22, so hosts that
   // reject the descriptor never blacklist store/load-extended paths).
   kOwcJitKindMovExtLoad = 23,
+  // push r64 (0x050-0x057) / pop r64 (0x058-0x05F), long mode, no Osz.
+  // args = (rde, disp, uimm0) with fn = OpPushZvq/OpPopZvq, so old hosts
+  // execute the record as an exact generic call; the register is decoded
+  // from RexbSrm on the host. Lowering (mirrors stack.c PushN/PopN, which
+  // use AccessRam WITHOUT SetWriteAddr/SetReadAddr or reserving — so the
+  // fast arms carry NO bookkeeping): push computes a = rsp-8, performs a
+  // kind-22-style guarded store of the ORIGINAL register value (push %rsp
+  // stores the pre-decrement value) and only commits rsp = a after the
+  // fast-path store retires — a faulted push takes the helper, which redoes
+  // everything including the rsp update, exactly like the interpreter. pop
+  // mirrors with a guarded load then rsp += 8; pop %rsp never lowers (its
+  // destination write would clobber the incremented rsp). The store guard
+  // requires RW|XD like kind 22 — strictly conservative: blink's own push
+  // path checks only PAGE_U and performs no SMC enqueue, so every fast-arm
+  // refusal lands in a helper with identical semantics. Same latch
+  // discipline as kinds 22/23; 12-word layout suffices.
+  kOwcJitKindPush = 24,
+  kOwcJitKindPop = 25,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
