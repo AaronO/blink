@@ -448,6 +448,17 @@ static bool OwcJitAppendMovLoad(struct JitBlock *jb, void *fn, u64 rde,
                               fn, rde, disp, uimm0);
 }
 
+int OwcJitAppendAluMem(struct JitBlock *jb, void *fn, u64 rde, i64 disp,
+                       u64 uimm0) {
+  if (g_owc_host_rejects_mem) return 0;
+  if (!OwcJitAppendLayout(jb)) return -1;
+  jb->owc_mem_kinds = true;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindAluMem, kOwcJitSigM3, fn, rde,
+                                (u64)disp, uimm0)
+             ? 1
+             : -1;
+}
+
 // mov [mem],r (0x089) and mov [mem],imm (0xC7 reg-field 0), widths 4/8 only
 // (the byte forms 0x088/0xC6 involve high-byte registers and never lower).
 // Mirrors the load gate; Lock is additionally excluded (LOCK MOV is #UD).

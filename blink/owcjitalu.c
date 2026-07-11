@@ -144,6 +144,15 @@ static bool AluLowerDisabled(void) {
   return off;
 }
 
+static bool AluMemLowerDisabled(void) {
+  static int off = -1;
+  if (off < 0) {
+    const char *s = getenv("OWC_JIT_NO_ALU_MEM");
+    off = s && *s && strcmp(s, "0") != 0;
+  }
+  return off;
+}
+
 // M3 fallback for kOwcJitKindAluReg records: exact same state effect as the
 // host's direct lowering (result only, no flag writes — liveness proved the
 // clobbered flags dead at record time). See owcjit.h for the control word.
@@ -956,6 +965,19 @@ int OwcJitTryAppendAluReg(P) {
   if ((shifted = TryAppendBitscan(A, jb))) return shifted;
   if ((shifted = TryAppendCmpTest(A, jb))) return shifted;
   if ((shifted = TryAppendGrp3(A, jb))) return shifted;
+  // First memory-ALU tranche: the compute_mix-dominant flag-dead
+  // add r32/r64,[base+index*scale+disp]. The host can reuse its guarded-load
+  // body, while the carried OwcOpAluRegRmJust keeps old-host execution exact.
+  if (Mopcode(rde) == 0x003 && !IsModrmRegister(rde) &&
+      Eamode(rde) == XED_MODE_LONG && !Sego(rde) && !IsRipRelative(rde) &&
+      !AluMemLowerDisabled()) {
+    clob = GetFlagClobbers(rde) & STATUS_FLAGS;
+    if (GetNeededFlags(m, m->ip, clob) != 0) return 0;
+    shifted = OwcJitAppendAluMem(jb, (void *)OwcOpAluRegRmJust, rde, disp,
+                                 uimm0);
+    if (shifted > 0) jb->owc_flags_stale |= (u32)clob;
+    return shifted;
+  }
   switch (Mopcode(rde)) {
     case 0x001:  // add rm,r
     case 0x009:  // or  rm,r

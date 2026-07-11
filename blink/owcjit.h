@@ -463,6 +463,13 @@ enum OwcJitKind {
   // is guard-required clear) and sets RCX = 0; EFLAGS are untouched (movs/
   // stos never write flags).
   kOwcJitKindRepString = 28,
+  // Guarded flag-dead memory-source ADD: add r32/r64,[mem] (0x003), long
+  // mode / 64-bit address size, no segment or operand-size override, lock,
+  // or RIP-relative addressing. Emitted only after GetNeededFlags proves all
+  // ADD status flags dead. args = raw (rde, disp, uimm0), and fn is the exact
+  // OwcOpAluRegRmJust fallback selected today. The record carries the normal
+  // read-side layout and participates in the existing memory-kind latch.
+  kOwcJitKindAluMem = 29,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
@@ -548,6 +555,9 @@ bool OwcJitEvalCc(u32, unsigned);  // owcjitalu.c
 // Returns 1 if the op was appended as a lowered flag-dead register-ALU or
 // shift record, -1 if appending failed, 0 if the op does not qualify.
 int OwcJitTryAppendAluReg(struct Machine *, u64 rde, i64 disp, u64 uimm0);
+// Returns 1 when kind 29 was appended, 0 when an older host latched memory
+// kinds off, and -1 on descriptor allocation / append failure.
+int OwcJitAppendAluMem(struct JitBlock *, void *, u64, i64, u64);
 // Stage-2 lazy flags (owcjitflags.c): region-only cmp/test/flag-live-ALU
 // records (kinds 16/17/18) plus their full-flags fallbacks and the
 // address-taken cold-path materialization helper the host calls at side

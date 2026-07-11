@@ -18,6 +18,7 @@
 
 struct OwcJitMockRecord {
   u8 sig;
+  u8 kind;
   void *fn;
   u64 args[3];
 };
@@ -343,10 +344,11 @@ static size_t OwcJitMockRecordSize(unsigned sig) {
 
 static int OwcJitMockDecode(struct OwcJitMockBlock **out, const u8 *p,
                             size_t len, unsigned slot) {
-  u8 sig;
+  u8 kind, sig;
   u32 key;
   void *fn;
   unsigned i, j, nargs, nrecords, version;
+  bool has_layout = false;
   size_t off, need, size;
   struct OwcJitMockBlock *block;
   if (len < 8) return -EINVAL;
@@ -364,6 +366,7 @@ static int OwcJitMockDecode(struct OwcJitMockBlock **out, const u8 *p,
   for (i = 0; i < nrecords; ++i) {
     if (off + 6 > len) goto Malformed;
     sig = p[off + 0];
+    kind = p[off + 1];
     // The kind byte is a lowering hint. This mock deliberately behaves like
     // an old host for v0 records, while v1 structural records retain zero.
     if (sig > kOwcJitSigM3 && p[off + 1]) goto Malformed;
@@ -374,13 +377,22 @@ static int OwcJitMockDecode(struct OwcJitMockBlock **out, const u8 *p,
     if (sig == kOwcJitSigLayout) {
       if (key) goto Malformed;
       block->records[i].sig = sig;
+      has_layout = true;
       off += need;
       continue;
+    }
+    // Focused producer-contract check for kind 29. The mock still executes
+    // its carried helper like an old host; it only verifies that the new
+    // producer supplied the M3 fallback shape and preceding read layout.
+    if (kind == kOwcJitKindAluMem &&
+        (sig != kOwcJitSigM3 || !has_layout)) {
+      goto Malformed;
     }
     if (!(fn = OwcJitMockLookupFunction(key))) goto Malformed;
     nargs = sig == kOwcJitSigMovLoad ? 3 : sig;
     block->records[i].sig =
         sig == kOwcJitSigMovLoad ? kOwcJitSigM3 : sig;
+    block->records[i].kind = kind;
     block->records[i].fn = fn;
     for (j = 0; j < nargs; ++j) {
       block->records[i].args[j] = Read64(p + off + 6 + j * 8);
