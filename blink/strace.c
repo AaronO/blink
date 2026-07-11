@@ -39,6 +39,30 @@
 #include "blink/thread.h"
 #include "blink/util.h"
 
+#ifdef OWC_WASM
+// Zig's freestanding wasm32 libc omits these helpers. Strace's sockaddr
+// formatter is their only OWC caller, so keep the compatibility shim local.
+#undef htons
+#define htons(x) \
+  ((uint16_t)((((uint16_t)(x) & 0xff) << 8) | ((uint16_t)(x) >> 8)))
+static const char *OwcInetNtop(int af, const void *src, char *dst,
+                               size_t size) {
+  const unsigned char *b = (const unsigned char *)src;
+  if (af == AF_INET_LINUX) {
+    snprintf(dst, size, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+  } else {
+    size_t i, n = 0;
+    for (i = 0; i < 16 && n + 6 < size; i += 2) {
+      n += snprintf(dst + n, size - n, "%s%02x%02x", i ? ":" : "", b[i],
+                    b[i + 1]);
+    }
+  }
+  return dst;
+}
+#undef inet_ntop
+#define inet_ntop OwcInetNtop
+#endif
+
 #define APPEND(...) bi += snprintf(bp + bi, bi > bn ? 0 : bn - bi, __VA_ARGS__)
 
 struct MagicNumber {

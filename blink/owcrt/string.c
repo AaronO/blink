@@ -77,6 +77,14 @@ char *strcpy(char *restrict d, const char *restrict s) {
   return r;
 }
 
+char *stpcpy(char *restrict d, const char *restrict s) {
+  while ((*d = *s)) {
+    ++d;
+    ++s;
+  }
+  return d;
+}
+
 char *strncpy(char *restrict d, const char *restrict s, size_t n) {
   char *r = d;
   while (n && *s) {
