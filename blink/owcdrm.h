@@ -54,6 +54,7 @@ struct Machine;
 #define OWC_DRM_NR_SET_CLIENT_CAP     0x0d
 #define OWC_DRM_NR_PRIME_HANDLE_TO_FD 0x2d
 #define OWC_DRM_NR_PRIME_FD_TO_HANDLE 0x2e
+#define OWC_DRM_CLOEXEC               0x01
 // virtgpu (DRM_COMMAND_BASE + n)
 #define OWC_VIRTGPU_NR_MAP                (OWC_DRM_COMMAND_BASE + 0x01)
 #define OWC_VIRTGPU_NR_EXECBUFFER         (OWC_DRM_COMMAND_BASE + 0x02)

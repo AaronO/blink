@@ -368,7 +368,8 @@ static int OwcDrmPrimeHandleToFd(struct Machine *m, struct OwcDrmFd *drm,
     unassert(!VfsFreeInfo(info));
     return -1;
   }
-  oflags = O_RDWR | ((Read32(arg + 4) & O_CLOEXEC) ? O_CLOEXEC : 0);
+  oflags = O_RDWR |
+           ((Read32(arg + 4) & OWC_DRM_CLOEXEC) ? O_CLOEXEC : 0);
   LOCK(&m->system->fds.lock);
   if ((fd = OwcAddVfsGuestFdLocked(m->system, vfsfd, oflags))) {
     guestfd = FdGuestFd(fd);
