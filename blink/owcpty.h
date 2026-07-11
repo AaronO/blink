@@ -19,7 +19,7 @@
 // through blink's struct Fd machinery with a dedicated FdCb (kFdCbOwcPty):
 // each *open* allocates a registry entry keyed by a globally unique token
 // stored in fd->fildes, so dup()/dup2()/fork()/exec() — which all go
-// through ShareFd() and preserve fd->fildes + fd->cb + owc_refcount —
+// through ShareFd() and preserve fd->fildes + fd->cb + owc_ofd —
 // share the same endpoint, and CloseFd() calls kFdCbOwcPty.close(key)
 // exactly once when the last reference goes away. Keys start at
 // OWC_PTY_KEY_BASE, far above any guest fd number or VFS fd, so they can

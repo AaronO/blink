@@ -36,6 +36,29 @@
 #include "blink/thread.h"
 #include "blink/vfs.h"
 
+#ifdef OWC_WASM
+static u64 g_owc_next_ofd_id = 1;
+
+int FdOflags(const struct Fd *fd) {
+  return (fd->oflags & O_CLOEXEC) | fd->owc_ofd->status_flags;
+}
+
+void SetFdStatusFlags(struct Fd *fd, int clear, int set) {
+  fd->owc_ofd->status_flags =
+      (fd->owc_ofd->status_flags & ~clear) | set;
+}
+
+void OwcRetainOpenFileDescription(struct OwcOpenFileDescription *ofd) {
+  unassert(ofd && ofd->refs > 0);
+  ++ofd->refs;
+}
+
+void OwcReleaseOpenFileDescription(struct OwcOpenFileDescription *ofd) {
+  unassert(ofd && ofd->refs > 0);
+  if (!--ofd->refs) free(ofd);
+}
+#endif
+
 void InitFds(struct Fds *fds) {
   fds->list = 0;
   unassert(!pthread_mutex_init(&fds->lock, 0));
@@ -50,7 +73,17 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
       fd->fildes = fildes;
       fd->oflags = oflags;
 #ifdef OWC_WASM
+      if (!(fd->owc_ofd =
+                (struct OwcOpenFileDescription *)calloc(1, sizeof(*fd->owc_ofd)))) {
+        free(fd);
+        return 0;
+      }
       fd->owc_guestfd = fildes;
+      fd->owc_ofd->refs = 1;
+      fd->owc_ofd->descriptors = 1;
+      fd->owc_ofd->status_flags = oflags & ~O_CLOEXEC;
+      fd->owc_ofd->id = g_owc_next_ofd_id++;
+      fd->owc_ofd->alive = true;
 #endif
       unassert(!pthread_mutex_init(&fd->lock, 0));
       dll_make_first(&fds->list, &fd->elem);
@@ -86,16 +119,11 @@ struct Fd *ShareFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
     fd2->cb = fd->cb;
     fd2->dirstream = fd->dirstream;
 #ifdef OWC_WASM
-    if (!fd->owc_refcount) {
-      if (!(fd->owc_refcount = (int *)malloc(sizeof(*fd->owc_refcount)))) {
-        dll_remove(&fds->list, &fd2->elem);
-        FreeFd(fd2);
-        return 0;
-      }
-      *fd->owc_refcount = 1;
-    }
-    fd2->owc_refcount = fd->owc_refcount;
-    ++*fd->owc_refcount;
+    --fd2->owc_ofd->descriptors;
+    OwcReleaseOpenFileDescription(fd2->owc_ofd);
+    fd2->owc_ofd = fd->owc_ofd;
+    OwcRetainOpenFileDescription(fd2->owc_ofd);
+    ++fd2->owc_ofd->descriptors;
 #endif
   }
   return fd2;
@@ -140,6 +168,13 @@ int CountFds(struct Fds *fds) {
 
 void FreeFd(struct Fd *fd) {
   if (fd) {
+#ifdef OWC_WASM
+    if (fd->owc_ofd) {
+      unassert(fd->owc_ofd->descriptors > 0);
+      --fd->owc_ofd->descriptors;
+      OwcReleaseOpenFileDescription(fd->owc_ofd);
+    }
+#endif
     unassert(!pthread_mutex_destroy(&fd->lock));
     free(fd->path);
     free(fd);
@@ -148,12 +183,22 @@ void FreeFd(struct Fd *fd) {
 
 int CloseFd(struct Fd *fd) {
   int rc = 0;
+#ifdef OWC_WASM
+  bool last;
+  struct OwcOpenFileDescription *ofd;
+#endif
   if (!fd) return 0;
 #ifdef OWC_WASM
-  if (fd->owc_refcount && --*fd->owc_refcount) {
+  ofd = fd->owc_ofd;
+  unassert(ofd && ofd->descriptors > 0);
+  last = !--ofd->descriptors;
+  if (!last) {
+    fd->owc_ofd = 0;
+    OwcReleaseOpenFileDescription(ofd);
     FreeFd(fd);
     return 0;
   }
+  ofd->alive = false;
 #endif
   unassert(fd->cb);
   if (fd->dirstream) {
@@ -162,7 +207,8 @@ int CloseFd(struct Fd *fd) {
     rc = fd->cb->close(fd->fildes);
   }
 #ifdef OWC_WASM
-  if (fd->owc_refcount) free(fd->owc_refcount);
+  fd->owc_ofd = 0;
+  OwcReleaseOpenFileDescription(ofd);
 #endif
   FreeFd(fd);
   return rc;

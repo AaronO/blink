@@ -267,6 +267,18 @@ struct OpCache {
   u64 icache[512][kInstructionBytes / 8];
 };
 
+#ifdef OWC_WASM
+struct OwcPendingSignalRecord {
+  int sig;
+  int code;
+  int pid;
+  int uid;
+  int status;
+  u64 value;
+  struct OwcPendingSignalRecord *next;
+};
+#endif
+
 struct System {
   struct XedMachineMode mode;
   bool dlab;
@@ -495,6 +507,8 @@ struct Machine {               //
   struct SmcQueue smcqueue;              //
   struct OpCache opcache[1];             //
 #ifdef OWC_WASM
+  struct OwcPendingSignalRecord *owc_signal_head[64];
+  struct OwcPendingSignalRecord **owc_signal_tail[64];
   bool owc_spawn_probe_pending;          //
   bool owc_spawn_probe_active;           //
   int owc_spawn_probe_pid;               //

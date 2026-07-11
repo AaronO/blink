@@ -40,6 +40,7 @@
 #include "blink/owcshm.h"
 #include "blink/pml4t.h"
 #include "blink/random.h"
+#include "blink/signal.h"
 #include "blink/thread.h"
 #include "blink/timespec.h"
 #include "blink/types.h"
@@ -312,6 +313,9 @@ static void FreeMachineUnlocked(struct Machine *m) {
   CollectGarbage(m, 0);
   free(m->pagelocks.p);
   free(m->freelist.p);
+#ifdef OWC_WASM
+  OwcFreePendingSignals(m);
+#endif
   free(m);
   if (g_machine == m) {
     g_machine = 0;
@@ -452,6 +456,8 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
     m->stashaddr = 0;
     m->signals = 0;
 #ifdef OWC_WASM
+    memset(m->owc_signal_head, 0, sizeof(m->owc_signal_head));
+    memset(m->owc_signal_tail, 0, sizeof(m->owc_signal_tail));
     m->owc_spawn_probe_pending = false;
     m->owc_spawn_probe_active = false;
     m->owc_spawn_probe_pid = 0;

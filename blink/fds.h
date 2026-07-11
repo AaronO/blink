@@ -17,6 +17,16 @@
 
 struct winsize;
 
+#ifdef OWC_WASM
+struct OwcOpenFileDescription {
+  int refs;              // descriptors plus epoll registrations
+  int descriptors;       // live numeric descriptors across Systems
+  int status_flags;      // open-file status flags shared by dup/fork
+  u64 id;                // never reused identity
+  bool alive;            // false after the last descriptor closes
+};
+#endif
+
 struct FdCb {
   int (*close)(int);
   ssize_t (*readv)(int, const struct iovec *, int);
@@ -40,7 +50,7 @@ struct Fd {
   char *path;
 #ifdef OWC_WASM
   int owc_guestfd;
-  int *owc_refcount;
+  struct OwcOpenFileDescription *owc_ofd;
 #endif
   union {
     struct sockaddr sa;
@@ -60,9 +70,19 @@ extern const struct FdCb kFdCbHost;
 static inline int FdGuestFd(const struct Fd *fd) {
   return fd->owc_guestfd;
 }
+int FdOflags(const struct Fd *);
+void SetFdStatusFlags(struct Fd *, int, int);
+void OwcRetainOpenFileDescription(struct OwcOpenFileDescription *);
+void OwcReleaseOpenFileDescription(struct OwcOpenFileDescription *);
 #else
 static inline int FdGuestFd(const struct Fd *fd) {
   return fd->fildes;
+}
+static inline int FdOflags(const struct Fd *fd) {
+  return fd->oflags;
+}
+static inline void SetFdStatusFlags(struct Fd *fd, int clear, int set) {
+  fd->oflags = (fd->oflags & ~clear) | set;
 }
 #endif
 

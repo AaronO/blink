@@ -242,7 +242,11 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
   // look for a pending signal that isn't currently masked
   while ((signals = m->signals & ~m->sigmask)) {
     sig = bsr(signals) + 1;
+#ifdef OWC_WASM
+    OwcPopPendingSignal(m, sig, 0);
+#else
     m->signals &= ~((u64)1 << (sig - 1));
+#endif
     handler = Read64(m->system->hands[sig - 1].handler);
     if (handler == SIG_DFL_LINUX) {
       if (IsSignalIgnoredByDefault(sig)) {
@@ -279,13 +283,90 @@ int ConsumeSignal(struct Machine *m, int *delivered, bool *restart) {
 }
 
 void EnqueueSignal(struct Machine *m, int sig) {
+#ifdef OWC_WASM
+  EnqueueSignalInfo(m, sig, SI_KERNEL_LINUX, 0, 0, 0, 0);
+#else
   if (m && (1 <= sig && sig <= 64)) {
     m->signals |= 1ul << (sig - 1);
     if ((m->signals & ~m->sigmask)) {
       atomic_store_explicit(&m->attention, true, memory_order_release);
     }
   }
+#endif
 }
+
+#ifdef OWC_WASM
+void EnqueueSignalInfo(struct Machine *m, int sig, int code, int pid, int uid,
+                       u64 value, int status) {
+  struct OwcPendingSignalRecord *record;
+  u64 bit;
+  if (!m || sig < 1 || sig > 64) return;
+  bit = (u64)1 << (sig - 1);
+  // Standard signals coalesce; realtime signals retain every record FIFO.
+  if (sig < SIGRTMIN_LINUX && (m->signals & bit)) return;
+  if ((record = (struct OwcPendingSignalRecord *)calloc(1, sizeof(*record)))) {
+    record->sig = sig;
+    record->code = code;
+    record->pid = pid;
+    record->uid = uid;
+    record->value = value;
+    record->status = status;
+    if (!m->owc_signal_tail[sig - 1]) {
+      m->owc_signal_tail[sig - 1] = &m->owc_signal_head[sig - 1];
+    }
+    *m->owc_signal_tail[sig - 1] = record;
+    m->owc_signal_tail[sig - 1] = &record->next;
+  }
+  m->signals |= bit;
+  if (m->signals & ~m->sigmask) {
+    atomic_store_explicit(&m->attention, true, memory_order_release);
+  }
+}
+
+bool OwcPopPendingSignal(struct Machine *m, int sig,
+                         struct OwcPendingSignalRecord *out) {
+  struct OwcPendingSignalRecord *record;
+  u64 bit;
+  if (!m || sig < 1 || sig > 64) return false;
+  bit = (u64)1 << (sig - 1);
+  if (!(m->signals & bit)) return false;
+  record = m->owc_signal_head[sig - 1];
+  if (out) {
+    memset(out, 0, sizeof(*out));
+    out->sig = sig;
+    out->code = SI_KERNEL_LINUX;
+    if (record) {
+      out->code = record->code;
+      out->pid = record->pid;
+      out->uid = record->uid;
+      out->status = record->status;
+      out->value = record->value;
+    }
+  }
+  if (record) {
+    m->owc_signal_head[sig - 1] = record->next;
+    free(record);
+  }
+  if (!m->owc_signal_head[sig - 1]) {
+    m->owc_signal_tail[sig - 1] = 0;
+    m->signals &= ~bit;
+  }
+  return true;
+}
+
+void OwcFreePendingSignals(struct Machine *m) {
+  int sig;
+  struct OwcPendingSignalRecord *record, *next;
+  for (sig = 0; sig < 64; ++sig) {
+    for (record = m->owc_signal_head[sig]; record; record = next) {
+      next = record->next;
+      free(record);
+    }
+    m->owc_signal_head[sig] = 0;
+    m->owc_signal_tail[sig] = 0;
+  }
+}
+#endif
 
 // returns true if m has a pending unmasked signal whose disposition
 // would actually do something (run a handler or terminate), i.e. it

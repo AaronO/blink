@@ -346,11 +346,7 @@ static int OwcPtyIoctl(struct Machine *m, struct Fd *fd, u64 request,
       return 0;
     case FIONBIO_LINUX:
       if (!(q = (const u8 *)SchlepR(m, addr, 4))) return -1;
-      if (Read32(q)) {
-        fd->oflags |= O_NDELAY;
-      } else {
-        fd->oflags &= ~O_NDELAY;
-      }
+      SetFdStatusFlags(fd, O_NDELAY, Read32(q) ? O_NDELAY : 0);
       return 0;
     case TCSBRK_LINUX:
     case TCXONC_LINUX:
