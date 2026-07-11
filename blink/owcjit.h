@@ -314,6 +314,16 @@ enum OwcJitKind {
   // stores uimm0 verbatim (the decoder already sign-extended the r64 form).
   // Requires the v3 (17-word) layout, hence the version bump + latch.
   kOwcJitKindMovStore = 22,
+  // Guarded extending load: movzx/movsx/movslq (0x1B6/0x1B7/0x1BE/0x1BF/
+  // 0x063) memory forms, same gates and guard as the sig-4 MOV load, final
+  // load op is a byte/word/dword read extended per the opcode (+ the
+  // WriteRegister width rule: r32 destinations zero-extend). args =
+  // (rde, disp, uimm0), fn = the original helper, so old hosts execute the
+  // record as an exact generic call. Read-side bookkeeping only — the
+  // 12-word layout suffices and descriptors stay v1/v2 (the layout-bearing
+  // shape is still latched on compile failure like kind 22, so hosts that
+  // reject the descriptor never blacklist store/load-extended paths).
+  kOwcJitKindMovExtLoad = 23,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):

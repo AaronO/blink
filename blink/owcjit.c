@@ -421,6 +421,33 @@ static bool OwcJitAppendMovStore(struct JitBlock *jb, void *fn, u64 rde,
                                 rde, (u64)disp, uimm0);
 }
 
+// movzx/movsx/movslq memory forms — the sig-4 load gate with the extending
+// opcodes. Byte/word REGISTER sources never reach here (memory form only),
+// so high-byte register aliasing is not a concern; the 16-bit destination
+// forms are excluded by !Osz. Kind-23 records are individually old-host-safe
+// (unknown kind ⇒ generic call of the original helper), but the layout-
+// bearing descriptor shape can still be rejected by very old hosts, so the
+// same latch discipline as kind 22 applies.
+static bool OwcJitCanInlineMovExt(u64 rde) {
+  int mop;
+  if (g_owc_host_rejects_mem) return false;
+  mop = Mopcode(rde);
+  if (mop != 0x1B6 && mop != 0x1B7 && mop != 0x1BE && mop != 0x1BF &&
+      mop != 0x063) {
+    return false;
+  }
+  return !IsModrmRegister(rde) && Eamode(rde) == XED_MODE_LONG &&
+         !Sego(rde) && !Osz(rde) && !IsRipRelative(rde);
+}
+
+static bool OwcJitAppendMovExt(struct JitBlock *jb, void *fn, u64 rde,
+                               i64 disp, u64 uimm0) {
+  if (!OwcJitAppendLayout(jb)) return false;
+  jb->owc_mem_kinds = true;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindMovExtLoad, kOwcJitSigM3, fn,
+                                rde, (u64)disp, uimm0);
+}
+
 bool OwcJitAppendOp(struct JitBlock *jb,
                     void (*fn)(struct Machine *, u64, i64, u64), u64 rde,
                     i64 disp, u64 uimm0) {
@@ -440,6 +467,9 @@ bool OwcJitAppendOp(struct JitBlock *jb,
   }
   if (OwcJitCanInlineMovStore(rde)) {
     return OwcJitAppendMovStore(jb, (void *)fn, rde, disp, uimm0);
+  }
+  if (OwcJitCanInlineMovExt(rde)) {
+    return OwcJitAppendMovExt(jb, (void *)fn, rde, disp, uimm0);
   }
   return OwcJitAppendRecord(jb, kOwcJitSigM3, (void *)fn, rde, disp, uimm0);
 }
