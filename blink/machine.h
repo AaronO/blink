@@ -420,6 +420,10 @@ void OwcVaTraceDump(struct System *);
 #define OWC_DM_R 1
 #define OWC_DM_W 2
 
+// mmaps at least this large are placed directly in the paged zone above
+// the window (SysMmapImpl) so one giant reservation cannot consume it.
+#define OWC_DM_BIG_MMAP_BYTES (64ull << 20)
+
 bool OwcDmEnabled(void);
 u64 OwcDmWindowBytes(void);
 int OwcDmMaybeClaim(struct System *);

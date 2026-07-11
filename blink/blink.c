@@ -415,10 +415,18 @@ int main(int argc, char *argv[]) {
   // for bun, the largest). FindVirtual still climbs past the window into
   // the paged zone when it fills or when reservations are huge (Go/JSC
   // GiB-class arenas), so nothing above the window ever breaks.
+  //
+  // FLAG_automapend stays at FLAG_vaspace (InitMap's degenerate-window
+  // fix), NOT the window ceiling: SysMmapImpl wraps the automap cursor
+  // back to FLAG_automapstart when it passes FLAG_automapend, and with
+  // the ceiling as the bound every mmap after the window filled re-walked
+  // the entire full window from automapstart (FindVirtual is a linear
+  // probe) — measured as mmap_storm 50000 going 0.28 s -> 1.0 s (+288 %).
+  // With the vaspace bound the cursor simply advances into the paged zone
+  // when the window fills — the design's graceful-overflow policy.
   if (OwcDmEnabled()) {
     FLAG_stacktop = OwcDmWindowBytes();
     FLAG_automapstart = OwcDmWindowBytes() / 2;
-    FLAG_automapend = OwcDmWindowBytes();
   }
 #ifdef OWC_JIT
   FLAG_nojit = getenv("BLINK_DISABLE_JIT") != 0;

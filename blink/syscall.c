@@ -4384,7 +4384,23 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
     goto CreateTheMap;
   }
   if ((!virt || !IsFullyUnmapped(m->system, virt, size))) {
-    if ((virt = FindVirtual(m->system, m->system->automap, size)) == -1) {
+    i64 searchstart = m->system->automap;
+#ifdef OWC_WASM
+    // Direct-map big-mmap refinement (plan section 2.1): GiB-class
+    // reservations (Go arenas, JSC gigacage) are placed directly in the
+    // paged zone above the window instead of consuming — or straddling —
+    // the direct window, and they do not advance the small-mmap cursor.
+    // FindVirtual's probe is O(#mappings) at this granularity because
+    // unmapped upper levels advance it by whole table strides.
+    if (m->system->dm_base && (u64)size >= OWC_DM_BIG_MMAP_BYTES) {
+      if ((virt = FindVirtual(m->system, m->system->dm_ceil, size)) == -1) {
+        goto Finished;
+      }
+      STATISTIC(++dm_big_mmap_paged);
+      goto CreateTheMap;
+    }
+#endif
+    if ((virt = FindVirtual(m->system, searchstart, size)) == -1) {
       goto Finished;
     }
     newautomap = ROUNDUP(virt + size, FLAG_pagesize);
