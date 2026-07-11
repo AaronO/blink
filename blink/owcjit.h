@@ -31,6 +31,16 @@
 // WITHOUT blacklisting, so heat rebuilds the identical records as v3/v2/v1
 // (TLB guards keep working against direct-mode PTEs — Phase-1 encoding).
 #define OWC_JIT_VERSION_DM 4
+// Generation-based guard-hoisting descriptor (region JIT only): the layout
+// record grows to 21 words — dm_generation Machine offset appended after
+// the v4 words (word 20). Emitted ONLY for region paths on a direct-mapped
+// System (jb->owc_region && jb->owc_dm); tier-1 (non-region) direct-mode
+// blocks keep emitting the plain v4 form — hoisting a per-access guard only
+// pays off across loop iterations. A pre-v5 host returns -EINVAL; FinishJit
+// latches g_owc_host_rejects_gen process-wide and deletes the hook WITHOUT
+// blacklisting, so heat rebuilds the identical region as v4 (per-access
+// window/bitmap guards, no hoisting — still correct, just not hoisted).
+#define OWC_JIT_VERSION_GEN 5
 #define OWC_JIT_LAYOUT_WORDS   12
 // v2 layout appends flags/attention/region-budget offsets (words 12..14).
 #define OWC_JIT_REGION_LAYOUT_WORDS 15
@@ -39,6 +49,8 @@
 #define OWC_JIT_MEM_LAYOUT_WORDS 17
 // v4 layout appends dm_base/dm_flags offsets + the dm_ceil value (17..19).
 #define OWC_JIT_DM_LAYOUT_WORDS 20
+// v5 layout appends the dm_generation Machine offset (word 20).
+#define OWC_JIT_GEN_LAYOUT_WORDS 21
 #define OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER (1ull << 63)
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
@@ -443,6 +455,10 @@ enum OwcJitLayoutWord {
   kOwcJitLayoutDmBase,
   kOwcJitLayoutDmFlags,
   kOwcJitLayoutDmCeil,
+  // v5 (generation-hoisting) extension word — only present in the 21-word
+  // form, region paths only. Machine offset of dm_generation (mirror of
+  // the System's guard-hoisting generation counter).
+  kOwcJitLayoutDmGeneration,
 };
 
 #ifdef OWC_JIT_MOCK

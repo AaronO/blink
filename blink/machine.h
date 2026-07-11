@@ -4,6 +4,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __COSMOPOLITAN__
 #define _COSMO_SOURCE
@@ -395,10 +396,52 @@ struct System {
   u8 *dm_base;   // partition base; 0 => this System runs fully paged
   u8 *dm_flags;  // one byte per window page (OWC_DM_R / OWC_DM_W)
   u64 dm_ceil;   // window size in bytes (guest VAs < dm_ceil are direct)
+  // ── generation-based guard hoisting (region JIT; OWC_DIRECT_MAP=1) ──
+  // Bumped by OwcDmBumpGeneration() on EVERY event that can change page
+  // protection or mapping state for this System's window. A region body
+  // (blink owcjit.c producer + owc encoder.ts lowering) snapshots this
+  // counter at region entry, validates each guarded page's window/bitmap
+  // predicate exactly once, and re-checks the counter at the loop back
+  // edge instead of the per-access bitmap test. Complete enumeration of
+  // bump sites (soundness argument: sound iff this list is exhaustive):
+  //   1. OwcDmSyncByte() — the single choke point already visited by every
+  //      PTE mutation that can affect a window page: ReserveVirtual (new
+  //      mapping over a window range, incl. re-mapping existing VAs),
+  //      HandlePageFault (lazy commit of a PAGE_RSRV window page),
+  //      ProtectVirtual (mprotect — the exec<->non-exec / RW toggles that
+  //      also drive ResetJitPage), FreeVirtual/RemoveVirtual (unmap zeros
+  //      the byte). One bump call inside OwcDmSyncByte covers all four.
+  //   2. ResetJitPage() (owcjit.c) — SMC flush / mmap-exec transitions.
+  //      Belt-and-suspenders: XD-bit flips already route through (1), but
+  //      a region that cached a page as fast-writable must also see any
+  //      JIT-invalidating event that touched it, so this is bumped
+  //      independently rather than assumed subsumed.
+  //   3. OwcDmMaybeClaim() / OwcDmRelease() (memorymalloc.c) — partition
+  //      claim/release changes dm_base itself (every cached host address
+  //      in a region is derived from dm_base), so both edges bump.
+  //   4. fork(): the child System is freshly allocated (NewSystem zeroes
+  //      it), so it starts its OWN generation at 0 — never inherited from
+  //      the parent. A region body compiled against the parent's
+  //      generation can never mistake a freshly-forked child's window for
+  //      the parent's (the existing `dm_flags != 0` null-Machine guard
+  //      handles a paged child; a DIRECT child's distinct dm_generation,
+  //      reset by its own OwcDmMaybeClaim claim-bump, handles the direct
+  //      case).
+  // Deliberately NOT bumped (would be sound but wasteful): pure syscalls
+  // that cannot mutate a PTE or the JIT page table (read/write/getpid/...).
+  u64 dm_generation;
 #endif
 };
 
 #ifdef OWC_WASM
+// Recovers the owning System from its embedded `jit` member (struct Jit is
+// a value field, not a pointer — see `struct Jit jit;` in struct System).
+// Used by ResetJitPage (owcjit.c) to bump dm_generation without threading
+// a System* through the Jit-only call sites in memory.c/op101.c/smc.c.
+static inline struct System *OwcSystemFromJit(struct Jit *jit) {
+  return (struct System *)((char *)jit - offsetof(struct System, jit));
+}
+
 static inline int OwcSystemSid(const struct System *s) {
   return s->owc_sid > 0 ? s->owc_sid : s->pid;
 }
@@ -439,12 +482,27 @@ static inline u8 OwcDmByteFromPte(u64 entry) {
   return f;
 }
 
+// Bumps the System's guard-hoisting generation counter. Single host thread
+// + cooperative scheduling means this is never contended (no atomics
+// needed): a region body can only observe the counter change between its
+// own back-edge checks, never mid-instruction. Wraps at 2^64 — a region
+// would need to run 2^64 back edges between polls to alias, which is not
+// reachable (the per-entry budget bounds iterations far below that).
+static inline void OwcDmBumpGeneration(struct System *s) {
+  s->dm_generation++;
+}
+
 // Recomputes the derived bitmap byte for one window page after its PTE
 // changed to `entry` (0 == unmapped). Callers pass every PTE store that
 // can affect a window page; no-op for paged Systems and out-of-window VAs.
+// Also the generation-bump choke point for every mapping/protection change
+// that reaches a window page (ReserveVirtual, HandlePageFault,
+// ProtectVirtual, FreeVirtual/RemoveVirtual all funnel through here) — see
+// the dm_generation comment on struct System for the complete enumeration.
 static inline void OwcDmSyncByte(struct System *s, i64 virt, u64 entry) {
   if (s->dm_flags && (u64)virt < s->dm_ceil) {
     s->dm_flags[(u64)virt >> 12] = OwcDmByteFromPte(entry);
+    OwcDmBumpGeneration(s);
   }
 }
 #endif
@@ -601,6 +659,11 @@ struct Machine {               //
   u8 *dm_base;                           //
   u8 *dm_flags;                          //
   u64 dm_ceil;                           //
+  // Mirror of the System's dm_generation (see struct System). Synced by
+  // OwcDmSyncMachines/OwcCopyMachineForFork alongside dm_base/dm_flags/
+  // dm_ceil. The OJIT v5 layout addresses this field for region-body
+  // generation snapshot/recheck.
+  u64 dm_generation;                     //
 #endif
 #ifdef OWC_JIT
   // Tier-2 region loop budget: generated region code loads this at entry and

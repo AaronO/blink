@@ -1016,6 +1016,14 @@ static void OwcCopyMachineForFork(struct Machine *dst, struct Machine *src,
   dst->dm_base = system->dm_base;
   dst->dm_flags = system->dm_flags;
   dst->dm_ceil = system->dm_ceil;
+  // The child System's own dm_generation (0 if freshly allocated and
+  // paged; whatever OwcDmMaybeClaim's claim-bump left it at if the child
+  // claimed a direct partition just above in OwcForkMachine) — NEVER the
+  // parent's. A region compiled against the parent's generation can never
+  // silently observe the child's memory: paged children fail the existing
+  // `dm_flags != 0` guard term, and direct children have a distinct
+  // (post-claim-bump) generation from the parent.
+  dst->dm_generation = system->dm_generation;
 #endif
   dst->oplen = 0;
   memset(&dst->smcqueue, 0, sizeof(dst->smcqueue));

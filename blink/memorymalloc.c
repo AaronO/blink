@@ -259,6 +259,9 @@ int OwcDmMaybeClaim(struct System *s) {
   STATISTIC(++dm_partition_claims);
   s->dm_base = base;
   s->dm_ceil = window;
+  // dm_base changing invalidates every region-cached host address derived
+  // from the old (zero) base — bump before the mirror sync.
+  OwcDmBumpGeneration(s);
   OwcDmSyncMachines(s);
   MEM_LOGF("dm: pid=%d claimed %llu MiB window at %p", s->pid,
            (unsigned long long)(window >> 20), (void *)s->dm_base);
@@ -279,6 +282,7 @@ static void OwcDmSyncMachines(struct System *s) {
     m->dm_base = s->dm_base;
     m->dm_flags = s->dm_flags;
     m->dm_ceil = s->dm_ceil;
+    m->dm_generation = s->dm_generation;
   }
   UNLOCK(&s->machines_lock);
 }
@@ -299,6 +303,11 @@ void OwcDmRelease(struct System *s) {
   }
   free(s->dm_flags);
   s->dm_flags = 0;
+  // Partition release changes dm_base back to 0 (paged) — bump so any
+  // region body still holding this System's stale generation snapshot
+  // exits at its next back edge instead of trusting cached host addresses
+  // into a freed (and possibly reassigned) partition.
+  OwcDmBumpGeneration(s);
   OwcDmSyncMachines(s);
 }
 #endif

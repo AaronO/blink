@@ -46,6 +46,12 @@ static bool g_owc_host_rejects_mem;
 // PTEs — the Phase-1 PAGE_HOST-compatible encoding). Layered with the mem
 // latch: if the rebuilt v3 descriptor ALSO fails, the mem latch fires next.
 static bool g_owc_host_rejects_dm;
+// Generation-based guard hoisting (region JIT): a pre-v5 host returns
+// -EINVAL for the 21-word layout. Latched process-wide, layered BEFORE the
+// dm latch (checked first below): heat rebuilds affected regions as plain
+// v4 (per-access window/bitmap guards, no entry-hoisted page cache) rather
+// than falling all the way to v3/tier-1.
+static bool g_owc_host_rejects_gen;
 static unsigned g_owc_jit_hot_threshold;
 static unsigned g_owc_jit_region_threshold;
 static u32 g_owc_jit_region_budget;
@@ -301,7 +307,7 @@ void OwcJitBlockSetDm(struct JitBlock *jb, bool dm, u32 ceil) {
 }
 
 static bool OwcJitAppendLayout(struct JitBlock *jb) {
-  u32 words[OWC_JIT_DM_LAYOUT_WORDS];
+  u32 words[OWC_JIT_GEN_LAYOUT_WORDS];
   size_t i, nwords, n, off;
   if (!jb || jb->owc_failed || jb->owc_records == 0xffff) {
     return FailJitBlock(jb);
@@ -353,6 +359,15 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
     words[kOwcJitLayoutDmCeil] = jb->owc_dm_ceil;
     nwords = OWC_JIT_DM_LAYOUT_WORDS;
     jb->owc_dm_layout = true;
+    // Generation-hoisting (v5): region paths only — a tier-1 body has no
+    // loop to amortize entry validation across, so it stays on the plain
+    // per-access v4 guard.
+    if (jb->owc_region && !g_owc_host_rejects_gen) {
+      words[kOwcJitLayoutDmGeneration] =
+          offsetof(struct Machine, dm_generation);
+      nwords = OWC_JIT_GEN_LAYOUT_WORDS;
+      jb->owc_gen_layout = true;
+    }
   }
 #endif
   n = 6 + nwords * 4;
@@ -367,7 +382,8 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
   jb->owc_layout_off = off;
   jb->index += n;
   jb->owc_has_layout = true;
-  Write16(jb->addr + 4, jb->owc_dm_layout  ? OWC_JIT_VERSION_DM
+  Write16(jb->addr + 4, jb->owc_gen_layout ? OWC_JIT_VERSION_GEN
+                        : jb->owc_dm_layout  ? OWC_JIT_VERSION_DM
                         : jb->owc_mem_layout ? OWC_JIT_VERSION_MEM
                         : jb->owc_region   ? OWC_JIT_VERSION_REGION
                                            : OWC_JIT_VERSION);
@@ -1518,6 +1534,23 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
       } else {
         FreeCompiled((uintptr_t)func);
       }
+    } else if (jb->owc_gen_layout && jb->virt) {
+      // Generation-hoisting fallback: a pre-v5 host returns -EINVAL for the
+      // 21-word layout. Latch process-wide so later region paths re-emit
+      // plain v4 (identical records; the per-access window/bitmap guard
+      // body stays correct — hoisting is purely an optimization over it),
+      // and drop the hook WITHOUT blacklisting — heat rebuilds it. Layered
+      // before the dm latch below: if the rebuilt v4 descriptor ALSO fails
+      // (host predates Phase 2 entirely), that latch fires next.
+      STATISTIC(++owc_jit_compile_fails);
+      g_owc_host_rejects_gen = true;
+      if (jb->owc_region) {
+        OwcJitRejectRegion(jit, jb->virt);
+      } else {
+        LockJit(jit);
+        DeleteHookUnlocked(jit, jb->virt);
+        UnlockJit(jit);
+      }
     } else if (jb->owc_dm_layout && jb->virt) {
       // Direct-map fallback: a pre-v4 host returns -EINVAL for the 20-word
       // layout. Latch process-wide so later paths re-emit v3-and-below
@@ -1606,6 +1639,11 @@ int ResetJitPage(struct Jit *jit, i64 virt) {
   if (IsJitDisabled(jit)) return einval();
   page = virt & -4096;
   STATISTIC(++jit_page_resets);
+  // Generation-hoisting choke point #2 (see the dm_generation comment on
+  // struct System, machine.h): SMC flush / exec-page invalidation must be
+  // visible to any region that cached this page, independent of the
+  // ProtectVirtual-driven bump already routed through OwcDmSyncByte.
+  OwcDmBumpGeneration(OwcSystemFromJit(jit));
   LockJit(jit);
   if ((jp = GetJitPage(jit, page))) {
     while (jp->bitset) {

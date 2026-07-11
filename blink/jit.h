@@ -215,6 +215,11 @@ struct JitBlock {
   bool owc_dm_layout;   // layout was actually emitted in the v4 form — a
                         // compile failure latches g_owc_host_rejects_dm and
                         // rebuilds as v3-and-below instead of blacklisting
+  bool owc_gen_layout;  // layout was actually emitted in the v5 (generation-
+                        // hoisting) form — a compile failure latches
+                        // g_owc_host_rejects_gen and rebuilds as plain v4
+                        // (per-access guards, no hoisting) instead of
+                        // blacklisting
   u32 owc_dm_ceil;      // window size in bytes (v4 layout value word)
   size_t owc_layout_off;  // byte offset of the layout record (v3 upgrade)
   bool owc_terminal_jcc;  // block ends in an absorbed terminal JE/JNE
