@@ -576,6 +576,11 @@ bool OwcJitAppendTerminalJcc(struct Machine *, u64, i64);
 bool OwcJitIsTerminalJmp(u64);
 bool OwcJitCanAbsorbTerminalJmp(struct Machine *, u64, i64);
 bool OwcJitAppendTerminalJmp(struct Machine *, u64, i64);
+// Stage 3b: unconditional loop-back close at head arrival (jmp/fall-through)
+// and the stage-3 enablement accessor path.c uses to reject unclosed region
+// paths instead of installing them as straight-line v2 blocks.
+bool OwcJitMaybeCloseRegionAtHead(struct Machine *);
+bool OwcJitTraceCaptureEnabled(void);
 bool OwcJitAppendRecord(struct JitBlock *, unsigned, void *, u64, u64, u64);
 bool OwcJitAppendRecordKind(struct JitBlock *, unsigned, unsigned, void *, u64,
                             u64, u64);

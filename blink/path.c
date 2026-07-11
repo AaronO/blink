@@ -761,8 +761,16 @@ void CompletePath(P) {
   // path and mark the head rejected so it rebuilds as plain tier-1.
   // (Transient aborts — signals via Blink()'s longjmp cleanup — go through
   // AbandonPath directly and keep region = WANTED for a retry.)
-  if (m->path.jb && m->path.jb->owc_side_exits &&
+  if (m->path.jb &&
+      (m->path.jb->owc_side_exits ||
+       (m->path.jb->owc_region && OwcJitTraceCaptureEnabled())) &&
       !m->path.jb->owc_region_closed) {
+    // With stage-3 capture on, EVERY unclosed region attempt demotes to a
+    // plain tier-1 rebuild (not just side-exit traces): generalized
+    // promotion crediting (stage 3b) promotes heads whose cycles may prove
+    // uncloseable (interpreted-gap interiors, off-page bodies), and
+    // installing those as unchained straight-line v2 blocks would tax them
+    // permanently.
     i64 virt = m->path.jb->virt;
     AbandonPath(m);
     OwcJitRejectRegion(&m->system->jit, virt);

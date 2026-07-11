@@ -844,9 +844,16 @@ bool OwcJitCanAbsorbTerminalJmp(struct Machine *m, u64 rde, i64 disp) {
       m->mode.omode != XED_MODE_LONG || !OwcJitIsTerminalJmp(rde)) {
     return false;
   }
-  // Region traces keep their existing conditional-edge shape (kinds 15/20):
-  // a direct jmp still ends the trace exactly as before.
-  if (m->path.region) return false;
+  // Region traces absorb same-page direct jmps as pure IP bookkeeping and
+  // keep recording at the target (stage 3b): a jmp-interior edge no longer
+  // ends the trace, and a jmp arriving at the head closes the region via
+  // the unconditional loop-back appended by OwcJitMaybeCloseRegionAtHead.
+  // Bounded by the trace record cap exactly like kind-20 side exits.
+  if (m->path.region &&
+      !(g_owc_jit_trace_max_exits &&
+        m->path.jb->owc_records < OWC_JIT_TRACE_MAX_RECORDS)) {
+    return false;
+  }
   if (Mopcode(rde) == 0x0EB ? disp != (i64)(i8)disp
                             : disp != (i64)(i32)disp) {
     return false;
@@ -875,9 +882,16 @@ bool OwcJitAppendTerminalJmp(struct Machine *m, u64 rde, i64 disp) {
   // (Actor return or chain epilogue) polls attention anyway. CompletePath
   // then captures m->ip (the target, after OpJmp moves it) as
   // owc_chain_next, so the edge chains through the ordinary kind-13 cell.
-  return OwcJitAppendRecordKind(jb, kOwcJitKindAdvanceIp, kOwcJitSigM1,
-                                (void *)OwcJitAdvanceIp,
-                                (u64)((i64)Oplength(rde) + disp), 0, 0);
+  // On a REGION path the jmp is interior: recording continues at the target
+  // (owc_trace_continue, exactly like a kind-20 side exit); if the target
+  // is the head, the next dispatch closes the region there.
+  if (!OwcJitAppendRecordKind(jb, kOwcJitKindAdvanceIp, kOwcJitSigM1,
+                              (void *)OwcJitAdvanceIp,
+                              (u64)((i64)Oplength(rde) + disp), 0, 0)) {
+    return false;
+  }
+  if (m->path.region) jb->owc_trace_continue = true;
+  return true;
 }
 
 // Stage-3 trace caps: a region path may absorb a non-closing conditional
@@ -914,6 +928,52 @@ bool OwcJitCanAbsorbTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
   page = m->path.start & -4096;
   return (ip & -4096) == page && ((next - 1) & -4096) == page &&
          (next & -4096) == page && (target & -4096) == page;
+}
+
+// Stage 3b: close a region when execution ARRIVES at the head between
+// instructions — via an absorbed backward jmp, or a plain fall-through into
+// the head (multi-entry cycles merge there) — instead of via a taken Jcc.
+// The back edge is UNCONDITIONAL: bit 40 of args[2] marks it, oplen and
+// disp are 0 (any jmp's IP effect was already recorded as its AdvanceIp),
+// and the cc field is 0. Hosts that predate the bit reject the payload
+// (-EINVAL) and the two-attempt fallback rebuilds plain tier-1. The carried
+// helper needs no change: with oplen=0/disp=0 its transition is a no-op at
+// the head, which is exact. Pending skew is flushed first so the record
+// stream's IP stands exactly at the head.
+bool OwcJitTraceCaptureEnabled(void) {
+  return g_owc_jit_trace_max_exits != 0;
+}
+
+bool OwcJitMaybeCloseRegionAtHead(struct Machine *m) {
+  u64 layout0, layout1, branch;
+  struct JitBlock *jb;
+  if (!m || !m->path.region || !(jb = m->path.jb) || jb->owc_failed ||
+      jb->owc_region_closed || !m->path.elements ||
+      !g_owc_jit_trace_max_exits || m->ip != (u64)m->path.start) {
+    return false;
+  }
+  if (m->path.skew) {
+    if (!OwcJitAppendRecordKind(jb, kOwcJitKindAdvanceIp, kOwcJitSigM1,
+                                (void *)OwcJitAdvanceIp, m->path.skew, 0,
+                                0)) {
+      return false;
+    }
+    m->path.skew = 0;
+  }
+  if (!OwcJitAppendEndOpIfNeeded(jb)) return false;
+  if (!OwcJitAppendLayout(jb)) return false;
+  layout0 = OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER |
+            (u32)offsetof(struct Machine, ip) |
+            (u64)(u32)offsetof(struct Machine, flags) << 32;
+  layout1 = (u32)offsetof(struct Machine, attention);  // cc nibble = 0
+  branch = (u64)1 << 40;  // unconditional loop-back, oplen = 0, disp = 0
+  if (!OwcJitAppendRecordKind(jb, kOwcJitKindLoopBack, kOwcJitSigM3,
+                              (void *)OwcJitLoopBackLayout, layout0, layout1,
+                              branch)) {
+    return false;
+  }
+  jb->owc_region_closed = true;
+  return true;
 }
 
 bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
@@ -1361,16 +1421,35 @@ bool OwcJitRegionWanted(struct Jit *jit, u64 virt) {
 // (h->hits survives DeleteHookUnlocked, keeping the head immediately hot).
 static void OwcJitNoteBlockReturn(struct Machine *m, u64 virt,
                                   uintptr_t func) {
+  u64 head;
   struct Jit *jit;
   struct OwcJitHook *h;
   if (g_owc_jit_region_threshold == UINT_MAX) return;
-  if (m->ip != virt) return;
+  head = m->ip;
+  if (head != virt) {
+    // Generalized crediting (stage 3b): a dispatch that ends at an UNCHAINED
+    // backward edge (absorbed backward jmp, or a suppressed backward Jcc)
+    // returns with m->ip at a loop head that need not equal the entry block:
+    // multi-entry cycles rotate the Actor entry point, and cycles split by
+    // interpreted gaps or a second backward edge never complete as one
+    // chained dispatch — the old ip==virt condition starved loop_hits for
+    // both (compute_mix's branch ladder, busybox's grep/sort merge loop).
+    // Credit the head being RE-ENTERED instead: backward, same 4 KiB page
+    // (a region can never span pages anyway). Requires stage-3 traces:
+    // without multi-block capture a promoted non-self-loop head could
+    // never close its region.
+    if (!g_owc_jit_trace_max_exits) return;
+    if (head >= virt) return;
+    if ((head ^ virt) & ~(u64)4095) return;
+  }
   jit = &m->system->jit;
   LockJit(jit);
-  if ((h = FindHook(jit, virt)) && h->func == func && !h->blacklisted &&
-      h->region == OWC_JIT_REGION_NONE &&
+  if ((h = FindHook(jit, head)) &&
+      (head == virt ? h->func == func
+                    : h->func && h->func != (uintptr_t)JitlessDispatch) &&
+      !h->blacklisted && h->region == OWC_JIT_REGION_NONE &&
       ++h->loop_hits >= g_owc_jit_region_threshold) {
-    DeleteHookUnlocked(jit, virt);
+    DeleteHookUnlocked(jit, head);
     h->region = OWC_JIT_REGION_WANTED;
   }
   UnlockJit(jit);

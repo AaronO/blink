@@ -2338,6 +2338,16 @@ static void GeneralDispatch(P) {
 #endif
   bool op_overlaps_page_boundary;
   bool path_would_overlap_page_boundary;
+#ifdef OWC_JIT
+  // Stage 3b: a region trace that reaches its own head between instructions
+  // (absorbed backward jmp or plain fall-through arrival — how multi-entry
+  // and jmp-closed cycles return) closes with an UNCONDITIONAL loop-back;
+  // the head instruction then executes outside the completed path.
+  if (IsMakingPath(m) && m->path.region &&
+      OwcJitMaybeCloseRegionAtHead(m)) {
+    CompletePath(A);
+  }
+#endif
   ASM_LOGF("decoding [%s] at address %" PRIx64, DescribeOp(m, GetPc(m)),
            GetPc(m));
   LoadInstruction(m, GetPc(m));
@@ -2432,16 +2442,31 @@ void ExecuteInstruction(struct Machine *m) {
   if (CanJit(m)) {
     if ((func = GetJitHook(&m->system->jit, m->ip))) {
       if (IsMakingPath(m)) {
-        // A region trace records THROUGH already-compiled interior heads —
-        // the multi-block-cycle case stage 3 exists for — re-deriving their
-        // ops from the interpreter (the hooks stay installed for other
-        // entries). Staged/blacklisted heads (JitlessDispatch) still end
-        // the trace: their records were rejected or unproven once already.
-        if (m->path.region && func != (uintptr_t)JitlessDispatch) {
+        // Stage 3b: a region trace arriving at its OWN head between
+        // instructions (fall-through or absorbed backward jmp — the
+        // multi-entry / jmp-closed cycle shapes) meets its own staged hook
+        // right here. Close the region with the unconditional loop-back
+        // and complete it instead of aborting; the just-installed region
+        // hook (or a plain GeneralDispatch when the install failed) then
+        // executes the head.
+        if (m->path.region && OwcJitMaybeCloseRegionAtHead(m)) {
+          CompletePath(DISPATCH_NOTHING);
+          if (!(func = GetJitHook(&m->system->jit, m->ip))) {
+            GeneralDispatch(DISPATCH_NOTHING);
+            return;
+          }
+        } else if (m->path.region && func != (uintptr_t)JitlessDispatch) {
+          // A region trace records THROUGH already-compiled interior heads
+          // — the multi-block-cycle case stage 3 exists for — re-deriving
+          // their ops from the interpreter (the hooks stay installed for
+          // other entries). Staged/blacklisted heads (JitlessDispatch)
+          // still end the trace: their records were rejected or unproven
+          // once already.
           GeneralDispatch(DISPATCH_NOTHING);
           return;
+        } else {
+          CompletePath(DISPATCH_NOTHING);
         }
-        CompletePath(DISPATCH_NOTHING);
       }
       if (func == (uintptr_t)JitlessDispatch) {
         JitlessDispatch(DISPATCH_NOTHING);
