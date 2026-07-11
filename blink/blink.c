@@ -408,6 +408,18 @@ int main(int argc, char *argv[]) {
   InitMap();
 #ifdef OWC_WASM
   FLAG_nolinear = true;
+  // Direct-mapped guest memory (OWC_DIRECT_MAP=1): confine the default VA
+  // policy to the window so eligible processes get direct translation —
+  // stack at the top of the window, automap in the upper half (image+brk
+  // grow in the lower half; Phase-0 sweep measured image+brk end <= 88 MiB
+  // for bun, the largest). FindVirtual still climbs past the window into
+  // the paged zone when it fills or when reservations are huge (Go/JSC
+  // GiB-class arenas), so nothing above the window ever breaks.
+  if (OwcDmEnabled()) {
+    FLAG_stacktop = OwcDmWindowBytes();
+    FLAG_automapstart = OwcDmWindowBytes() / 2;
+    FLAG_automapend = OwcDmWindowBytes();
+  }
 #ifdef OWC_JIT
   FLAG_nojit = getenv("BLINK_DISABLE_JIT") != 0;
 #else

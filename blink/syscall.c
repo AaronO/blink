@@ -796,8 +796,13 @@ static u64 OwcCloneMemoryLeaf(struct System *dst, struct System *src,
   } else {
     memset(dstpage, 0, 4096);
   }
+  // PAGE_DIRECT is per-System state: the child gets a normal anonymous
+  // page (Phase 1: fork children always run paged). Committed direct
+  // parent pages carry PAGE_HOST with a real g_hostpages slot, so the
+  // FindHostPage copy above already reads the parent's window bytes;
+  // uncommitted direct-anon pages (RSRV, no HOST) hit the memset arm.
   flags = entry & ~(PAGE_TA | PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_FILE |
-                    PAGE_LOCKS | PAGE_RSRV);
+                    PAGE_LOCKS | PAGE_RSRV | PAGE_DIRECT);
   dst->vss += 1;
   dst->memstat.committed += 1;
   return (page & (PAGE_TA | PAGE_HOST)) | flags | PAGE_V;

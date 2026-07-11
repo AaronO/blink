@@ -786,6 +786,16 @@ error: unsupported executable; we need:\n\
     m->flags = SetFlag(m->flags, FLAGS_IF, 1);
     m->system->cr0 = CR0_PE | CR0_MP | CR0_ET | CR0_PG;
     m->system->cr3 = AllocatePageTable(m->system);
+#ifdef OWC_WASM
+    // direct-map partition claim: before the first mapping so the image
+    // itself lands in the window. Cosmo images never claim (they require
+    // 47-bit VAs, mirroring the native linear-mapping exclusion). Claim
+    // failure (partition busy: fork children, concurrent execs) is fine —
+    // the System just runs paged.
+    if (READ64(map) != READ64("MZqFpD='") && READ64(map) != READ64("jartsr='")) {
+      OwcDmMaybeClaim(m->system);
+    }
+#endif
     if (IsBinFile(prog)) {
       elf->base = 0x400000;
       LoadFlatExecutable(m, elf->base, prog, map, mapsize, fd);
@@ -807,6 +817,16 @@ error: unsupported executable; we need:\n\
     stack = HasLinearMapping() && FLAG_vabits <= 47 && !kSkew
                 ? 0
                 : kStackTop - kStackSize;
+#ifdef OWC_WASM
+    // direct-map mode: honor FLAG_stacktop (= the window ceiling) instead
+    // of raw kStackTop's 46-bit address, so the stack lives at the top of
+    // the direct window. Uniform for paged Systems too (their page tables
+    // handle any VA; keeping one policy keeps fork/exec layouts alike).
+    // Cosmo keeps the high stack it requires.
+    if (OwcDmEnabled() && !m->system->iscosmo) {
+      stack = FLAG_stacktop - kStackSize;
+    }
+#endif
     if ((stack = ReserveVirtual(
              m->system, stack, kStackSize,
              PAGE_FILE | PAGE_U | PAGE_RW | (execstack ? 0 : PAGE_XD), -1, 0, 0,

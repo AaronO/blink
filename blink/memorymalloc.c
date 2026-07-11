@@ -138,6 +138,91 @@ void OwcVaTraceDump(struct System *s) {
            (unsigned long long)(s->owc_va_biggest_map / 1024), maps);
   WriteErrorString(buf);
 }
+
+// ── OWC direct-mapped guest memory: partition claim / release ──────────
+// Phase 1: a single global partition, claimed lazily by the first eligible
+// LoadProgram (via sbrk, so dlmalloc never sees it — it tolerates the sbrk
+// discontinuity and keeps growing above), recycled through a one-slot free
+// list on System teardown. Everything else runs paged (dm_base == 0),
+// which is the plan's fork-child / concurrent-exec semantics for Phase 1.
+
+static u8 *g_dm_partition;       // sbrk'd once; never returned (wasm memory
+                                 // cannot shrink), recycled across Systems
+static bool g_dm_partition_busy;
+static bool g_dm_partition_failed;
+
+bool OwcDmEnabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *s = getenv("OWC_DIRECT_MAP");
+    enabled = s && *s && *s != '0';
+  }
+  return enabled;
+}
+
+u64 OwcDmWindowBytes(void) {
+  static u64 window;
+  if (!window) {
+    // Default from the Phase-0 VA sweep (see the plan's addendum): bun's
+    // image+brk ends at 88 MiB (the largest measured), committed demand is
+    // far smaller, and the Go/JSC 512 MiB - 1 GiB reservations are meant to
+    // overflow into the paged zone regardless of window size.
+    u64 mb = 384;
+    const char *s = getenv("OWC_DIRECT_MAP_WINDOW_MB");
+    if (s && *s) {
+      char *end;
+      long x = strtol(s, &end, 10);
+      if (!*end && x >= 16 && x <= 1536) mb = x;
+    }
+    window = mb << 20;
+  }
+  return window;
+}
+
+// Claims the partition for a fresh System if direct mode is enabled and
+// the partition is free. Failure of any kind leaves the System in paged
+// mode, which is always correct.
+int OwcDmMaybeClaim(struct System *s) {
+  u64 window;
+  if (!OwcDmEnabled() || s->dm_base) return 0;
+  window = OwcDmWindowBytes();
+  if (!g_dm_partition) {
+    uintptr_t cur, base;
+    if (g_dm_partition_failed) return 0;
+    if ((cur = (uintptr_t)sbrk(0)) == (uintptr_t)-1) {
+      g_dm_partition_failed = true;
+      return 0;
+    }
+    base = ROUNDUP(cur, 4096);
+    if (sbrk(base - cur + window) == (void *)-1) {
+      g_dm_partition_failed = true;
+      return 0;
+    }
+    g_dm_partition = (u8 *)base;
+  }
+  if (g_dm_partition_busy) return 0;
+  if (!(s->dm_flags = (u8 *)calloc(window / 4096, 1))) return 0;
+  g_dm_partition_busy = true;
+  s->dm_base = g_dm_partition;
+  s->dm_ceil = window;
+  MEM_LOGF("dm: pid=%d claimed %llu MiB window at %p", s->pid,
+           (unsigned long long)(window >> 20), (void *)s->dm_base);
+  return 1;
+}
+
+// Releases the System's partition back to the one-slot free list. Stale
+// page contents are fine: anonymous commits memset at fault time and file
+// mappings pread over the range at reserve time.
+void OwcDmRelease(struct System *s) {
+  if (s->dm_base) {
+    unassert(s->dm_base == g_dm_partition);
+    g_dm_partition_busy = false;
+    s->dm_base = 0;
+    s->dm_ceil = 0;
+  }
+  free(s->dm_flags);
+  s->dm_flags = 0;
+}
 #endif
 
 static void FillPage(void *p, int c) {
@@ -166,7 +251,7 @@ static void FreeHostPage(struct HostPage *hp) {
   free(hp);
 }
 
-static u64 TrackHostPage(u8 *ptr) {
+u64 TrackHostPage(u8 *ptr) {
   u64 entry;
   if (HasLinearMapping()) {
     return (uintptr_t)ptr;
@@ -481,6 +566,11 @@ void FreeSystem(struct System *s) {
 #endif
   unassert(dll_is_empty(s->machines));  // Use KillOtherThreads & FreeMachine
   FreeHostPages(s);
+#ifdef OWC_WASM
+  // after FreeHostPages: the teardown FreeVirtual sweep still consults
+  // dm_flags while clearing window-page bytes
+  OwcDmRelease(s);
+#endif
   unassert(!pthread_mutex_destroy(&s->machines_lock));
   unassert(!pthread_cond_destroy(&s->machines_cond));
   unassert(!pthread_mutex_destroy(&s->pagelocks_lock));
@@ -829,6 +919,22 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
     }
 #endif
   }
+#ifdef OWC_WASM
+  if (entry & PAGE_DIRECT) {
+    // direct-window page: the backing is the System's partition, which is
+    // never freed per page (recycled whole on teardown). The g_hostpages
+    // slot registered at commit time simply goes stale, exactly like the
+    // slots of recycled anonymous pages. Callers that store the replacing
+    // PTE own the dm_flags byte update.
+    if (entry & PAGE_RSRV) {
+      s->memstat.reserved -= 1;
+    } else {
+      s->memstat.committed -= 1;
+      --*rss_delta;
+    }
+    return false;
+  }
+#endif
   if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
     unassert(~entry & PAGE_RSRV);
     s->memstat.committed -= 1;
@@ -920,6 +1026,9 @@ static void RemoveVirtual(struct System *s, i64 virt, i64 size,
           pt = LoadPte(pp);
           unassert(pt & PAGE_V);
         }
+#ifdef OWC_WASM
+        OwcDmSyncByte(s, virt, 0);
+#endif
         if (FreePage(s, virt, pt, MIN(4096, end - virt),
                      executable_code_was_made_non_executable, rss_delta) &&
             HasLinearMapping()) {
@@ -1000,6 +1109,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   void *got, *want;
   long i, pagesize;
   int prot, sysprot;
+#ifdef OWC_WASM
+  bool dm_direct;
+#endif
   long vss_delta, rss_delta;
   i64 ti, pt, end, pages, level, entry;
   bool executable_code_was_made_non_executable;
@@ -1010,6 +1122,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   unassert(!(flags & PAGE_MAP));
   unassert(!(flags & PAGE_HOST));
   unassert(!(flags & PAGE_RSRV));
+  unassert(!(flags & PAGE_DIRECT));
   unassert(s->mode.omode == XED_MODE_LONG);
 
   // determine memory protection
@@ -1029,6 +1142,28 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     LOGF("mmap(offset=%#" PRIx64 ") isn't 4096-byte page aligned", offset);
     return einval();
   }
+
+#ifdef OWC_WASM
+  // A request straddling the direct-window ceiling must split: the head
+  // takes the direct arm, the tail stays paged. The tail is placed with
+  // MAP_FIXED semantics — when the caller wasn't fixed, virt came from
+  // FindVirtual, which already proved the whole range unmapped.
+  if (s->dm_base && (u64)virt < s->dm_ceil &&
+      (u64)virt + (u64)size > s->dm_ceil) {
+    i64 head = s->dm_ceil - virt;
+    if (ReserveVirtual(s, virt, head, flags, fd, offset, shared, fixedmap) ==
+        -1) {
+      return -1;
+    }
+    if (ReserveVirtual(s, virt + head, size - head, flags, fd,
+                       fd != -1 ? offset + head : offset, shared, true) ==
+        -1) {
+      return -1;
+    }
+    return virt;
+  }
+  dm_direct = s->dm_base && virt > 0 && (u64)virt + (u64)size <= s->dm_ceil;
+#endif
 
   pagesize = FLAG_pagesize;
 
@@ -1128,9 +1263,20 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   } else if (fd != -1 || shared) {
     vss_delta += pages;
     s->memstat.reserved += pages;
+#ifdef OWC_WASM
+    if (dm_direct) {
+      // file/shared mapping inside the direct window: the partition IS the
+      // backing. Bytes are populated eagerly below (mirroring the batched
+      // MUG span pread); PAGE_RSRV defers only the commit accounting.
+      flags |= PAGE_HOST | PAGE_MAP | PAGE_DIRECT | PAGE_RSRV;
+    } else
+#endif
     flags |= PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_RSRV;
   } else {
     flags |= PAGE_RSRV;
+#ifdef OWC_WASM
+    if (dm_direct) flags |= PAGE_DIRECT;
+#endif
     vss_delta += pages;
     s->memstat.reserved += pages;
   }
@@ -1156,6 +1302,30 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   // individually. Hosts with larger pages keep the per-page path below,
   // whose per-page mugskew dance they require.
   mugspan = 0;
+#ifdef OWC_WASM
+  if ((flags & PAGE_DIRECT) && (flags & PAGE_MAP)) {
+    // populate the window span for a direct file/shared mapping: pread the
+    // file bytes (zero-filling the tail) or zero the anonymous-shared span
+    u8 *dst = s->dm_base + virt;
+    if (fd != -1) {
+      i64 done = 0, got;
+      while (done < size) {
+        got = VfsPread(fd, dst + done, size - done, offset + done);
+        if (got == -1) {
+          ERRF("mmap(virt=%" PRIx64 ", size=%" PRIx64 ", fd=%d, "
+               "offset=%#" PRIx64 ") direct-window pread crisis: %s",
+               virt, size, fd, (u64)offset, DescribeHostErrno(errno));
+          PanicDueToMmap();
+        }
+        if (!got) break;
+        done += got;
+      }
+      if (done < size) memset(dst + done, 0, size - done);
+    } else {
+      memset(dst, 0, size);
+    }
+  }
+#endif
   if ((flags & PAGE_MUG) && FLAG_pagesize == 4096) {
     int mugflags = (shared ? MAP_SHARED : MAP_PRIVATE) |
                    (fd == -1 ? MAP_ANONYMOUS_ : 0);
@@ -1188,6 +1358,13 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       for (;;) {
         u64 real;
         if (flags & PAGE_MAP) {
+#ifdef OWC_WASM
+          if (flags & PAGE_DIRECT) {
+            // committed encoding from the start: the window page is the
+            // backing and the bytes were populated above
+            real = TrackHostPage(s->dm_base + virt);
+          } else
+#endif
           if (flags & PAGE_MUG) {
             if (mugspan) {
               real = TrackHostPage(mugspan + (virt - result));
@@ -1226,6 +1403,14 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           unassert(!(real & ~PAGE_TA));
           entry = real | flags | PAGE_V;
         } else {
+#ifdef OWC_WASM
+          if (flags & PAGE_DIRECT) {
+            // lazy anonymous window page: PAGE_TA carries the VA until
+            // HandlePageFault commits (avoids eager memset storms on large
+            // reservations and keeps memstat accounting identical)
+            entry = ((u64)virt & PAGE_TA) | flags | PAGE_V;
+          } else
+#endif
           entry = flags | PAGE_V;
         }
         for (;;) {
@@ -1241,6 +1426,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           FreePage(s, virt, pt, 4096, &executable_code_was_made_non_executable,
                    &rss_delta);
         }
+#ifdef OWC_WASM
+        OwcDmSyncByte(s, virt, entry);
+#endif
         if ((virt += 4096) >= end) {
           s->rss += rss_delta;
           s->vss += vss_delta;
@@ -1466,6 +1654,9 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
               goto MemoryDisappeared;
             }
           }
+#ifdef OWC_WASM
+          OwcDmSyncByte(s, virt, pt2);
+#endif
           // check for exec -> non-exec
           if (!(pt & PAGE_XD) && (pt2 & PAGE_XD) && !(pt & PAGE_RSRV)) {
             executable_code_was_made_non_executable = true;

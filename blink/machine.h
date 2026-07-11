@@ -101,6 +101,7 @@ struct VfsInfo;  // blink/vfs.h
 #define PAGE_HOST  0x0000000000000400  // PAGE_TA bits point to system memory
 #define PAGE_MAP   0x0000000000000800  // PAGE_TA bits are a linear host mmap
 #define PAGE_TA    0x0000fffffffff000  // bits used for host, or real address
+#define PAGE_DIRECT 0x0001000000000000  // OWC direct-map window page (wasm)
 #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
 #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually
 #define PAGE_FILE  0x0040000000000000  // page has tracking bit in s->filemap
@@ -375,6 +376,25 @@ struct System {
   u64 owc_va_biggest_map;   // largest single ReserveVirtual size (bytes)
   u64 owc_va_map_count[6];  // mappings by size: <=64K,1M,16M,64M,512M,more
   u64 owc_va_map_pages[6];  // pages by the same size classes
+  // ── OWC direct-mapped guest memory (Phase 1; OWC_DIRECT_MAP=1) ──
+  // Per-System partition of linear memory backing guest VAs [0, dm_ceil):
+  // translation for committed fast pages is host = dm_base + VA. PTEs stay
+  // the source of truth (kept for every page); dm_flags is a DERIVED cache
+  // of one byte per 4 KiB window page maintained at every PTE-mutation
+  // choke point (ReserveVirtual / HandlePageFault / ProtectVirtual /
+  // RemoveVirtual). dm_base == 0 means paged mode: everything works
+  // exactly as before. Window-page PTE encoding keeps the host-compatible
+  // view so all PAGE_HOST consumers (GetPageAddress, fork clone, JIT TLB
+  // guards) work unchanged:
+  //   uncommitted anon: PAGE_DIRECT|PAGE_RSRV|prot, PAGE_TA = the VA
+  //   committed:        PAGE_DIRECT|PAGE_HOST|prot, PAGE_TA = g_hostpages
+  //                     index of the window page (dm_base + VA)
+  //   file/shared:      as committed, plus PAGE_MAP (+PAGE_RSRV until the
+  //                     first touch commits the accounting; the bytes are
+  //                     pread eagerly into the window at reserve time)
+  u8 *dm_base;   // partition base; 0 => this System runs fully paged
+  u8 *dm_flags;  // one byte per window page (OWC_DM_R / OWC_DM_W)
+  u64 dm_ceil;   // window size in bytes (guest VAs < dm_ceil are direct)
 #endif
 };
 
@@ -390,6 +410,39 @@ static inline int OwcSystemPgid(const struct System *s) {
 bool OwcVaTraceEnabled(void);
 void OwcVaTraceMap(struct System *, i64, i64);
 void OwcVaTraceDump(struct System *);
+
+// ── OWC direct-mapped guest memory (Phase 1) ──
+// dm_flags byte encoding. OWC_DM_R = fast-readable: PTE is V|U, committed
+// (no PAGE_RSRV), PAGE_DIRECT. OWC_DM_W = fast-writable: OWC_DM_R and RW
+// and XD set (a data page) — XD-clear (potentially executable) pages
+// always take the C path, which owns the SMC queue/attention protocol.
+// PROT_NONE, read-only, guard, reserved-lazy pages all encode as 0.
+#define OWC_DM_R 1
+#define OWC_DM_W 2
+
+bool OwcDmEnabled(void);
+u64 OwcDmWindowBytes(void);
+int OwcDmMaybeClaim(struct System *);
+void OwcDmRelease(struct System *);
+
+static inline u8 OwcDmByteFromPte(u64 entry) {
+  u8 f = 0;
+  if ((entry & (PAGE_DIRECT | PAGE_V | PAGE_U | PAGE_RSRV)) ==
+      (PAGE_DIRECT | PAGE_V | PAGE_U)) {
+    f = OWC_DM_R;
+    if ((entry & PAGE_RW) && (entry & PAGE_XD)) f |= OWC_DM_W;
+  }
+  return f;
+}
+
+// Recomputes the derived bitmap byte for one window page after its PTE
+// changed to `entry` (0 == unmapped). Callers pass every PTE store that
+// can affect a window page; no-op for paged Systems and out-of-window VAs.
+static inline void OwcDmSyncByte(struct System *s, i64 virt, u64 entry) {
+  if (s->dm_flags && (u64)virt < s->dm_ceil) {
+    s->dm_flags[(u64)virt >> 12] = OwcDmByteFromPte(entry);
+  }
+}
 #endif
 
 // Default segment selector values in non-metal mode, per Linux 5.9
@@ -574,6 +627,7 @@ int LoadInstruction2(struct Machine *, u64);
 void ExecuteInstruction(struct Machine *);
 u64 AllocatePageTable(struct System *);
 u64 AllocateAnonymousPage(struct System *);
+u64 TrackHostPage(u8 *);
 void FreeAnonymousPage(struct System *, u8 *);
 u64 FindPageTableEntry(struct Machine *, u64);
 bool CheckMemoryInvariants(struct System *) nosideeffect dontdiscard;

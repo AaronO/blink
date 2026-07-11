@@ -68,7 +68,7 @@ u8 *GetPageAddress(struct System *s, u64 entry, bool is_cr3) {
   }
 }
 
-u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
+u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry, i64 virt) {
   u64 x, page;
   unassert(entry & PAGE_RSRV);
   unassert(!HasLinearMapping());
@@ -78,6 +78,32 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
     return 0;
   }
   do {
+#ifdef OWC_WASM
+    if ((entry & (PAGE_DIRECT | PAGE_HOST)) == PAGE_DIRECT) {
+      // an anonymous direct-window page is being accessed for the first
+      // time: backing already exists at dm_base + VA (PAGE_TA holds the
+      // VA while uncommitted); zero it, register it as a host page, and
+      // switch PAGE_TA to the g_hostpages index so every PAGE_HOST
+      // consumer (GetPageAddress, fork clone, JIT TLB guards) sees a
+      // normal committed page.
+      u8 *pp;
+      unassert(m->system->dm_base);
+      unassert((u64)(entry & PAGE_TA) == ((u64)virt & PAGE_TA));
+      pp = m->system->dm_base + (entry & PAGE_TA);
+      memset(pp, 0, 4096);
+      page = TrackHostPage(pp);
+      x = (page & PAGE_TA) | PAGE_HOST | (entry & ~(PAGE_TA | PAGE_RSRV));
+      if (CasPte(pslot, entry, x)) {
+        m->system->memstat.committed += 1;
+        m->system->memstat.reserved -= 1;
+        m->system->rss += 1;
+        entry = x;
+      } else {
+        entry = LoadPte(pslot);
+      }
+      continue;
+    }
+#endif
     if (entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) {
       // a file-mapped page is being accessed for the first time
       unassert((entry & (PAGE_HOST | PAGE_MAP)) == (PAGE_HOST | PAGE_MAP));
@@ -112,6 +138,9 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
     }
   } while (entry & PAGE_RSRV);
 #ifdef OWC_WASM
+  if (entry & PAGE_DIRECT) {
+    OwcDmSyncByte(m->system, virt, entry);
+  }
   if (entry && OwcVaTraceEnabled() &&
       (u64)m->system->rss > m->system->owc_va_peak_rss) {
     m->system->owc_va_peak_rss = m->system->rss;
@@ -234,7 +263,7 @@ TryAgain:
       break;
     }
   } while ((level -= 9) >= 12);
-  if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
+  if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry, page))) {
     return 0;
   }
   // system calls lock the pages they access
@@ -271,6 +300,27 @@ MapError:
 u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
   u8 *host;
   u64 entry;
+#ifdef OWC_WASM
+  // Direct-map fast path: for committed window pages, translation is
+  // dm_base + VA and protection is one derived-bitmap byte. Constraints
+  // that route to the C path below (which enforces via the PTE exactly as
+  // before): syscall context (page locking), metal, exec-permission masks
+  // (PAGE_XD — the bitmap doesn't encode executability), and any page
+  // whose byte is 0 (reserved-lazy, PROT_NONE, read-only for writes, and
+  // XD-clear pages for stores, preserving the SMC enqueue protocol).
+  {
+    struct System *s = m->system;
+    if (s->dm_base && (u64)virt < s->dm_ceil && !m->insyscall && !m->metal &&
+        !(mask & ~(u64)(PAGE_U | PAGE_RW))) {
+      u8 f = s->dm_flags[(u64)virt >> 12];
+      if (f & ((need & PAGE_RW) ? OWC_DM_W : OWC_DM_R)) {
+        STATISTIC((need & PAGE_RW) ? ++dm_fast_write : ++dm_fast_read);
+        return s->dm_base + virt;
+      }
+      STATISTIC(++dm_fallback_bitmap);
+    }
+  }
+#endif
   if (!m->metal || m->mode.omode == XED_MODE_LONG ||
       (m->mode.genmode != XED_GEN_MODE_REAL && (m->system->cr0 & CR0_PG))) {
     if (!(entry = FindPageTableEntry(m, virt & -4096))) {
