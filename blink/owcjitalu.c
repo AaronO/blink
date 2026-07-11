@@ -734,6 +734,45 @@ static int TryAppendBitscan(P, struct JitBlock *jb) {
              : -1;
 }
 
+// grp3 lowering (kind 27): the sub-ops dynamic profiling paid for —
+// byte test-imm (0xF6 reg 0/1: 1.2M calls / 60% of compute_mix's generic
+// records, living INSIDE its hot loop regions, so this records on tier-1
+// AND region paths) and r32/r64 not/neg (0xF7 reg 2/3, ~310K in busybox).
+// The v test-imm form (0xF7 reg 0/1) lowers as kind 26; div/idiv (82
+// dynamic calls in compute_mix) and the widening mul/imul forms (~22K)
+// stay generic — not worth the #DE fast-path plumbing at that heat.
+static int TryAppendGrp3(P, struct JitBlock *jb) {
+  int mop = Mopcode(rde);
+  unsigned sub, loc, wlog;
+  bool hasimm;
+  u64 ctl, imm;
+  if (mop != 0x0F6 && mop != 0x0F7) return 0;
+  if (!IsModrmRegister(rde)) return 0;
+  sub = ModrmReg(rde);
+  if (mop == 0x0F6) {
+    if (sub > 1) return 0;  // byte not/neg/mul/div: profiled cold
+    loc = kByteReg[RexRexb(rde)];
+    wlog = 0;
+    hasimm = true;
+  } else {
+    if (sub <= 1 || sub > 3) return 0;  // test → kind 26; mul/div generic
+    loc = RexbRm(rde);
+    wlog = Rexw(rde) ? 3 : 2;
+    hasimm = false;
+  }
+  // test/neg recompute every status flag exactly; not writes none (its
+  // stale mask is untouched, like any no-flags op).
+  if (sub != 2) jb->owc_flags_stale &= ~(u32)STATUS_FLAGS;
+  imm = hasimm ? uimm0 : 0;
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)loc << 32 |
+        (u64)sub << 40 | (u64)wlog << 44 | (u64)hasimm << 46;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindGrp3, kOwcJitSigM3,
+                                (void *)OwcJitGrp3Layout, ctl, imm,
+                                (u64)offsetof(struct Machine, flags))
+             ? 1
+             : -1;
+}
+
 // Tier-1 eager-flags cmp/test (kind 26): register/immediate r32/r64 forms
 // on STRAIGHT-LINE paths only. Region paths return 0 here — the lazy kinds
 // 16/17 (owcjitflags.c) own cmp/test inside regions, where the loop back
@@ -916,6 +955,7 @@ int OwcJitTryAppendAluReg(P) {
   if ((shifted = TryAppendCmovReg(A, jb))) return shifted;
   if ((shifted = TryAppendBitscan(A, jb))) return shifted;
   if ((shifted = TryAppendCmpTest(A, jb))) return shifted;
+  if ((shifted = TryAppendGrp3(A, jb))) return shifted;
   switch (Mopcode(rde)) {
     case 0x001:  // add rm,r
     case 0x009:  // or  rm,r

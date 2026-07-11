@@ -370,6 +370,30 @@ enum OwcJitKind {
   // kinds 16/17, which ignore args[2]) computes the identical full flags
   // through the interpreter's own kAlu entries, so old hosts stay exact.
   kOwcJitKindCmpTestEager = 26,
+  // grp3 (0xF6/0xF7) register-direct lowering for the sub-ops profiling
+  // paid for: byte test-imm (0xF6 reg 0/1 — compute_mix executes 1.2M of
+  // these, 60% of its generic calls), and r32/r64 NOT/NEG (0xF7 reg 2/3).
+  // The r32/r64 test-imm form (0xF7 reg 0/1) lowers as kind 26; DIV/IDIV
+  // and the widening MUL/IMUL forms stay generic (profiled cold: 82 div
+  // calls in compute_mix, ~22K mul in busybox — not worth the #DE fast-path
+  // plumbing). Recorded on tier-1 AND region paths (mix's byte tests live
+  // inside its hot loop regions). Semantics mirror the interpreter exactly:
+  //   test: full AluFlags via kAlu[ALU_AND] (flags only, no register write)
+  //   not:  dst = ~dst, NO flag writes (kAlu[ALU_NOT] writes none)
+  //   neg:  dst = -dst, full AluFlags via kAlu[ALU_NEG]
+  //         (CF=AF=(x!=0), OF=(x==sign bit), ZF/SF/LP from the result)
+  // Control word:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[39:32] operand locator: byte form → kByteReg[RexRexb(rde)], the
+  //               byte offset within Machine.weg (handles high-byte AH..BH
+  //               and REX forms uniformly); r32/r64 form → RexbRm nibble
+  //   bits[43:40] sub-op: 0 test, 2 not, 3 neg (grp3 ModrmReg encoding)
+  //   bits[45:44] width log2 - 0: 0 byte (test only), 2 r32, 3 r64
+  //   bit[46]     immediate form (test; then args[1] carries the operand)
+  // args[1] = raw uimm0 (test) or 0; args[2] = offsetof(Machine, flags).
+  // The carried fn (OwcJitGrp3Layout) executes the identical transition
+  // through the interpreter's own kAlu entries for old hosts.
+  kOwcJitKindGrp3 = 27,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
@@ -453,6 +477,7 @@ int OwcJitTryAppendLazyFlags(struct Machine *, u64 rde, i64 disp, u64 uimm0);
 void OwcJitCmpRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitTestRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitAluFlagsLayout(struct Machine *, u64, u64, u64);
+void OwcJitGrp3Layout(struct Machine *, u64, u64, u64);
 void OwcJitLeaRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitBitscanLayout(struct Machine *, u64, u64, u64);
 void OwcJitMaterializeFlags(struct Machine *, u64, u64, u64);
