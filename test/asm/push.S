@@ -55,5 +55,13 @@ _start:
 	cmp	%rbx,%rax
 	.e
 
+	.test	"pop memory addresses after stack pointer increment"
+	mov	$0x6e50b7fd,%eax
+	push	%rax
+	movq	$0,8(%rsp)
+	popq	8(%rsp)
+	cmpq	$0x6e50b7fd,8(%rsp)
+	.e
+
 "test succeeded":
 	.exit

@@ -306,6 +306,14 @@ void OpPushEvq(P) {
 }
 
 void OpPopEvq(P) {
+  u64 x;
+  u8 *p;
   unsigned osz = kStackOsz[Osz(rde)][Mode(rde)];
-  WriteMemWord(GetModrmRegisterWordPointerWrite(A, osz), rde, osz, Pop(A, 0));
+  // Intel specifies that POP's effective address is computed after RSP has
+  // advanced. This matters for operands such as popq 0x98(%rsp). Keep the
+  // operations in separate statements: C does not specify function-argument
+  // evaluation order, so the former one-expression form could use old RSP.
+  x = Pop(A, 0);
+  p = GetModrmRegisterWordPointerWrite(A, osz);
+  WriteMemWord(p, rde, osz, x);
 }
