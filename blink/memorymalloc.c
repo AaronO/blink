@@ -179,6 +179,8 @@ u64 OwcDmWindowBytes(void) {
   return window;
 }
 
+static void OwcDmSyncMachines(struct System *s);
+
 // Claims the partition for a fresh System if direct mode is enabled and
 // the partition is free. Failure of any kind leaves the System in paged
 // mode, which is always correct.
@@ -205,9 +207,27 @@ int OwcDmMaybeClaim(struct System *s) {
   g_dm_partition_busy = true;
   s->dm_base = g_dm_partition;
   s->dm_ceil = window;
+  OwcDmSyncMachines(s);
   MEM_LOGF("dm: pid=%d claimed %llu MiB window at %p", s->pid,
            (unsigned long long)(window >> 20), (void *)s->dm_base);
   return 1;
+}
+
+// Refreshes the per-Machine mirrors of the System's direct-map state
+// (struct Machine dm_base/dm_flags/dm_ceil — addressed by the OJIT v4
+// layout so generated guards need not chase m->system). Needed because the
+// boot claim runs in LoadProgram, after the boot Machine already exists;
+// NewMachine covers every Machine created afterwards.
+static void OwcDmSyncMachines(struct System *s) {
+  struct Dll *e;
+  LOCK(&s->machines_lock);
+  for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
+    struct Machine *m = MACHINE_CONTAINER(e);
+    m->dm_base = s->dm_base;
+    m->dm_flags = s->dm_flags;
+    m->dm_ceil = s->dm_ceil;
+  }
+  UNLOCK(&s->machines_lock);
 }
 
 // Releases the System's partition back to the one-slot free list. Stale
@@ -222,6 +242,7 @@ void OwcDmRelease(struct System *s) {
   }
   free(s->dm_flags);
   s->dm_flags = 0;
+  OwcDmSyncMachines(s);
 }
 #endif
 
@@ -647,6 +668,13 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
   m->ctid = 0;
   m->oplen = 0;
   m->system = system;
+#ifdef OWC_WASM
+  // Direct-map mirrors (OJIT v4 layout): a Machine's System never changes;
+  // OwcDmSyncMachines refreshes these if the System claims/releases later.
+  m->dm_base = system->dm_base;
+  m->dm_flags = system->dm_flags;
+  m->dm_ceil = system->dm_ceil;
+#endif
   m->mode = system->mode;
   m->thread = pthread_self();
   Write32(m->sigaltstack.flags, SS_DISABLE_LINUX);

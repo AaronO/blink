@@ -708,6 +708,13 @@ bool CreatePath(P) {
       // self-loop back edge closes with a kind-15 record instead of chaining.
       m->path.region = OwcJitRegionWanted(&m->system->jit, pc);
       m->path.jb->owc_region = m->path.region;
+#ifdef OWC_WASM
+      // Direct-map Phase 2: a direct-mapped System's paths carry the v4
+      // layout so the host emits window/bitmap guard bodies. Latch-filtered
+      // inside the setter; paged Systems keep today's descriptors verbatim.
+      OwcJitBlockSetDm(m->path.jb, m->system->dm_base != 0,
+                       (u32)m->system->dm_ceil);
+#endif
 #endif
       JIP_LOGF("starting new path jit_pc:%" PRIxPTR " at pc:%" PRIx64,
                GetJitPc(m->path.jb), pc);

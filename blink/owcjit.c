@@ -40,6 +40,12 @@ struct OwcJitMachineState {
 // rebuilds affected paths as plain v1/v2 (one failed compile + one re-warm
 // process-wide; never a blacklist). See OWC_JIT_VERSION_MEM in owcjit.h.
 static bool g_owc_host_rejects_mem;
+// Same latch discipline for the v4 (direct-map) layout: a pre-v4 host's
+// -EINVAL turns v4 emission off process-wide and heat rebuilds affected
+// paths as v3-and-below (TLB guard bodies keep working against direct-mode
+// PTEs — the Phase-1 PAGE_HOST-compatible encoding). Layered with the mem
+// latch: if the rebuilt v3 descriptor ALSO fails, the mem latch fires next.
+static bool g_owc_host_rejects_dm;
 static unsigned g_owc_jit_hot_threshold;
 static unsigned g_owc_jit_region_threshold;
 static u32 g_owc_jit_region_budget;
@@ -288,8 +294,14 @@ static bool OwcJitCanLowerMovReg(u64 rde, i64 disp, u64 uimm0) {
          !Osz(rde) && !disp && !uimm0;
 }
 
+void OwcJitBlockSetDm(struct JitBlock *jb, bool dm, u32 ceil) {
+  if (!jb) return;
+  jb->owc_dm = dm && !g_owc_host_rejects_dm;
+  jb->owc_dm_ceil = ceil;
+}
+
 static bool OwcJitAppendLayout(struct JitBlock *jb) {
-  u32 words[OWC_JIT_MEM_LAYOUT_WORDS];
+  u32 words[OWC_JIT_DM_LAYOUT_WORDS];
   size_t i, nwords, n, off;
   if (!jb || jb->owc_failed || jb->owc_records == 0xffff) {
     return FailJitBlock(jb);
@@ -325,6 +337,24 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
     words[kOwcJitLayoutWriteSize] = offsetof(struct Machine, writesize);
     nwords = OWC_JIT_MEM_LAYOUT_WORDS;
   }
+#ifdef OWC_WASM
+  if (jb->owc_dm) {
+    // Direct-map (v4): always the full 20-word form — the v2/v3 words are
+    // populated whether or not the path is a region or carries stores, and
+    // the dm words let the host emit the window/bitmap guard bodies.
+    words[kOwcJitLayoutFlags] = offsetof(struct Machine, flags);
+    words[kOwcJitLayoutAttention] = offsetof(struct Machine, attention);
+    words[kOwcJitLayoutRegionBudget] =
+        offsetof(struct Machine, owc_region_budget);
+    words[kOwcJitLayoutWriteAddr] = offsetof(struct Machine, writeaddr);
+    words[kOwcJitLayoutWriteSize] = offsetof(struct Machine, writesize);
+    words[kOwcJitLayoutDmBase] = offsetof(struct Machine, dm_base);
+    words[kOwcJitLayoutDmFlags] = offsetof(struct Machine, dm_flags);
+    words[kOwcJitLayoutDmCeil] = jb->owc_dm_ceil;
+    nwords = OWC_JIT_DM_LAYOUT_WORDS;
+    jb->owc_dm_layout = true;
+  }
+#endif
   n = 6 + nwords * 4;
   off = jb->index;
   if (!GrowJitBuf(jb, off + n)) return FailJitBlock(jb);
@@ -337,9 +367,10 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
   jb->owc_layout_off = off;
   jb->index += n;
   jb->owc_has_layout = true;
-  Write16(jb->addr + 4, jb->owc_mem_layout ? OWC_JIT_VERSION_MEM
-                        : jb->owc_region  ? OWC_JIT_VERSION_REGION
-                                          : OWC_JIT_VERSION);
+  Write16(jb->addr + 4, jb->owc_dm_layout  ? OWC_JIT_VERSION_DM
+                        : jb->owc_mem_layout ? OWC_JIT_VERSION_MEM
+                        : jb->owc_region   ? OWC_JIT_VERSION_REGION
+                                           : OWC_JIT_VERSION);
   Write16(jb->addr + 6, ++jb->owc_records);
   STATISTIC(++owc_jit_records);
   return true;
@@ -358,6 +389,11 @@ static bool OwcJitAppendLayoutMem(struct JitBlock *jb) {
     return OwcJitAppendLayout(jb);
   }
   if (jb->owc_mem_layout) return true;
+  if (jb->owc_dm_layout) {
+    // The 20-word v4 form already carries writeaddr/writesize.
+    jb->owc_mem_layout = true;
+    return true;
+  }
   oldwords = jb->owc_region ? OWC_JIT_REGION_LAYOUT_WORDS
                             : OWC_JIT_LAYOUT_WORDS;
   at = jb->owc_layout_off + 6 + oldwords * 4;
@@ -1481,6 +1517,22 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
         }
       } else {
         FreeCompiled((uintptr_t)func);
+      }
+    } else if (jb->owc_dm_layout && jb->virt) {
+      // Direct-map fallback: a pre-v4 host returns -EINVAL for the 20-word
+      // layout. Latch process-wide so later paths re-emit v3-and-below
+      // (identical records; the host's TLB guard bodies stay correct against
+      // direct-mode PTEs), and drop the hook WITHOUT blacklisting — heat
+      // rebuilds it. Layered with the mem latch below: if the rebuilt v3
+      // descriptor also fails on a pre-v3 host, that latch fires next.
+      STATISTIC(++owc_jit_compile_fails);
+      g_owc_host_rejects_dm = true;
+      if (jb->owc_region) {
+        OwcJitRejectRegion(jit, jb->virt);
+      } else {
+        LockJit(jit);
+        DeleteHookUnlocked(jit, jb->virt);
+        UnlockJit(jit);
       }
     } else if (jb->owc_mem_kinds && jb->virt) {
       // Memory-ops fallback: a pre-v3 host returns -EINVAL for the 17-word

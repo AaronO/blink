@@ -209,6 +209,13 @@ struct JitBlock {
   bool owc_mem_kinds;   // block carries kind-22+ memory records — a compile
                         // failure latches g_owc_host_rejects_mem and rebuilds
                         // without them instead of blacklisting
+  bool owc_dm;          // path's System is direct-mapped: any layout emits
+                        // in the 20-word v4 form (set via OwcJitBlockSetDm,
+                        // already latch-filtered)
+  bool owc_dm_layout;   // layout was actually emitted in the v4 form — a
+                        // compile failure latches g_owc_host_rejects_dm and
+                        // rebuilds as v3-and-below instead of blacklisting
+  u32 owc_dm_ceil;      // window size in bytes (v4 layout value word)
   size_t owc_layout_off;  // byte offset of the layout record (v3 upgrade)
   bool owc_terminal_jcc;  // block ends in an absorbed terminal JE/JNE
   bool owc_region;        // path is being rebuilt in tier-2 region mode

@@ -19,12 +19,26 @@
 // deletes the hook WITHOUT blacklisting, so heat rebuilds the identical path
 // minus store-class records (kept as generic calls) as plain v1/v2.
 #define OWC_JIT_VERSION_MEM 3
+// Direct-map descriptor (direct-mapped guest memory plan, Phase 2): the
+// layout record grows to 20 words — dm_base/dm_flags Machine offsets plus
+// the dm_ceil window VALUE appended after the v3 words (12..16 are always
+// populated in the 20-word form, region/store or not). Emitted ONLY when
+// the path's System runs direct-mapped (m->system->dm_base != 0), so
+// paged-mode descriptors stay byte-identical to today's. The host swaps the
+// guarded-access TLB guard body for the window/bitmap form; record kinds
+// and semantics are unchanged. A pre-v4 host returns -EINVAL; FinishJit
+// then latches g_owc_host_rejects_dm process-wide and deletes the hook
+// WITHOUT blacklisting, so heat rebuilds the identical records as v3/v2/v1
+// (TLB guards keep working against direct-mode PTEs — Phase-1 encoding).
+#define OWC_JIT_VERSION_DM 4
 #define OWC_JIT_LAYOUT_WORDS   12
 // v2 layout appends flags/attention/region-budget offsets (words 12..14).
 #define OWC_JIT_REGION_LAYOUT_WORDS 15
 // v3 layout appends writeaddr/writesize offsets (words 15..16) after the v2
 // words (12..14 are always populated in the 17-word form, region or not).
 #define OWC_JIT_MEM_LAYOUT_WORDS 17
+// v4 layout appends dm_base/dm_flags offsets + the dm_ceil value (17..19).
+#define OWC_JIT_DM_LAYOUT_WORDS 20
 #define OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER (1ull << 63)
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
@@ -423,6 +437,12 @@ enum OwcJitLayoutWord {
   // v3 (memory-ops) extension words — only present in the 17-word form.
   kOwcJitLayoutWriteAddr,
   kOwcJitLayoutWriteSize,
+  // v4 (direct-map) extension words — only present in the 20-word form.
+  // DmBase/DmFlags are struct Machine offsets (mirrors of the System's
+  // partition state); DmCeil is the window size in bytes as a VALUE.
+  kOwcJitLayoutDmBase,
+  kOwcJitLayoutDmFlags,
+  kOwcJitLayoutDmCeil,
 };
 
 #ifdef OWC_JIT_MOCK
@@ -482,6 +502,11 @@ void OwcJitLeaRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitBitscanLayout(struct Machine *, u64, u64, u64);
 void OwcJitMaterializeFlags(struct Machine *, u64, u64, u64);
 void OwcJitMarkPathOp(struct JitBlock *, u64);
+// Direct-map plan Phase 2: mark a fresh path's block as belonging to a
+// direct-mapped System (layout upgrades to the v4/20-word form). Consults
+// the g_owc_host_rejects_dm latch, so a rejected host quietly reverts every
+// later path to the v3-and-below forms. `ceil` is the window size in bytes.
+void OwcJitBlockSetDm(struct JitBlock *, bool dm, u32 ceil);
 bool OwcJitIsTerminalJcc(u64);
 bool OwcJitCanAbsorbTerminalJcc(struct Machine *, u64, i64);
 bool OwcJitAppendTerminalJcc(struct Machine *, u64, i64);

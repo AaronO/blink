@@ -587,6 +587,16 @@ struct Machine {               //
   u64 owc_spawn_probe_stack;             //
   u64 owc_spawn_probe_ptid;              //
   u64 owc_spawn_probe_ctid;              //
+  // JIT-visible mirrors of the System's direct-map state (direct-map plan
+  // Phase 2): the OJIT v4 layout addresses these MACHINE fields so generated
+  // guards load dm_flags/dm_base in one hop instead of chasing m->system. A
+  // Machine's System never changes; the mirrors are written by NewMachine
+  // and refreshed by OwcDmMaybeClaim/OwcDmRelease (the boot claim happens in
+  // LoadProgram, after the boot Machine already exists). dm_base == 0 keeps
+  // the exact paged-mode meaning of the System fields.
+  u8 *dm_base;                           //
+  u8 *dm_flags;                          //
+  u64 dm_ceil;                           //
 #endif
 #ifdef OWC_JIT
   // Tier-2 region loop budget: generated region code loads this at entry and
