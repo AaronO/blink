@@ -175,10 +175,18 @@ static int OwcDmMaxPartitions(void) {
 }
 
 bool OwcDmEnabled(void) {
+  // Default ON since the dual-guard host tranche (plan §11.5/§12) cleared
+  // the last flip blocker: above-window pages (Go's 0xc000000000 heap
+  // arena, bun's gigacage) now resolve through the JIT guards' inline TLB
+  // arm instead of the fallback helper, and the full Phase-4 soak ran
+  // green with every battery workload >= flat in direct mode.
+  // OWC_DIRECT_MAP=0 restores fully-paged mode (the A/B lane and the
+  // escape hatch; paged Systems remain first-class — partition exhaustion
+  // and iscosmo images still run paged automatically).
   static int enabled = -1;
   if (enabled < 0) {
     const char *s = getenv("OWC_DIRECT_MAP");
-    enabled = s && *s && *s != '0';
+    enabled = !s || !*s || *s != '0';
   }
   return enabled;
 }
