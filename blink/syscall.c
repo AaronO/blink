@@ -6503,6 +6503,23 @@ static i64 SysPreadv(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   return SysPreadv2(m, fildes, iovaddr, iovlen, offset, 0);
 }
 
+// The raw preadv2/pwritev2 ABI splits the offset across two registers
+// (r10 = pos_l, r8 = pos_h) with flags in r9. The old 5-arity dispatch fed
+// pos_h into `flags`, so every call with offset -1 (pos_h == -1, "use file
+// position" — how Bun reads stdin) came back EINVAL, and real flags were
+// silently dropped for small offsets.
+static i64 SysPreadv2Abi(struct Machine *m, i32 fildes, i64 iovaddr,
+                         u32 iovlen, i64 pos_l, i64 pos_h, i32 flags) {
+  i64 offset = (i64)(((u64)pos_h << 32) | (u32)pos_l);
+  return SysPreadv2(m, fildes, iovaddr, iovlen, offset, flags);
+}
+
+static i64 SysPwritev2Abi(struct Machine *m, i32 fildes, i64 iovaddr,
+                          u32 iovlen, i64 pos_l, i64 pos_h, i32 flags) {
+  i64 offset = (i64)(((u64)pos_h << 32) | (u32)pos_l);
+  return SysPwritev2(m, fildes, iovaddr, iovlen, offset, flags);
+}
+
 static i64 SysPwritev(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                       i64 offset) {
   if (offset < 0) return einval();
@@ -10707,8 +10724,8 @@ void OpSyscall(P) {
     SYSCALL(3, 0x144, "membarrier", SysMembarrier, STRACE_3);
     SYSCALL(3, 0x145, "mlock2", SysMlock2, STRACE_3);
     SYSCALL(6, 0x146, "copy_file_range", SysCopyFileRange, STRACE_6);
-    SYSCALL(5, 0x147, "preadv2", SysPreadv2, STRACE_PREADV2);
-    SYSCALL(5, 0x148, "pwritev2", SysPwritev2, STRACE_PWRITEV2);
+    SYSCALL(6, 0x147, "preadv2", SysPreadv2Abi, STRACE_PREADV2);
+    SYSCALL(6, 0x148, "pwritev2", SysPwritev2Abi, STRACE_PWRITEV2);
     SYSCALL(5, 0x14C, "statx", SysStatx, STRACE_5);
     SYSCALL(3, 0x1B4, "close_range", SysCloseRange, STRACE_3);
 #if defined(OWC_SYNTH_FDS) || defined(HAVE_EPOLL_PWAIT1)
