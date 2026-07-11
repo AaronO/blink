@@ -50,6 +50,7 @@
 struct Allocator {
   pthread_mutex_t_ lock;
   struct HostPage *pages GUARDED_BY(lock);
+  struct HostPage *tail GUARDED_BY(lock);
 } g_allocator = {
     PTHREAD_MUTEX_INITIALIZER_,
 };
@@ -119,10 +120,15 @@ static u64 TrackHostPage(u8 *ptr) {
 void FreeAnonymousPage(struct System *s, u8 *page) {
   struct HostPage *h;
   unassert((h = NewHostPage()));
-  LOCK(&g_allocator.lock);
   h->page = page;
-  h->next = g_allocator.pages;
-  g_allocator.pages = h;
+  h->next = 0;
+  LOCK(&g_allocator.lock);
+  if (g_allocator.tail) {
+    g_allocator.tail->next = h;
+  } else {
+    g_allocator.pages = h;
+  }
+  g_allocator.tail = h;
   UNLOCK(&g_allocator.lock);
 }
 
@@ -514,7 +520,9 @@ u64 AllocateAnonymousPage(struct System *s) {
   struct HostPage *h;
   LOCK(&g_allocator.lock);
   if ((h = g_allocator.pages)) {
-    g_allocator.pages = h->next;
+    if (!(g_allocator.pages = h->next)) {
+      g_allocator.tail = 0;
+    }
     UNLOCK(&g_allocator.lock);
     page = h->page;
     FreeHostPage(h);
@@ -526,14 +534,29 @@ u64 AllocateAnonymousPage(struct System *s) {
   page = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE,
                            MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0);
   if (!page) return -1;
-  LOCK(&g_allocator.lock);
-  for (i = n; i-- > 1;) {
-    unassert((h = NewHostPage()));
-    h->page = page + i * 4096;
-    h->next = g_allocator.pages;
-    g_allocator.pages = h;
+  {
+    struct HostPage *head = 0;
+    struct HostPage *tail = 0;
+    for (i = 1; i < n; ++i) {
+      unassert((h = NewHostPage()));
+      h->page = page + i * 4096;
+      h->next = 0;
+      if (tail) {
+        tail->next = h;
+      } else {
+        head = h;
+      }
+      tail = h;
+    }
+    LOCK(&g_allocator.lock);
+    if (g_allocator.tail) {
+      g_allocator.tail->next = head;
+    } else {
+      g_allocator.pages = head;
+    }
+    g_allocator.tail = tail;
+    UNLOCK(&g_allocator.lock);
   }
-  UNLOCK(&g_allocator.lock);
 Finished:
   s->rss += 1;
   i = TrackHostPage(page);
@@ -784,6 +807,10 @@ static void RemoveVirtual(struct System *s, i64 virt, i64 size,
   unsigned pi, p1;
   unassert(!(virt & 4095));
   MEM_LOGF("RemoveVirtual(%#" PRIx64 ", %#" PRIx64 ")", virt, size);
+  // Invalidate every Machine before a physical page can be returned to the
+  // shared allocator and reused. The caller invalidates again after the walk
+  // with the precise icache state; this early pass closes the reuse window.
+  InvalidateSystem(s, true, false);
   for (pde = 0, end = virt + size; virt < end; virt += (u64)1 << i) {
     for (pt = s->cr3, i = 39;; i -= 9) {
       pi = p1 = (virt >> i) & 511;
