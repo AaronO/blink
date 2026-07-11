@@ -361,6 +361,20 @@ struct System {
   // child inherits its parent's session/group by number.
   int owc_sid;
   int owc_pgid;
+  // OWC_VA_TRACE=1 instrumentation (Phase 0 of the direct-mapped-memory
+  // plan, docs/audits/blink-direct-mapped-memory-plan-2026-07-11.md in
+  // owc): per-System guest VA/memory-demand accounting, dumped to stderr
+  // at process teardown. Zero-cost when the env flag is off (one cached
+  // bool test per ReserveVirtual/HandlePageFault commit).
+  bool owc_va_dumped;
+  u64 owc_va_maxend;        // max end VA of any mapping
+  u64 owc_va_maxend_lt4g;   // max end VA of any mapping below 4 GiB
+  u64 owc_va_imgbrk_end;    // max end VA of mappings starting < automapstart
+  u64 owc_va_peak_vss;      // peak s->vss (4 KiB pages)
+  u64 owc_va_peak_rss;      // peak s->rss (4 KiB pages)
+  u64 owc_va_biggest_map;   // largest single ReserveVirtual size (bytes)
+  u64 owc_va_map_count[6];  // mappings by size: <=64K,1M,16M,64M,512M,more
+  u64 owc_va_map_pages[6];  // pages by the same size classes
 #endif
 };
 
@@ -372,6 +386,10 @@ static inline int OwcSystemSid(const struct System *s) {
 static inline int OwcSystemPgid(const struct System *s) {
   return s->owc_pgid > 0 ? s->owc_pgid : s->pid;
 }
+
+bool OwcVaTraceEnabled(void);
+void OwcVaTraceMap(struct System *, i64, i64);
+void OwcVaTraceDump(struct System *);
 #endif
 
 // Default segment selector values in non-metal mode, per Linux 5.9

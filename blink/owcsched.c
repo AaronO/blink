@@ -619,6 +619,9 @@ static void OwcSchedRemoveSystem(struct System *s, int rc) {
 }
 
 static _Noreturn void OwcSchedFinish(int rc) {
+  // The root process's System is never FreeSystem'd on the exit path;
+  // flush its OWC_VA_TRACE record (no-op unless the env flag is set).
+  if (g_machine && g_machine->system) OwcVaTraceDump(g_machine->system);
   OwcSchedResetTasks();
   // negative rc = terminated by signal -rc: exit 128+sig like a shell
   exit(rc < 0 ? 128 + (-rc & 0x7f) : rc);

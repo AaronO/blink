@@ -111,6 +111,12 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
       }
     }
   } while (entry & PAGE_RSRV);
+#ifdef OWC_WASM
+  if (entry && OwcVaTraceEnabled() &&
+      (u64)m->system->rss > m->system->owc_va_peak_rss) {
+    m->system->owc_va_peak_rss = m->system->rss;
+  }
+#endif
   return entry;
 }
 

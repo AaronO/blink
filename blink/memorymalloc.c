@@ -59,6 +59,87 @@ struct Allocator {
 struct Machine g_bssmachine;
 struct HostPages g_hostpages;
 
+#ifdef OWC_WASM
+// ── OWC_VA_TRACE=1: guest VA / memory-demand accounting ────────────────
+// Phase 0 of the direct-mapped-memory plan: measures, per guest process
+// (struct System), the address-space facts that size the direct window
+// (DM_CEIL) and the automap split — peak vss/rss, image+brk extent, the
+// mapping-size distribution, and the max mapped VA. Dumped to stderr at
+// process teardown (FreeSystem / scheduler finish).
+
+bool OwcVaTraceEnabled(void) {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *s = getenv("OWC_VA_TRACE");
+    enabled = s && *s && *s != '0';
+  }
+  return enabled;
+}
+
+static int OwcVaSizeClass(u64 size) {
+  if (size <= 64 * 1024) return 0;
+  if (size <= 1024 * 1024) return 1;
+  if (size <= 16 * 1024 * 1024) return 2;
+  if (size <= 64 * 1024 * 1024) return 3;
+  if (size <= 512 * 1024 * 1024) return 4;
+  return 5;
+}
+
+// Records one successful ReserveVirtual(virt, size). Also refreshes peak
+// vss/rss (callers update s->vss/s->rss before calling this).
+void OwcVaTraceMap(struct System *s, i64 virt, i64 size) {
+  int klass;
+  u64 end;
+  if (!OwcVaTraceEnabled()) return;
+  end = (u64)virt + (u64)size;
+  if (end > s->owc_va_maxend) s->owc_va_maxend = end;
+  if ((u64)virt < ((u64)1 << 32) && end > s->owc_va_maxend_lt4g) {
+    s->owc_va_maxend_lt4g = end;
+  }
+  if (virt >= 0 && virt < FLAG_automapstart && end > s->owc_va_imgbrk_end) {
+    s->owc_va_imgbrk_end = end;
+  }
+  if ((u64)size > s->owc_va_biggest_map) s->owc_va_biggest_map = size;
+  klass = OwcVaSizeClass(size);
+  s->owc_va_map_count[klass] += 1;
+  s->owc_va_map_pages[klass] += ROUNDUP((u64)size, 4096) / 4096;
+  if ((u64)s->vss > s->owc_va_peak_vss) s->owc_va_peak_vss = s->vss;
+  if ((u64)s->rss > s->owc_va_peak_rss) s->owc_va_peak_rss = s->rss;
+}
+
+void OwcVaTraceDump(struct System *s) {
+  static const char *const kClassNames[6] = {"64K", "1M",   "16M",
+                                             "64M", "512M", "big"};
+  char buf[512];
+  char maps[192];
+  size_t n;
+  int i;
+  if (!OwcVaTraceEnabled() || s->owc_va_dumped || !s->loaded) return;
+  s->owc_va_dumped = true;
+  if ((u64)s->vss > s->owc_va_peak_vss) s->owc_va_peak_vss = s->vss;
+  if ((u64)s->rss > s->owc_va_peak_rss) s->owc_va_peak_rss = s->rss;
+  for (n = 0, i = 0; i < 6; ++i) {
+    if (!s->owc_va_map_count[i]) continue;
+    n += snprintf(maps + n, sizeof(maps) - n, " <=%s:%llu/%lluK",
+                  kClassNames[i], (unsigned long long)s->owc_va_map_count[i],
+                  (unsigned long long)(s->owc_va_map_pages[i] * 4));
+    if (n >= sizeof(maps)) break;
+  }
+  snprintf(buf, sizeof(buf),
+           "[va-trace] pid=%d exe=%s peak_vss=%lluK peak_rss=%lluK "
+           "imgbrk_end=%#llx maxend_lt4g=%#llx maxend=%#llx "
+           "biggest_map=%lluK maps:%s\n",
+           s->pid, s->elf.prog ? s->elf.prog : "?",
+           (unsigned long long)(s->owc_va_peak_vss * 4),
+           (unsigned long long)(s->owc_va_peak_rss * 4),
+           (unsigned long long)s->owc_va_imgbrk_end,
+           (unsigned long long)s->owc_va_maxend_lt4g,
+           (unsigned long long)s->owc_va_maxend,
+           (unsigned long long)(s->owc_va_biggest_map / 1024), maps);
+  WriteErrorString(buf);
+}
+#endif
+
 static void FillPage(void *p, int c) {
   memset(p, c, 4096);
 }
@@ -395,6 +476,9 @@ void RemoveOtherThreads(struct System *s) {
 
 void FreeSystem(struct System *s) {
   THR_LOGF("pid=%d FreeSystem", s->pid);
+#ifdef OWC_WASM
+  OwcVaTraceDump(s);
+#endif
   unassert(dll_is_empty(s->machines));  // Use KillOtherThreads & FreeMachine
   FreeHostPages(s);
   unassert(!pthread_mutex_destroy(&s->machines_lock));
@@ -1160,6 +1244,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
         if ((virt += 4096) >= end) {
           s->rss += rss_delta;
           s->vss += vss_delta;
+#ifdef OWC_WASM
+          OwcVaTraceMap(s, result, size);
+#endif
 #ifndef DISABLE_JIT
           if (HasLinearMapping() && !IsJitDisabled(&s->jit)) {
             result = ProtectRwxMemory(s, result, result, size, pagesize, prot);
