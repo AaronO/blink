@@ -19,10 +19,9 @@
 #include "blink/assert.h"
 #include "blink/endian.h"
 #include "blink/machine.h"
-
-#ifdef OWC_WASM
 #include <stdlib.h>
 
+#ifdef OWC_WASM
 static bool OwcAdvertiseExperimentalAvx2(void) {
   const char *value = getenv("OWC_EXPERIMENTAL_AVX2");
   return value && value[0] == '1' && !value[1];

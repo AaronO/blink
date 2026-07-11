@@ -796,7 +796,12 @@ error: unsupported executable; we need:\n\
       OwcDmMaybeClaim(m->system);
     }
 #endif
-    if (IsBinFile(prog)) {
+    // A `.bin` suffix denotes a raw flat image only when its bytes are not
+    // an ELF executable. Artifact stores commonly give ELF files a `.bin`
+    // fixture suffix; treating their ELF header as x86 code jumps into the
+    // program-header table instead of honoring the ELF entry point.
+    if (IsBinFile(prog) &&
+        (mapsize < 4 || READ32(map) != READ32("\177ELF"))) {
       elf->base = 0x400000;
       LoadFlatExecutable(m, elf->base, prog, map, mapsize, fd);
       execstack = true;
