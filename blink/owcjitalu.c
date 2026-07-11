@@ -153,6 +153,15 @@ static bool AluMemLowerDisabled(void) {
   return off;
 }
 
+static bool DivLowerDisabled(void) {
+  static int off = -1;
+  if (off < 0) {
+    const char *s = getenv("OWC_JIT_NO_DIV_LOWER");
+    off = s && *s && strcmp(s, "0") != 0;
+  }
+  return off;
+}
+
 // M3 fallback for kOwcJitKindAluReg records: exact same state effect as the
 // host's direct lowering (result only, no flag writes — liveness proved the
 // clobbered flags dead at record time). See owcjit.h for the control word.
@@ -782,6 +791,26 @@ static int TryAppendGrp3(P, struct JitBlock *jb) {
              : -1;
 }
 
+// Unsigned divq r64: the host can use wasm i64.div_u when the live
+// high dividend is zero and the divisor is nonzero. The layout helper owns
+// every other case, including both architectural #DE conditions.
+static int TryAppendDivqReg(P, struct JitBlock *jb) {
+  u64 ctl;
+  unsigned src;
+  if (DivLowerDisabled()) return 0;
+  if (Mopcode(rde) != 0x0F7 || ModrmReg(rde) != 6) return 0;
+  if (!IsModrmRegister(rde) || !Rexw(rde) || Osz(rde)) return 0;
+  src = RexbRm(rde);
+  // The host fast arm requires RDX==0 and divisor!=0. A divisor sourced
+  // from RDX can never satisfy both predicates, so leave it generic.
+  if (src == 2) return 0;
+  ctl = (u64)offsetof(struct Machine, weg) | (u64)src << 32;
+  return OwcJitAppendRecordKind(jb, kOwcJitKindDivqReg, kOwcJitSigM3,
+                                (void *)OwcJitDivqRegLayout, ctl, 0, 0)
+             ? 1
+             : -1;
+}
+
 // Tier-1 eager-flags cmp/test (kind 26): register/immediate r32/r64 forms
 // on STRAIGHT-LINE paths only. Region paths return 0 here — the lazy kinds
 // 16/17 (owcjitflags.c) own cmp/test inside regions, where the loop back
@@ -956,6 +985,7 @@ int OwcJitTryAppendAluReg(P) {
   // xmm ops interpret 66/F2/F3 prefixes themselves, so they are tried
   // before the Osz gate that protects the 16-bit GPR forms below.
   if ((shifted = TryAppendXmmReg(A, jb))) return shifted;
+  if ((shifted = TryAppendDivqReg(A, jb))) return shifted;
   if (Osz(rde)) return 0;
   if ((shifted = TryAppendShiftReg(A, jb))) return shifted;
   if ((shifted = TryAppendLea(A, jb))) return shifted;

@@ -260,6 +260,19 @@ static void OpDivRdxRaxEvqpUnsigned64(P, u8 *p) {
 #endif
 }
 
+#if defined(HAVE_JIT) && defined(OWC_JIT)
+// Exact M3 fallback for kOwcJitKindDivqReg. Keeping this wrapper beside the
+// existing implementation lets both HAVE_INT128 and portable DubbleDiv
+// builds share the interpreter's divide-by-zero / quotient-overflow path.
+void OwcJitDivqRegLayout(struct Machine *m, u64 ctl, u64 reserved1,
+                         u64 reserved2) {
+  unsigned src = ctl >> 32 & 15;
+  (void)reserved1;
+  (void)reserved2;
+  OpDivRdxRaxEvqpUnsigned64(m, 0, 0, 0, m->weg[src]);
+}
+#endif
+
 void OpDivRdxRaxEvqpSigned(P) {
   u8 *p = GetModrmRegisterWordPointerReadOszRexw(A);
   if (Rexw(rde)) {

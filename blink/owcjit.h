@@ -470,6 +470,17 @@ enum OwcJitKind {
   // OwcOpAluRegRmJust fallback selected today. The record carries the normal
   // read-side layout and participates in the existing memory-kind latch.
   kOwcJitKindAluMem = 29,
+  // Unsigned 64-bit register-direct DIV (F7 /6, REX.W). The fast host arm
+  // is intentionally restricted to the common non-overflowing dividend
+  // shape RDX==0 and a nonzero divisor; every other runtime state calls the
+  // exact layout helper, which retains x86 #DE behavior. args[0]:
+  //   bits[31:0]  offsetof(struct Machine, weg) (host validates == 24)
+  //   bits[35:32] divisor GPR index
+  //   bits[63:36] zero
+  // args[1] = args[2] = 0. The carried OwcJitDivqRegLayout helper executes
+  // the complete 128/64 division, including divide-by-zero and quotient-
+  // overflow faults, so hosts which do not lower kind 30 remain exact.
+  kOwcJitKindDivqReg = 30,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
@@ -535,6 +546,7 @@ void OwcJitMovImmLayout(struct Machine *, u64, u64, u64);
 void OwcJitImulRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitCmovRegLayout(struct Machine *, u64, u64, u64);
 void OwcJitXmmRegLayout(struct Machine *, u64, u64, u64);
+void OwcJitDivqRegLayout(struct Machine *, u64, u64, u64);
 // No-op fallbacks carried by the chain records so pre-chaining hosts stay
 // correct (they ignore `kind` and call the record's fn helper).
 void OwcJitChainInfo(struct Machine *, u64, u64, u64);
