@@ -37,6 +37,7 @@
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/ndelay.h"
+#include "blink/owcdrm.h"
 #include "blink/owcpty.h"
 #include "blink/syscall.h"
 #include "blink/thread.h"
@@ -470,6 +471,9 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
 #ifdef OWC_WASM
   if (fd && OwcPtyIsCb(fd->cb)) {
     return OwcPtyIoctl(m, fd, request, addr);
+  }
+  if (fd && OwcDrmIsCb(fd->cb)) {
+    return OwcDrmIoctl(m, fd, request, addr);
   }
   if (!fd &&
       (!IsOwcTtyIoctl(request) || OwcTtyIsatty(ttyfildes) <= 0)) {

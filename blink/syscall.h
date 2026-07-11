@@ -85,6 +85,9 @@ int OwcSpawnProbeCloseRange(struct Machine *, u32, u32, u32);
 // pty open interception (defined in syscall.c, used by open.c): returns a
 // guest fd, -1 with errno set, or INT_MIN when the path isn't pty-related.
 int OwcPtySysOpen(struct Machine *, const char *, i32, int);
+// /dev/dri/renderD128 open interception (defined in syscall.c, used by
+// open.c): returns a guest fd, -1 with errno set, or INT_MIN otherwise.
+int OwcDrmSysOpen(struct Machine *, const char *, i32, int);
 // installs a fresh VFS fd with a per-process-unique guest number (they can
 // differ after dup/dup2/pty renumbering); fds.lock must be held.
 struct Fd *OwcAddVfsGuestFdLocked(struct System *, int vfsfd, int oflags);

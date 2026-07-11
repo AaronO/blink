@@ -458,6 +458,18 @@ __attribute__((import_module("owc"), import_name("inotify_poll"))) int32_t
 OwcImportInotifyPoll(int32_t);
 __attribute__((import_module("owc"), import_name("inotify_close"))) int32_t
 OwcImportInotifyClose(int32_t);
+// Virtual /dev/dri/renderD128 (virtio-gpu DRM). drm_open() returns an i32
+// host device handle (< 0 = -linux_errno). drm_ioctl(dev, request, arg, argLen,
+// aux, auxLen) forwards one ioctl: `arg` is a scratch copy of the ioctl struct
+// (argLen = _IOC_SIZE), copied back to the guest afterwards for READ dirs; `aux`
+// carries variable-length side data (VIRTGPU_MAP reply, EXECBUFFER command +
+// bo-handle stream, GET_CAPS caps blob). Returns 0 or -linux_errno.
+__attribute__((import_module("owc"), import_name("drm_open"))) int32_t
+OwcImportDrmOpen(void);
+__attribute__((import_module("owc"), import_name("drm_ioctl"))) int32_t
+OwcImportDrmIoctl(int32_t, int64_t, void *, int32_t, void *, int32_t);
+__attribute__((import_module("owc"), import_name("drm_close"))) int32_t
+OwcImportDrmClose(int32_t);
 __attribute__((import_module("owc"), import_name("jit_compile"))) int32_t
 OwcImportJitCompile(const void *, int32_t);
 __attribute__((import_module("owc"), import_name("jit_free"))) int32_t

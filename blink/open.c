@@ -137,6 +137,10 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
   if ((fildes = OwcPtySysOpen(m, path, oflags, sysflags)) != INT_MIN) {
     return fildes;
   }
+  // /dev/dri/renderD128 is a blink-internal virtio-gpu device, not a VFS file.
+  if ((fildes = OwcDrmSysOpen(m, path, oflags, sysflags)) != INT_MIN) {
+    return fildes;
+  }
   {
     // POSIX shm_open lands on /dev/shm/<name>; see OwcShmRedirectPath.
     static char shmbuf[OWC_SHM_REDIRECT_BUF];

@@ -71,6 +71,7 @@
 #include "blink/ndelay.h"
 #include "blink/overlays.h"
 #include "blink/owclocks.h"
+#include "blink/owcdrm.h"
 #include "blink/owcpty.h"
 #include "blink/owcsched.h"
 #include "blink/owcshm.h"
@@ -2611,6 +2612,42 @@ InstallSlave:
   }
   return OwcPtyInstallFd(m, pfd, sysflags);
 }
+
+// installs a drm device as a guest fd. Like OwcPtyInstallFd, the guest NUMBER
+// comes from the high synthetic range; fd->fildes is overwritten with the drm
+// registry key so dup()/fork() sharing via ShareFd keeps working.
+static int OwcDrmInstallFd(struct Machine *m, struct OwcDrmFd *drm, int oflags) {
+  int fildes;
+  struct Fd *fd;
+  LOCK(&m->system->fds.lock);
+  if ((fildes = OwcAllocSyntheticFdLocked(m->system, 0, true)) != -1) {
+    if ((fd = AddFd(&m->system->fds, fildes, oflags))) {
+      fd->cb = &kFdCbOwcDrm;
+      fd->fildes = drm->key;
+    } else {
+      fildes = enomem();
+    }
+  }
+  UNLOCK(&m->system->fds.lock);
+  return fildes;
+}
+
+// intercepts open() of /dev/dri/renderD128. Returns a guest fd, -1 with errno
+// set, or INT_MIN when the path is not the render node (caller falls through
+// to the VFS — e.g. /dev/dri/card0 is intentionally left to 404 naturally).
+int OwcDrmSysOpen(struct Machine *m, const char *path, i32 goflags,
+                  int sysflags) {
+  int fildes;
+  struct OwcDrmFd *drm;
+  (void)goflags;
+  if (!OwcDrmIsRenderPath(path)) return INT_MIN;
+  if (!(drm = OwcDrmOpenDevice())) return -1;  // errno set by OwcDrmOpenDevice
+  // render nodes are opened O_RDWR; force it so mmap(MAP_SHARED) is permitted.
+  if ((fildes = OwcDrmInstallFd(m, drm, (sysflags & ~O_ACCMODE) | O_RDWR)) == -1) {
+    kFdCbOwcDrm.close(drm->key);
+  }
+  return fildes;
+}
 #endif /* OWC_WASM */
 
 static int OwcDupSynthetic(struct Machine *m, int fildes, int minfildes,
@@ -4365,6 +4402,10 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
   int oflags;
   bool fixedmap;
   i64 newautomap;
+#ifdef OWC_WASM
+  int drm_guest_fd = -1;
+  i64 drm_map_offset = -1;
+#endif
   if (!IsValidAddrSize(virt, size)) return einval();
   if (flags & MAP_GROWSDOWN_LINUX) return enotsup();
   if ((key = Prot2Page(prot)) == (u64)-1) return einval();
@@ -4400,9 +4441,28 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
       errno = EACCES;
       return -1;
     }
+#ifdef OWC_WASM
+    {
+      // /dev/dri/renderD128 buffer objects: VIRTGPU_MAP handed out a fake
+      // mmap offset; substitute the real backing VFS fd (offset 0) so the
+      // software MMU pread-populates from the bo file and owcshm tracks the
+      // MAP_SHARED range for write-back (owcdrm.c). Record the mapping after
+      // the reservation for TRANSFER_FROM_HOST readback.
+      int drm_backing = OwcDrmMmapBacking(m, fildes, offset);
+      if (drm_backing >= 0) {
+        drm_guest_fd = fildes;
+        drm_map_offset = offset;
+        fildes = drm_backing;
+        offset = 0;
+      } else {
+        fildes = OwcSysFdToVfs(m, fildes);
+      }
+    }
+#else
     // ReserveVirtual/OwcShmTrackMapping consume the underlying VFS fd;
     // guest numbers can differ after dup/dup2 renumbering.
     fildes = OwcSysFdToVfs(m, fildes);
+#endif
   }
   newautomap = -1;
   fixedmap = false;
@@ -4472,6 +4532,10 @@ CreateTheMap:
   if (virt != -1 && fildes != -1 && (flags & MAP_SHARED_LINUX) &&
       (prot & PROT_WRITE_LINUX)) {
     OwcShmTrackMapping(m->system, virt, size, fildes, offset);
+  }
+  // Record the active drm bo mapping for host->guest readback (owcdrm.c).
+  if (virt != -1 && drm_guest_fd >= 0) {
+    OwcDrmRecordMapping(m, drm_guest_fd, drm_map_offset, virt, size);
   }
 #endif
 Finished:
@@ -6980,6 +7044,17 @@ static int SysFstat(struct Machine *m, i32 fd, i64 staddr) {
     if (f && OwcPtyIsCb(f->cb)) {
       if (!(pfd = OwcPtyFindKey(f->fildes))) return ebadf();
       OwcPtyFillStat(&gst, pfd->master, pfd->pty->unit);
+      return CopyToUserWrite(m, staddr, &gst, sizeof(gst));
+    }
+    if (f && OwcDrmIsCb(f->cb)) {
+      // render node: char device, rdev = makedev(226, 128).
+      memset(&gst, 0, sizeof(gst));
+      Write64(gst.dev, 0x6);
+      Write64(gst.ino, 0x4000);
+      Write64(gst.nlink, 1);
+      Write32(gst.mode, 020666);  // S_IFCHR | 0666
+      Write64(gst.rdev, (OWC_DRM_RENDER_MAJOR << 8) | OWC_DRM_RENDER_MINOR);
+      Write64(gst.blksize, 4096);
       return CopyToUserWrite(m, staddr, &gst, sizeof(gst));
     }
   }
