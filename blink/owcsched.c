@@ -1094,14 +1094,19 @@ _Noreturn void OwcSchedStart(struct Machine *m) {
         break;
       case kOwcSchedBlock:
         break;
-      case kOwcSchedExit:
-        g_owc_sched.exitcode = t->exitcode;
-        if (t->machine->system == g_owc_sched.system) {
+      case kOwcSchedExit: {
+        // SYS_exit terminates one thread; the process ends only after its
+        // last thread exits. Whole-process teardown is handled by exit_group.
+        bool last_in_system =
+            OwcSchedCountTasksInSystem(t->machine->system) <= 1;
+        if (last_in_system) g_owc_sched.exitcode = t->exitcode;
+        if (last_in_system && t->machine->system == g_owc_sched.system) {
           OwcSchedFinish(t->exitcode);
         }
-        OwcSchedRemoveCurrent(OwcSchedCountTasksInSystem(t->machine->system) <= 1);
+        OwcSchedRemoveCurrent(last_in_system);
         if (!g_owc_sched.live) OwcSchedFinish(g_owc_sched.exitcode);
         break;
+      }
       case kOwcSchedExitGroup:
         if (g_owc_sched.exiting_group || t->machine->system == g_owc_sched.system) {
           OwcSchedFinish(g_owc_sched.exitcode);
