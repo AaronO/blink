@@ -736,6 +736,9 @@
 
 #define IOV_MAX_LINUX 1024
 
+// preadv2/pwritev2 flags (uapi/linux/fs.h)
+#define RWF_NOWAIT_LINUX 0x00000008
+
 #define WNOHANG_LINUX     0x00000001
 #define WUNTRACED_LINUX   0x00000002
 #define WEXITED_LINUX     0x00000004

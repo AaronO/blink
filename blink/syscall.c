@@ -6358,7 +6358,11 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   struct Fd *fd;
   struct Iovs iv;
   ssize_t (*readv_impl)(int, const struct iovec *, int);
-  if (flags) {
+  // RWF_NOWAIT = never block: perform the read and let EAGAIN surface
+  // instead of parking in the cooperative scheduler. Bun's stdin reader
+  // issues preadv2(0, ..., RWF_NOWAIT) after epoll readiness; rejecting
+  // the flag broke its whole stdin path with EINVAL.
+  if (flags & ~RWF_NOWAIT_LINUX) {
     LOGF("%s flags not supported yet: %#" PRIx32, "preadv2", flags);
     return einval();
   }
@@ -6388,8 +6392,9 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
           // Blocking readv on an empty fd must park in the scheduler like
           // SysRead does — musl stdio reads ttys/pipes via readv, and a
           // leaked EAGAIN sets the stream's error flag (fgets goes dead).
+          // RWF_NOWAIT explicitly requests the EAGAIN instead of blocking.
           owc_park = rc == -1 && errno == EAGAIN && !(oflags & O_NDELAY) &&
-                     OwcSchedIsActive();
+                     !(flags & RWF_NOWAIT_LINUX) && OwcSchedIsActive();
 #endif
         } else if (offset < 0) {
           return einval();
@@ -6428,7 +6433,9 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   struct Fd *fd;
   struct Iovs iv;
   ssize_t (*writev_impl)(int, const struct iovec *, int);
-  if (flags) {
+  // RWF_NOWAIT: writev EAGAIN already surfaces to the guest (no coop park
+  // on the write path), which is exactly the requested semantics.
+  if (flags & ~RWF_NOWAIT_LINUX) {
     LOGF("%s flags not supported yet: %#" PRIx32, "pwritev2", flags);
     return einval();
   }
