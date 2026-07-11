@@ -463,6 +463,19 @@ void InitMap(void) {
   FLAG_automapend = ScaleAddress(kAutomapEnd);
   FLAG_dyninterpaddr = ScaleAddress(kDynInterpAddr);
   FLAG_stacktop = ScaleAddress(kStackTop);
+  // On small virtual address spaces (32-bit hosts, wasm32), ScaleAddress
+  // halves kAutomapStart (0x200000000000) and kAutomapEnd (0x400000000000)
+  // down by the same power of two until they fit, which collapses BOTH to
+  // the same address (0x40000000 under a 0x7ffff000 vaspace). That makes
+  // the automap window degenerate: SysMmapImpl's wrap check
+  // (newautomap >= FLAG_automapend) fires after EVERY allocation, so the
+  // per-System automap cursor remains pinned at FLAG_automapstart and each
+  // anonymous mmap re-walks every existing mapping from 1 GiB up
+  // (FindVirtual), turning mmap-heavy guests quadratic. Give the window a
+  // real upper bound so the cursor can advance.
+  if (FLAG_automapend <= FLAG_automapstart) {
+    FLAG_automapend = FLAG_vaspace;
+  }
 }
 
 void *Mmap(void *addr,     //
