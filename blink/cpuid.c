@@ -181,8 +181,15 @@ void OpCpuid(P) {
       dx |= 1 << 24;   // fxsave
       dx |= 1 << 25;   // sse
       dx |= 1 << 26;   // sse2
-      cx |= 0 << 19;   // sse4.1
-      cx |= 0 << 20;   // sse4.2
+      // sse4.1/4.2 semantics landed in 5949239; hiding them breaks
+      // bun/simdutf, whose baseline build ships no scalar fallback —
+      // runtime dispatch then lands on the "unsupported" stub that
+      // returns {error, 0 words} and callers spin forever on zero
+      // progress. OWC_NO_SSE4 restores hiding for triage.
+      if (!getenv("OWC_NO_SSE4")) {
+        cx |= 1 << 19;  // sse4.1
+        cx |= 1 << 20;  // sse4.2
+      }
 #ifndef DISABLE_X87
       dx |= 1 << 0;  // fpu
 #endif
