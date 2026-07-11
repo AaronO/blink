@@ -1025,6 +1025,11 @@ static bool OwcJitCanVerifyOp(u64 rde) {
     case 0x320:
     case 0x322:
       return IsModrmRegister(rde);
+    case 0x0F6:  // grp3 byte / word forms: test/not/neg are pure register +
+    case 0x0F7:  // flags transitions; mul/imul/div/idiv (reg >= 4) stay
+                 // unverifiable (RaiseDivideError must never run on the
+                 // verify replay copy).
+      return IsModrmRegister(rde) && ModrmReg(rde) <= 3;
     default:
       return false;
   }

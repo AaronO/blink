@@ -342,6 +342,34 @@ enum OwcJitKind {
   // discipline as kinds 22/23; 12-word layout suffices.
   kOwcJitKindPush = 24,
   kOwcJitKindPop = 25,
+  // Tier-1 EAGER-FLAGS register/immediate cmp/test (r32/r64). Recorded on
+  // STRAIGHT-LINE paths only (region paths keep the lazy kinds 16/17 for
+  // cmp/test and leave grp3 test to kind 27): profiling showed busybox
+  // executes ~10M cmp/test generic helper calls OUTSIDE regions — the
+  // all-cc terminal absorption (kind-6 cc form) means the following Jcc is
+  // usually absorbed, leaving the cmp itself as a standalone hot record.
+  // The host computes FULL architectural EFLAGS inline in wasm — CF/ZF/SF/
+  // OF/AF and blink's lazy parity byte (the result's low byte stored in
+  // FLAGS_LP bits 24-31), byte-for-byte what kAlu[ALU_SUB]/kAlu[ALU_AND]
+  // write — so no flag-liveness gate is needed (the record writes exactly
+  // the interpreter's flag state; OWC_JIT_VERIFY's full-flags comparison is
+  // the oracle). Covered forms (long mode, reg-direct, no Osz/Lock):
+  //   cmp: 0x039, 0x03B, 0x03D (rax,imm), 0x081/0x083 reg-field 7
+  //   test: 0x085, 0x0A9 (rax,imm), grp3 0x0F7 reg-field 0/1 (rm,imm)
+  // Control word shaped exactly like kinds 16/17 with the kAlu selector in
+  // bits[42:40] (ALU_SUB = cmp, ALU_AND = test) instead of zero:
+  //   bits[31:0]  offsetof(struct Machine, weg)   (host validates == 24)
+  //   bits[35:32] x-operand register index
+  //   bits[39:36] y-operand register index, or 0xF for the immediate form
+  //   bits[42:40] kAlu selector: 4 (ALU_AND, test) or 5 (ALU_SUB, cmp)
+  //   bit[43]     wide (r64) — else r32 (16-bit and byte forms never lower)
+  //   bit[44]     immediate form (then args[1] carries the operand)
+  // args[1] = raw uimm0 (0 for the register form);
+  // args[2] = offsetof(struct Machine, flags).
+  // The carried fn (OwcJitCmpRegLayout/OwcJitTestRegLayout — shared with
+  // kinds 16/17, which ignore args[2]) computes the identical full flags
+  // through the interpreter's own kAlu entries, so old hosts stay exact.
+  kOwcJitKindCmpTestEager = 26,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
