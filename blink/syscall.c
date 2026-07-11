@@ -7451,34 +7451,13 @@ static int SysFdatasync(struct Machine *m, i32 fildes) {
 #endif
 }
 
-#ifdef OWC_WASM
-// Mirror a successful real (non-spawn-probe) chdir/fchdir into the OWC
-// kernel's per-pid cwd so /proc/self/cwd, spawn cwd inheritance, and other
-// host-side fs resolution stay in sync with the guest's actual cwd. Guest
-// cwd otherwise lives entirely inside blink's VFS (g_cwdinfo) and is
-// invisible to the host. Best-effort: a getcwd failure here just skips the
-// notification, it never fails the syscall.
-static void OwcNotifyChdirIfReal(struct Machine *m) {
-  char cwd[VFS_PATH_MAX];
-  if (OwcSpawnProbeIsActive(m)) return;
-  if (!VfsGetcwd(cwd, sizeof(cwd))) return;
-  OwcImportChdirNotify(cwd, (int32_t)strlen(cwd));
-}
-#endif
-
 static int SysChdir(struct Machine *m, i64 path) {
 #ifdef OWC_WASM
   if (OwcSpawnProbeIsActive(m)) {
     return OwcSpawnProbeChdir(m, LoadStr(m, path));
   }
 #endif
-  {
-    int rc = VfsChdir(LoadStr(m, path));
-#ifdef OWC_WASM
-    if (rc != -1) OwcNotifyChdirIfReal(m);
-#endif
-    return rc;
-  }
+  return VfsChdir(LoadStr(m, path));
 }
 
 static int SysFchdir(struct Machine *m, i32 fildes) {
@@ -7487,13 +7466,7 @@ static int SysFchdir(struct Machine *m, i32 fildes) {
     return enosys();
   }
 #endif
-  {
-    int rc = VfsFchdir(fildes);
-#ifdef OWC_WASM
-    if (rc != -1) OwcNotifyChdirIfReal(m);
-#endif
-    return rc;
-  }
+  return VfsFchdir(fildes);
 }
 
 static int XlatLock(int x) {

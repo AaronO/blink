@@ -125,10 +125,6 @@ struct Vfs g_vfs = {
     .mapslock = PTHREAD_MUTEX_INITIALIZER_,
 };
 
-#ifdef OWC_WASM
-extern char *__owc_cwd;
-#endif
-
 int VfsInit(const char *prefix) {
 #ifdef OWC_WASM
   struct VfsInfo *info;
@@ -159,15 +155,6 @@ int VfsInit(const char *prefix) {
   unassert(!VfsChdir("/"));
   unassert(!VfsFreeInfo(g_actualrootinfo));
   unassert(!VfsTraverse("/", &g_actualrootinfo, false));
-  // __owc_cwd is populated from boot_info by owcrt's _start() before main()
-  // (and therefore before VfsInit) runs. Without this, every guest boots
-  // chdir'd to "/" regardless of the cwd OWC passed in, breaking relative
-  // path resolution for the entrypoint (and its children, since blink's
-  // process-cwd inheritance starts here). Best-effort: fall back to "/" if
-  // the requested cwd doesn't exist yet (e.g. VFS not fully seeded).
-  if (__owc_cwd && strcmp(__owc_cwd, "/") != 0) {
-    VfsChdir(__owc_cwd);
-  }
 #else
   if (prefix) {
     bprefix = realpath(prefix, NULL);

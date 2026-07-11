@@ -429,8 +429,6 @@ __attribute__((import_module("owc"), import_name("random_get"))) int32_t
 OwcImportRandomGet(void *, int32_t);
 __attribute__((import_module("owc"), import_name("boot_info"))) int32_t
 OwcImportBootInfo(char *, int32_t);
-__attribute__((import_module("owc"), import_name("chdir_notify"))) void
-OwcImportChdirNotify(const char *, int32_t);
 __attribute__((import_module("owc"), import_name("sched_yield"))) int32_t
 OwcImportSchedYield(void);
 // readiness_epoch() snapshots the shared external-readiness generation.
