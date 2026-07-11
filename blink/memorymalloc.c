@@ -38,6 +38,7 @@
 #include "blink/map.h"
 #include "blink/owc.h"
 #include "blink/owcshm.h"
+#include "blink/stats.h"
 #include "blink/pml4t.h"
 #include "blink/random.h"
 #include "blink/signal.h"
@@ -140,16 +141,38 @@ void OwcVaTraceDump(struct System *s) {
 }
 
 // ── OWC direct-mapped guest memory: partition claim / release ──────────
-// Phase 1: a single global partition, claimed lazily by the first eligible
-// LoadProgram (via sbrk, so dlmalloc never sees it — it tolerates the sbrk
-// discontinuity and keeps growing above), recycled through a one-slot free
-// list on System teardown. Everything else runs paged (dm_base == 0),
-// which is the plan's fork-child / concurrent-exec semantics for Phase 1.
+// Phase 3: multiple partitions under OWC_DIRECT_MAP_MAX_PARTITIONS, each
+// claimed lazily via sbrk (so dlmalloc never sees them — it tolerates the
+// sbrk discontinuities and keeps growing above) and recycled through a
+// free list on System teardown. The free-list links are embedded in the
+// first bytes of the free partitions themselves (a free partition has no
+// owner, so its bytes are dead storage; stale contents are fine on
+// re-claim — anonymous commits memset at fault time and file mappings
+// pread over the range at reserve time). wasm memory can never shrink, so
+// recycling is what bounds steady-state growth at
+// max-concurrent-direct-Systems x window.
 
-static u8 *g_dm_partition;       // sbrk'd once; never returned (wasm memory
-                                 // cannot shrink), recycled across Systems
-static bool g_dm_partition_busy;
+struct OwcDmFreePartition {
+  struct OwcDmFreePartition *next;
+};
+
+static struct OwcDmFreePartition *g_dm_free;  // recycled partitions
+static int g_dm_partition_count;              // total ever sbrk'd
 static bool g_dm_partition_failed;
+
+static int OwcDmMaxPartitions(void) {
+  static int max = -1;
+  if (max < 0) {
+    const char *s = getenv("OWC_DIRECT_MAP_MAX_PARTITIONS");
+    max = 4;
+    if (s && *s) {
+      char *end;
+      long x = strtol(s, &end, 10);
+      if (!*end && x >= 0 && x <= 64) max = x;
+    }
+  }
+  return max;
+}
 
 bool OwcDmEnabled(void) {
   static int enabled = -1;
@@ -181,35 +204,57 @@ u64 OwcDmWindowBytes(void) {
 
 static void OwcDmSyncMachines(struct System *s);
 
-// Claims the partition for a fresh System if direct mode is enabled and
-// the partition is free. Failure of any kind leaves the System in paged
-// mode, which is always correct.
+static void OwcDmTrace(struct System *s, const char *what, void *base) {
+  char buf[160];
+  if (!OwcVaTraceEnabled()) return;
+  snprintf(buf, sizeof(buf),
+           "[va-trace] dm %s pid=%d base=%p partitions=%d brk=%p\n", what,
+           s->pid, base, g_dm_partition_count, sbrk(0));
+  WriteErrorString(buf);
+}
+
+// Claims a partition for a fresh System (exec) or a fork child if direct
+// mode is enabled and one is free (free list first, then sbrk under the
+// OWC_DIRECT_MAP_MAX_PARTITIONS cap). Failure of any kind leaves the
+// System in paged mode, which is always correct.
 int OwcDmMaybeClaim(struct System *s) {
   u64 window;
+  u8 *base;
   if (!OwcDmEnabled() || s->dm_base) return 0;
   window = OwcDmWindowBytes();
-  if (!g_dm_partition) {
-    uintptr_t cur, base;
-    if (g_dm_partition_failed) return 0;
+  if (g_dm_free) {
+    base = (u8 *)g_dm_free;
+    g_dm_free = g_dm_free->next;
+    STATISTIC(++dm_partition_recycles);
+  } else if (!g_dm_partition_failed &&
+             g_dm_partition_count < OwcDmMaxPartitions()) {
+    uintptr_t cur, aligned;
     if ((cur = (uintptr_t)sbrk(0)) == (uintptr_t)-1) {
       g_dm_partition_failed = true;
       return 0;
     }
-    base = ROUNDUP(cur, 4096);
-    if (sbrk(base - cur + window) == (void *)-1) {
+    aligned = ROUNDUP(cur, 4096);
+    if (sbrk(aligned - cur + window) == (void *)-1) {
       g_dm_partition_failed = true;
       return 0;
     }
-    g_dm_partition = (u8 *)base;
+    base = (u8 *)aligned;
+    ++g_dm_partition_count;
+  } else {
+    return 0;
   }
-  if (g_dm_partition_busy) return 0;
-  if (!(s->dm_flags = (u8 *)calloc(window / 4096, 1))) return 0;
-  g_dm_partition_busy = true;
-  s->dm_base = g_dm_partition;
+  if (!(s->dm_flags = (u8 *)calloc(window / 4096, 1))) {
+    ((struct OwcDmFreePartition *)base)->next = g_dm_free;
+    g_dm_free = (struct OwcDmFreePartition *)base;
+    return 0;
+  }
+  STATISTIC(++dm_partition_claims);
+  s->dm_base = base;
   s->dm_ceil = window;
   OwcDmSyncMachines(s);
   MEM_LOGF("dm: pid=%d claimed %llu MiB window at %p", s->pid,
            (unsigned long long)(window >> 20), (void *)s->dm_base);
+  OwcDmTrace(s, "claim", base);
   return 1;
 }
 
@@ -230,13 +275,17 @@ static void OwcDmSyncMachines(struct System *s) {
   UNLOCK(&s->machines_lock);
 }
 
-// Releases the System's partition back to the one-slot free list. Stale
-// page contents are fine: anonymous commits memset at fault time and file
-// mappings pread over the range at reserve time.
+// Releases the System's partition back to the free list. Stale page
+// contents are fine: anonymous commits memset at fault time and file
+// mappings pread over the range at reserve time. Called from FreeSystem
+// (teardown) and from OwcExecveCoop past the point of no return, so the
+// exec'd image's fresh System can re-claim the same partition.
 void OwcDmRelease(struct System *s) {
   if (s->dm_base) {
-    unassert(s->dm_base == g_dm_partition);
-    g_dm_partition_busy = false;
+    struct OwcDmFreePartition *p = (struct OwcDmFreePartition *)s->dm_base;
+    p->next = g_dm_free;
+    g_dm_free = p;
+    OwcDmTrace(s, "release", s->dm_base);
     s->dm_base = 0;
     s->dm_ceil = 0;
   }

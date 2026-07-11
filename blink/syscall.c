@@ -783,9 +783,44 @@ static char *OwcStrdup(const char *s) {
 }
 
 static u64 OwcCloneMemoryLeaf(struct System *dst, struct System *src,
-                              u64 entry) {
+                              u64 entry, i64 virt) {
   u8 *dstpage, *srcpage;
   u64 page, flags;
+  // Phase 3 arena-to-arena clone: when the parent page is a direct-window
+  // page and the child claimed its own partition, the copy is a straight
+  // memcpy at the same window offset under the child's skew, and the PTE
+  // shape is preserved (committed pages get a fresh g_hostpages slot for
+  // the child's frame; uncommitted anonymous reservations — PAGE_RSRV
+  // with the VA in PAGE_TA — are valid for the child verbatim, so the
+  // commit stays lazy instead of Phase 1's eager copy-through-memset).
+  if ((entry & PAGE_DIRECT) && dst->dm_base && (u64)virt < dst->dm_ceil) {
+    u64 out;
+    if (entry & PAGE_HOST) {
+      srcpage = FindHostPage(entry);
+      dstpage = dst->dm_base + ((u64)virt & PAGE_TA);
+      if (srcpage) {
+        memcpy(dstpage, srcpage, 4096);
+      } else {
+        memset(dstpage, 0, 4096);
+      }
+      page = TrackHostPage(dstpage);
+      // PAGE_FILE is stripped like the paged clone arm below: the child
+      // System has no filemap records of its own.
+      out = (page & PAGE_TA) | (entry & ~(PAGE_TA | PAGE_LOCKS | PAGE_FILE));
+      STATISTIC(++dm_fork_arena_pages);
+    } else {
+      unassert(entry & PAGE_RSRV);
+      out = entry & ~(PAGE_LOCKS | PAGE_FILE);
+    }
+    dst->vss += 1;
+    if (out & PAGE_RSRV) {
+      dst->memstat.reserved += 1;
+    } else {
+      dst->memstat.committed += 1;
+    }
+    OwcDmSyncByte(dst, virt, out);
+    return out;
+  }
   if ((page = AllocateAnonymousPage(dst)) == -1) return -1;
   dstpage = FindHostPage(page);
   if (entry & PAGE_HOST) {
@@ -798,9 +833,9 @@ static u64 OwcCloneMemoryLeaf(struct System *dst, struct System *src,
   } else {
     memset(dstpage, 0, 4096);
   }
-  // PAGE_DIRECT is per-System state: the child gets a normal anonymous
-  // page (Phase 1: fork children always run paged). Committed direct
-  // parent pages carry PAGE_HOST with a real g_hostpages slot, so the
+  // PAGE_DIRECT is per-System state: without a child partition the child
+  // gets a normal anonymous page (paged mode). Committed direct parent
+  // pages carry PAGE_HOST with a real g_hostpages slot, so the
   // FindHostPage copy above already reads the parent's window bytes;
   // uncommitted direct-anon pages (RSRV, no HOST) hit the memset arm.
   flags = entry & ~(PAGE_TA | PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_FILE |
@@ -828,7 +863,7 @@ static bool OwcClonablePte(u64 entry, unsigned level, int i) {
 }
 
 static u64 OwcCloneMemoryTable(struct System *dst, struct System *src, u64 pt,
-                               unsigned level) {
+                               unsigned level, i64 virt) {
   u8 *srcpage, *dstpage;
   u64 child, entry, out;
   int i;
@@ -841,9 +876,10 @@ static u64 OwcCloneMemoryTable(struct System *dst, struct System *src, u64 pt,
     if (!(entry & PAGE_V)) continue;
     if (!OwcClonablePte(entry, level, i)) return -1;
     if (level > 12 && !(entry & PAGE_PS)) {
-      out = OwcCloneMemoryTable(dst, src, entry, level - 9);
+      out = OwcCloneMemoryTable(dst, src, entry, level - 9,
+                                virt | ((i64)i << level));
     } else if (level == 12) {
-      out = OwcCloneMemoryLeaf(dst, src, entry);
+      out = OwcCloneMemoryLeaf(dst, src, entry, virt | ((i64)i << level));
     } else {
       OwcTraceMissing("fork PS-page clone at level", level);
       OwcTraceMissing("fork PS-page entry", entry);
@@ -862,7 +898,7 @@ static int OwcCloneAddressSpace(struct System *dst, struct System *src) {
     memcpy(dst->real, src->real, kRealSize);
   }
   if (src->cr3) {
-    u64 cr3 = OwcCloneMemoryTable(dst, src, src->cr3, 39);
+    u64 cr3 = OwcCloneMemoryTable(dst, src, src->cr3, 39, 0);
     if (cr3 == -1) {
       // Leave cr3 = 0 so FreeSystem's teardown doesn't walk PTE -1 into
       // an out-of-bounds host-page index (it used to trap right here
@@ -997,6 +1033,13 @@ static struct Machine *OwcForkMachine(struct Machine *m, int pid) {
   struct Machine *child;
   if (!(child_system = NewSystem(m->system->mode))) return 0;
   OwcCopySystemProcessState(child_system, m->system, pid);
+  // Phase 3: a real fork child claims its own partition when the parent is
+  // direct, so pipeline stages keep direct translation; the clone below
+  // then copies window pages arena-to-arena (same offsets, different
+  // skew). A paged parent's child stays paged (its cloned pages are paged
+  // PTEs anyway), and claim failure (partitions exhausted) is fine — the
+  // child just runs paged, which is Phase 1's semantics.
+  if (m->system->dm_base) OwcDmMaybeClaim(child_system);
   if (OwcCloneAddressSpace(child_system, m->system) == -1 ||
       OwcCloneFdTable(child_system, m->system) == -1) {
     FreeSystem(child_system);
@@ -8045,6 +8088,16 @@ static int OwcExecveCoop(struct Machine *m, char *prog, char **argv,
   ResetTimerDispositions(m->system);
   ResetSignalDispositions(m->system);
   OwcMoveFdTableForExec(s2, m->system);
+  // Past the point of no return (fds moved, LoadProgram exits the process
+  // on failure): release the dying System's direct-map partition NOW so
+  // the exec'd image's fresh System can claim it back in LoadProgram.
+  // Nothing executes the old System after this point; its stale PTEs may
+  // keep referencing the partition through g_hostpages slots, but
+  // FreeSystem's teardown never writes through them (FreePage's
+  // PAGE_DIRECT arm only adjusts accounting). This is what keeps exec
+  // churn at a steady-state partition count instead of forcing every
+  // exec'd process to run paged (the Phase-1 limitation).
+  OwcDmRelease(m->system);
   m2->tid = s2->pid;
   m2->sigmask = m->sigmask;
   LoadProgram(m2, OwcStrdup(execfn), prog, argv, envp, NULL);
