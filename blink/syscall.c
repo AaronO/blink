@@ -1042,13 +1042,16 @@ static struct Machine *OwcForkMachine(struct Machine *m, int pid) {
   struct Machine *child;
   if (!(child_system = NewSystem(m->system->mode))) return 0;
   OwcCopySystemProcessState(child_system, m->system, pid);
-  // Phase 3: a real fork child claims its own partition when the parent is
-  // direct, so pipeline stages keep direct translation; the clone below
-  // then copies window pages arena-to-arena (same offsets, different
-  // skew). A paged parent's child stays paged (its cloned pages are paged
-  // PTEs anyway), and claim failure (partitions exhausted) is fine — the
-  // child just runs paged, which is Phase 1's semantics.
-  if (m->system->dm_base) OwcDmMaybeClaim(child_system);
+  // A fork child deliberately starts paged, even when its parent owns a
+  // direct-map partition. Reserving another whole direct window here makes
+  // transient fork/daemonization chains consume window_size per generation
+  // (384 MiB by default) before any child has exec'd. Real applications such
+  // as foot use the conventional double-fork pattern; underneath a compositor
+  // that peak exhausted wasm32's 2 GiB memory before the grandchild could
+  // exec. OwcCloneMemoryLeaf already has a fully-paged fallback which copies
+  // only committed parent pages. An exec'd child gets a fresh opportunity to
+  // claim a direct partition in LoadProgram, while a child that only performs
+  // post-fork bookkeeping remains correctly paged for its short lifetime.
   if (OwcCloneAddressSpace(child_system, m->system) == -1 ||
       OwcCloneFdTable(child_system, m->system) == -1) {
     FreeSystem(child_system);
