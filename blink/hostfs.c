@@ -1248,13 +1248,22 @@ int HostfsChmod(struct VfsInfo *parent, const char *name, mode_t mode,
 }
 
 int HostfsFchmod(struct VfsInfo *info, mode_t mode) {
+  int rc;
   struct HostfsInfo *hostinfo;
   VFS_LOGF("HostfsFchmod(%p, %d)", info, mode);
   if (info == NULL) {
     return efault();
   }
   hostinfo = (struct HostfsInfo *)info->data;
-  return fchmod(hostinfo->filefd, mode);
+  rc = fchmod(hostinfo->filefd, mode);
+#ifdef OWC_WASM
+  // OWC's path-capability hostfs cannot reopen an unlinked file by name,
+  // although the guest's open file description remains valid. Linux permits
+  // fchmod on that description; treating ENOENT as success preserves those
+  // semantics (notably Hyprland's shm_open -> shm_unlink -> fchmod sequence).
+  if (rc == -1 && errno == ENOENT) return 0;
+#endif
+  return rc;
 }
 
 int HostfsChown(struct VfsInfo *parent, const char *name, uid_t uid, gid_t gid,

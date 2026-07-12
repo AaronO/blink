@@ -7566,7 +7566,7 @@ static int SysMkdir(struct Machine *m, i64 path, i32 mode) {
 }
 
 static int SysFchmod(struct Machine *m, i32 fd, u32 mode) {
-  return VfsFchmod(fd, mode);
+  return VfsFchmod(OwcSysFdToVfs(m, fd), mode);
 }
 
 static int SysFchmodat(struct Machine *m, i32 dirfd, i64 path, u32 mode) {
