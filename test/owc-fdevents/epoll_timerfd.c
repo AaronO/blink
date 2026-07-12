@@ -42,7 +42,10 @@ int main(void) {
   if (timerfd_settime(fd, 0, &its, 0)) die("timerfd_settime");
 
   memset(&out, 0, sizeof(out));
-  if (epoll_wait(epfd, &out, 1, 1000) != 1) die("epoll_wait timerfd");
+  // The timerfd deadline itself must wake an otherwise-infinite epoll wait.
+  // A finite epoll timeout masks scheduler bugs by providing an unrelated
+  // host wakeup deadline.
+  if (epoll_wait(epfd, &out, 1, -1) != 1) die("epoll_wait timerfd");
   if (!(out.events & EPOLLIN) || out.data.u64 != 0x54494d4552464431ull) {
     fprintf(stderr, "bad epoll event events=%#x data=%#llx\n", out.events,
             (unsigned long long)out.data.u64);

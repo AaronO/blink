@@ -488,6 +488,10 @@ int OwcSchedIdleParkMs(struct Machine *self, int want_ms) {
       return 0;
     }
     if (!OwcSchedIsBlocked(t)) continue;
+    if (t->state == kOwcTaskEpoll) {
+      cap = OwcEpollNextWakeMs(t->machine, t->epfd, cap);
+      if (cap <= 0) return 0;
+    }
     if (t->has_deadline) {
       now = OwcSchedNow(t->clock);
       if (CompareTime(now, t->deadline) >= 0) return 0;

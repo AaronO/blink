@@ -3830,6 +3830,43 @@ int OwcEpollFinishWait(struct Machine *m, int epfd, i64 eventsaddr,
   return rc != -1 ? rc : -(XlatErrno(errno) & 0xfff);
 }
 
+static int OwcTimerfdNextWakeMs(struct OwcTimerfd *tfd, int cap) {
+  i64 ms;
+  struct timespec now, left;
+  if (!tfd || !tfd->armed || tfd->expirations) return cap;
+  now = OwcClockNow(tfd->clock);
+  if (CompareTime(now, tfd->next) >= 0) return 0;
+  left = SubtractTime(tfd->next, now);
+  // Round up: parking for a truncated interval would wake before the timer is
+  // readable and can otherwise produce a tight zero-progress probe loop.
+  ms = (i64)left.tv_sec * 1000 + (left.tv_nsec + 999999) / 1000000;
+  if (ms <= 0) return 0;
+  return ms < cap ? (int)ms : cap;
+}
+
+static int OwcEpollNextWakeMsImpl(struct OwcEpoll *ep, int cap) {
+  struct OwcEpollEntry *e;
+  struct OwcEpoll *nested;
+  struct OwcTimerfd *tfd;
+  if (!ep || cap <= 0) return cap;
+  for (e = ep->entries; e; e = e->next) {
+    if (!e->ofd->alive || e->disabled) continue;
+    if (e->target_cb == &kFdCbOwcTimerfd &&
+        (tfd = OwcGetTimerfd(e->target_fildes))) {
+      cap = OwcTimerfdNextWakeMs(tfd, cap);
+    } else if (e->target_cb == &kFdCbOwcEpoll &&
+               (nested = OwcGetEpoll(e->target_fildes))) {
+      cap = OwcEpollNextWakeMsImpl(nested, cap);
+    }
+    if (cap <= 0) break;
+  }
+  return cap;
+}
+
+int OwcEpollNextWakeMs(struct Machine *m, int epfd, int cap) {
+  return OwcEpollNextWakeMsImpl(OwcGetEpoll(OwcSyntheticKey(m, epfd)), cap);
+}
+
 static int OwcEpollPoll(struct pollfd *fds, nfds_t nfds, int timeout) {
   struct OwcEpoll *ep;
   struct System *system;

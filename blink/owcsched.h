@@ -66,6 +66,10 @@ _Noreturn void OwcSchedExitGroup(struct Machine *, int);
 int OwcSchedIdleParkMs(struct Machine *self, int want_ms);
 
 int OwcEpollFinishWait(struct Machine *, int, i64, i32);
+// Clamps a host park interval to the earliest armed timerfd reachable from an
+// epoll set. This keeps timerfd readiness progressing while every guest task
+// is blocked and the host is parked in an event-driven wait.
+int OwcEpollNextWakeMs(struct Machine *, int, int);
 int OwcEventfdFinishRead(struct Machine *, int, i64, u64);
 #ifdef OWC_WASM
 int OwcReadFinishWait(struct Machine *, int, i64, u64, i64 *);
