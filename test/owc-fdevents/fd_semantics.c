@@ -179,6 +179,18 @@ static void test_regular_file_eperm(void) {
   close(ep);
 }
 
+static void test_epoll_ctl_missing_fd_sets_ebadf(void) {
+  int ep = epoll_create1(0);
+  struct epoll_event ev = {.events = EPOLLIN};
+  if (ep < 0) fail("missing fd setup");
+
+  // Prime errno with the value that previously leaked out of SysEpollCtl.
+  errno = EINVAL;
+  check(epoll_ctl(ep, EPOLL_CTL_DEL, 123456, &ev) == -1 && errno == EBADF,
+        "epoll_ctl missing target returns EBADF, not stale errno");
+  close(ep);
+}
+
 static volatile sig_atomic_t saw_usr2;
 
 static void on_usr2(int sig) {
@@ -259,6 +271,7 @@ int main(int argc, char** argv) {
   test_dup_close_and_fd_reuse();
   test_nested_epoll();
   test_regular_file_eperm();
+  test_epoll_ctl_missing_fd_sets_ebadf();
   test_epoll_pwait_mask_restore();
   if (argc > 1 && !strcmp(argv[1], "--stress")) {
     test_epoll_4096_registrations();

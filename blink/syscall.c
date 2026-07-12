@@ -3621,7 +3621,10 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fildes,
   UNLOCK(&m->system->fds.lock);
   if (!efd) return ebadf();
   if (!(ep = OwcGetEpoll(efd->fildes))) return einval();
-  if (!fd) return -1;
+  // Never return a raw -1 without setting errno. Apart from violating the
+  // syscall contract, that leaks an unrelated previous errno (Mio observed a
+  // spurious EINVAL while deregistering a descriptor).
+  if (!fd) return ebadf();
   if (fildes == epfd) return einval();
   if (fd->cb == &kFdCbHost && fd->path && !VfsFstat(fd->fildes, &st) &&
       (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
@@ -3642,7 +3645,11 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fildes,
     default:
       return einval();
   }
-  target_ep = OwcGetEpoll(fd->fildes);
+  // Synthetic epoll backing ids share an integer namespace with ordinary VFS
+  // fds. Only interpret the target as an epoll instance when its descriptor
+  // callback says it is one; otherwise an unrelated file with the same
+  // backing number is falsely rejected as epoll self-monitoring.
+  target_ep = fd->cb == &kFdCbOwcEpoll ? OwcGetEpoll(fd->fildes) : 0;
   /* Linux rejects an epoll instance monitoring itself with EINVAL even when
      the target is reached through a duplicated descriptor.  Checking only
      the guest descriptor numbers above misses aliases and lets the nesting
