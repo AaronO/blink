@@ -1961,14 +1961,6 @@ int HostfsBind(struct VfsInfo *info, const struct sockaddr *addr,
     errno = ENOTSOCK;
     return -1;
   }
-  if (hostinfo->owc_dns) {
-    free(hostinfo->socketaddr);
-    hostinfo->socketaddr = (struct sockaddr *)malloc(addrlen);
-    if (!hostinfo->socketaddr) return enomem();
-    memcpy(hostinfo->socketaddr, addr, addrlen);
-    hostinfo->socketaddrlen = addrlen;
-    return 0;
-  }
   if (addr->sa_family == AF_UNIX) {
     if (OwcSockaddrUnToWire(addr, addrlen, wire, &wirelen) == -1) return -1;
   } else {
@@ -1999,21 +1991,19 @@ int HostfsConnect(struct VfsInfo *info, const struct sockaddr *addr,
     errno = ENOTSOCK;
     return -1;
   }
-  if (hostinfo->owc_dns) {
-    free(hostinfo->socketpeeraddr);
-    hostinfo->socketpeeraddr = (struct sockaddr *)malloc(addrlen);
-    if (!hostinfo->socketpeeraddr) return enomem();
-    memcpy(hostinfo->socketpeeraddr, addr, addrlen);
-    hostinfo->socketpeeraddrlen = addrlen;
-    return 0;
-  }
   if (addr->sa_family == AF_UNIX) {
     if (OwcSockaddrUnToWire(addr, addrlen, wire, &wirelen) == -1) return -1;
   } else {
     if (OwcSockaddrToWire(addr, addrlen, wire) == -1) return -1;
     wirelen = OWC_SOCKADDR_IN_LEN;
   }
-  rc = OwcSocketConnect(hostinfo->filefd, wire, wirelen);
+  if (hostinfo->owc_dns && addr->sa_family == AF_INET &&
+      addrlen >= sizeof(struct sockaddr_in) &&
+      OwcNtohs(((const struct sockaddr_in *)addr)->sin_port) == 53) {
+    rc = 0;
+  } else {
+    rc = OwcSocketConnect(hostinfo->filefd, wire, wirelen);
+  }
   if (rc == 0 || errno == EINPROGRESS || errno == EALREADY) {
     hostinfo->socketfamily = addr->sa_family;
     free(hostinfo->socketpeeraddr);
@@ -2193,7 +2183,7 @@ ssize_t HostfsRecvmsg(struct VfsInfo *info, struct msghdr *msg, int flags) {
     errno = ENOTSOCK;
     return -1;
   }
-  if (hostinfo->owc_dns) {
+  if (hostinfo->owc_dns && hostinfo->dns_response_head) {
     struct OwcDnsResponse *r = hostinfo->dns_response_head;
     if (!r) {
       errno = EAGAIN;
@@ -2254,7 +2244,20 @@ ssize_t HostfsRecvmsg(struct VfsInfo *info, struct msghdr *msg, int flags) {
     if (OwcPoll(&pfd, 1, 0) == 0) return eagain();
   }
   if (!(buf = (unsigned char *)malloc(total))) return enomem();
-  rc = OwcSocketRecv(hostinfo->filefd, buf, total, flags);
+  if (hostinfo->sockettype == SOCK_DGRAM) {
+    unsigned char wire[OWC_SOCKADDR_IN_LEN];
+    u32 wirelen = sizeof(wire);
+    struct sockaddr_storage peer;
+    socklen_t peerlen = 0;
+    rc = OwcSocketRecvfrom(hostinfo->filefd, buf, total, flags, wire, &wirelen);
+    if (rc != -1 && msg->msg_name && msg->msg_namelen) {
+      OwcWireToSockaddr(wire, wirelen, &peer, &peerlen);
+      OwcCopySockaddrOut((struct sockaddr *)&peer, peerlen, msg->msg_name,
+                         &msg->msg_namelen);
+    }
+  } else {
+    rc = OwcSocketRecv(hostinfo->filefd, buf, total, flags);
+  }
   if (rc != -1) {
     rc = OwcCopyToIov(buf, rc, msg->msg_iov, msg->msg_iovlen);
   }
@@ -2315,19 +2318,31 @@ ssize_t HostfsSendmsg(struct VfsInfo *info, const struct msghdr *msg,
     dst = msg->msg_name ? (const struct sockaddr *)msg->msg_name
                         : hostinfo->socketpeeraddr;
     dstlen = msg->msg_name ? msg->msg_namelen : hostinfo->socketpeeraddrlen;
-    if (!dst || dstlen < sizeof(struct sockaddr_in) ||
-        dst->sa_family != AF_INET ||
-        OwcNtohs(((const struct sockaddr_in *)dst)->sin_port) != 53) {
+    if (!dst) {
       free(buf);
-      errno = EAFNOSUPPORT;
+      errno = EDESTADDRREQ;
       return -1;
     }
-    if (OwcDnsBuildResponse(hostinfo, buf, copied, dst, dstlen) == -1) {
+    if (dstlen >= sizeof(struct sockaddr_in) && dst->sa_family == AF_INET &&
+        OwcNtohs(((const struct sockaddr_in *)dst)->sin_port) == 53) {
+      if (OwcDnsBuildResponse(hostinfo, buf, copied, dst, dstlen) == -1) {
+        free(buf);
+        return -1;
+      }
       free(buf);
-      return -1;
+      return copied;
     }
-    free(buf);
-    return copied;
+    {
+      unsigned char wire[OWC_SOCKADDR_IN_LEN];
+      if (OwcSockaddrToWire(dst, dstlen, wire) == -1) {
+        free(buf);
+        return -1;
+      }
+      rc = OwcSocketSendto(hostinfo->filefd, buf, copied, flags, wire,
+                           sizeof(wire));
+      free(buf);
+      return rc;
+    }
   }
   rc = OwcSocketSend(hostinfo->filefd, buf, copied, flags);
   free(buf);
@@ -3137,7 +3152,9 @@ int HostfsSocket(int domain, int type, int protocol, struct VfsInfo **output) {
                        0);
     if (fd == -1) return -1;
   } else if (type == SOCK_DGRAM && (protocol == 0 || protocol == IPPROTO_UDP)) {
-    fd = -1;
+    fd = OwcSocketOpen(OwcLinuxSocketFamily(domain), OwcLinuxSocketType(type),
+                       OwcLinuxSocketProtocol(protocol));
+    if (fd == -1) return -1;
   } else if (type == SOCK_STREAM && (protocol == 0 || protocol == IPPROTO_TCP)) {
     fd = OwcSocketOpen(OwcLinuxSocketFamily(domain), OwcLinuxSocketType(type),
                        OwcLinuxSocketProtocol(protocol));

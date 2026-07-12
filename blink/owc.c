@@ -1140,6 +1140,20 @@ ssize_t OwcSocketRecv(int fd, void *buf, size_t len, int flags) {
   return OwcReturnSsize(OwcImportSocketRecv(fd, buf, len, flags));
 }
 
+ssize_t OwcSocketSendto(int fd, const void *buf, size_t len, int flags,
+                        const void *addr, int addrlen) {
+  if (len > INT_MAX) len = INT_MAX;
+  return OwcReturnSsize(
+      OwcImportSocketSendto(fd, buf, len, flags, addr, addrlen));
+}
+
+ssize_t OwcSocketRecvfrom(int fd, void *buf, size_t len, int flags, void *addr,
+                          void *addrlen) {
+  if (len > INT_MAX) len = INT_MAX;
+  return OwcReturnSsize(
+      OwcImportSocketRecvfrom(fd, buf, len, flags, addr, addrlen));
+}
+
 // sendmsg with SCM_RIGHTS support. `msg` is a HOST-format msghdr (musl
 // cmsghdr layout); any SCM_RIGHTS payload must already contain HOST (TS
 // fd-table) fds — hostfs.c translates VFS fds before calling us. msg_name

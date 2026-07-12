@@ -501,6 +501,11 @@ __attribute__((import_module("owc"), import_name("socket_accept"))) int32_t
 OwcImportSocketAccept(int32_t, void *, void *);
 __attribute__((import_module("owc"), import_name("socket_send"))) int32_t
 OwcImportSocketSend(int32_t, const void *, int32_t, int32_t);
+__attribute__((import_module("owc"), import_name("socket_sendto"))) int32_t
+OwcImportSocketSendto(int32_t, const void *, int32_t, int32_t, const void *,
+                      int32_t);
+__attribute__((import_module("owc"), import_name("socket_recvfrom"))) int32_t
+OwcImportSocketRecvfrom(int32_t, void *, int32_t, int32_t, void *, void *);
 __attribute__((import_module("owc"), import_name("socket_recv"))) int32_t
 OwcImportSocketRecv(int32_t, void *, int32_t, int32_t);
 // socket_sendmsg(fd, buf, len, flags, fds_ptr, nfds): send + SCM_RIGHTS.
@@ -595,6 +600,8 @@ int OwcSocketListen(int, int);
 int OwcSocketAccept(int, void *, void *);
 ssize_t OwcSocketSend(int, const void *, size_t, int);
 ssize_t OwcSocketRecv(int, void *, size_t, int);
+ssize_t OwcSocketSendto(int, const void *, size_t, int, const void *, int);
+ssize_t OwcSocketRecvfrom(int, void *, size_t, int, void *, void *);
 ssize_t OwcSocketSendmsg(int, const struct msghdr *, int);
 ssize_t OwcSocketRecvmsg(int, struct msghdr *, int);
 int OwcSocketClose(int);
