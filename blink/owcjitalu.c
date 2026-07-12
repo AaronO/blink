@@ -753,9 +753,10 @@ static int TryAppendBitscan(P, struct JitBlock *jb) {
 }
 
 // grp3 lowering (kind 27): the sub-ops dynamic profiling paid for —
-// byte test-imm (0xF6 reg 0/1: 1.2M calls / 60% of compute_mix's generic
-// records, living INSIDE its hot loop regions, so this records on tier-1
-// AND region paths) and r32/r64 not/neg (0xF7 reg 2/3, ~310K in busybox).
+// byte test-imm (0xA8 accumulator plus 0xF6 reg 0/1: the latter accounts for
+// 1.2M calls / 60% of compute_mix's generic records, while A8 appears once per
+// compute_sse phased-loop iteration), and r32/r64 not/neg (0xF7 reg 2/3,
+// ~310K in busybox). These record on tier-1 AND region paths.
 // The v test-imm form (0xF7 reg 0/1) lowers as kind 26; div/idiv (82
 // dynamic calls in compute_mix) and the widening mul/imul forms (~22K)
 // stay generic — not worth the #DE fast-path plumbing at that heat.
@@ -764,6 +765,18 @@ static int TryAppendGrp3(P, struct JitBlock *jb) {
   unsigned sub, loc, wlog;
   bool hasimm;
   u64 ctl, imm;
+  if (mop == 0x0A8) {
+    static int disabled = -1;
+    if (disabled < 0) disabled = getenv("OWC_JIT_A8_DISABLE") != NULL;
+    if (disabled) return 0;
+    // Accumulator-special `test al,imm8`: no ModRM byte. Reuse the exact
+    // kind-27 byte-test layout with AL's byte locator.
+    sub = 0;
+    loc = kByteReg[0];
+    wlog = 0;
+    hasimm = true;
+    goto Record;
+  }
   if (mop != 0x0F6 && mop != 0x0F7) return 0;
   if (!IsModrmRegister(rde)) return 0;
   sub = ModrmReg(rde);
@@ -778,6 +791,7 @@ static int TryAppendGrp3(P, struct JitBlock *jb) {
     wlog = Rexw(rde) ? 3 : 2;
     hasimm = false;
   }
+Record:
   // test/neg recompute every status flag exactly; not writes none (its
   // stale mask is untouched, like any no-flags op).
   if (sub != 2) jb->owc_flags_stale &= ~(u32)STATUS_FLAGS;

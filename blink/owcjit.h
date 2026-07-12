@@ -396,9 +396,10 @@ enum OwcJitKind {
   // kinds 16/17, which ignore args[2]) computes the identical full flags
   // through the interpreter's own kAlu entries, so old hosts stay exact.
   kOwcJitKindCmpTestEager = 26,
-  // grp3 (0xF6/0xF7) register-direct lowering for the sub-ops profiling
-  // paid for: byte test-imm (0xF6 reg 0/1 — compute_mix executes 1.2M of
-  // these, 60% of its generic calls), and r32/r64 NOT/NEG (0xF7 reg 2/3).
+  // grp3-family byte/register lowering for the sub-ops profiling paid for:
+  // byte test-imm (accumulator-special 0xA8 plus 0xF6 reg 0/1 — compute_mix
+  // executes 1.2M of the latter, while phased SSE executes one A8 per loop
+  // iteration), and r32/r64 NOT/NEG (0xF7 reg 2/3).
   // The r32/r64 test-imm form (0xF7 reg 0/1) lowers as kind 26; DIV/IDIV
   // and the widening MUL/IMUL forms stay generic (profiled cold: 82 div
   // calls in compute_mix, ~22K mul in busybox — not worth the #DE fast-path
