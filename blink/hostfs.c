@@ -194,7 +194,10 @@ int HostfsInit(const char *source, u64 flags, const void *data,
     return enomem();
   }
 #ifdef OWC_WASM
-  hostdevice->source = strdup("");
+  // Keep the devfs prefix so ordinary directory traversal can discover
+  // /dev/dri. Other provider mounts remain rooted at their device namespace;
+  // prefixing /proc or /sys duplicates those paths in OWC's VFS adapter.
+  hostdevice->source = strdup(!strcmp(source, "/dev") ? source : "");
 #else
   hostdevice->source = realpath(source, NULL);
 #endif
@@ -728,6 +731,18 @@ static ssize_t HostfsGetHostPath(struct VfsInfo *info,
   if (sourcelen && hostfsdevice->source[sourcelen - 1] == '/') {
     --sourcelen;
   }
+  if (sourcelen && pathlen >= sourcelen &&
+      !memcmp(output, hostfsdevice->source, sourcelen) &&
+      (pathlen == sourcelen || output[sourcelen] == '/')) {
+    return pathlen;
+  }
+  if (sourcelen > 1 && hostfsdevice->source[0] == '/' &&
+      pathlen == sourcelen - 1 &&
+      !memcmp(output, hostfsdevice->source + 1, pathlen)) {
+    memcpy(output, hostfsdevice->source, sourcelen);
+    output[sourcelen] = '\0';
+    return sourcelen;
+  }
   pathlen += sourcelen;
   if (pathlen + 1 >= VFS_PATH_MAX) {
     ret = enametoolong();
@@ -751,7 +766,7 @@ static ssize_t HostfsGetOptimalDirFdName(struct VfsInfo *dir, const char *name,
     return -1;
   }
   *hostfd = AT_FDCWD;
-  if ((len1 = VfsPathBuild(dir, dir->device->root, true, hostpath)) == -1) {
+  if ((len1 = HostfsGetHostPath(dir, hostpath)) == -1) {
     return -1;
   }
   len2 = strlen(name);

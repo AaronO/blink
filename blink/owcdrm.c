@@ -388,6 +388,34 @@ static int OwcDrmPrimeHandleToFd(struct Machine *m, struct OwcDrmFd *drm,
   return 0;
 }
 
+// Translate the guest/VFS fd in drm_prime_handle back to the host fd-table
+// capability that PRIME_HANDLE_TO_FD originally exported, then let the TS
+// device resolve it to the underlying GPU resource handle.
+static int OwcDrmPrimeFdToHandle(struct Machine *m, struct OwcDrmFd *drm,
+                                 u64 request, i64 addr, u32 size) {
+  struct VfsInfo *info = 0;
+  u8 arg[12];
+  int guestfd, vfsfd, hostfd, rc;
+  if (size < sizeof(arg)) return einval();
+  if (CopyFromUserRead(m, arg, addr, sizeof(arg)) == -1) return -1;
+  guestfd = (i32)Read32(arg + 8);
+  vfsfd = OwcSysFdToVfs(m, guestfd);
+  if (VfsGetFd(vfsfd, &info) == -1) return -1;
+  if (!info->device || info->device->ops != &g_hostfs.ops || !info->data) {
+    unassert(!VfsFreeInfo(info));
+    return eopnotsupp();
+  }
+  hostfd = ((struct HostfsInfo *)info->data)->filefd;
+  unassert(!VfsFreeInfo(info));
+  if (hostfd < 0) return ebadf();
+  Write32(arg + 8, (u32)hostfd);
+  rc = OwcReturn(OwcImportDrmIoctl(drm->dev, (int64_t)request, arg,
+                                   sizeof(arg), 0, 0));
+  if (rc == -1) return -1;
+  Write32(arg + 8, (u32)guestfd);
+  return CopyToUserWrite(m, addr, arg, sizeof(arg));
+}
+
 // DRM_IOCTL_VIRTGPU_MAP reply handler: the host wrote the mmap offset into the
 // struct (drm_virtgpu_map.offset) and the backing file into aux as
 // [u64 size][path bytes][NUL]. Open the backing file and record/refresh the bo.
@@ -469,6 +497,8 @@ int OwcDrmIoctl(struct Machine *m, struct Fd *fd, u64 request, i64 addr) {
     if (nr == OWC_VIRTGPU_NR_EXECBUFFER) return OwcDrmExecbuffer(m, drm, request, addr, size);
     if (nr == OWC_DRM_NR_PRIME_HANDLE_TO_FD)
       return OwcDrmPrimeHandleToFd(m, drm, request, addr, size);
+    if (nr == OWC_DRM_NR_PRIME_FD_TO_HANDLE)
+      return OwcDrmPrimeFdToHandle(m, drm, request, addr, size);
   }
   return OwcDrmGeneric(m, drm, request, addr, size, nr);
 }
