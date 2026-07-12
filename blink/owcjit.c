@@ -751,6 +751,33 @@ static bool OwcJitChainDisabled(void) {
   return off;
 }
 
+#define OWC_JIT_CANONICAL_LOW48 ((1ull << 48) - 1)
+#define OWC_JIT_REGION_CHAIN_TAG (1ull << 48)
+#define OWC_JIT_REGION_CHAIN_HIGH (1ull << 49)
+
+static u64 OwcJitRegionChainKey(u64 virt) {
+  // Blink models 48-bit canonical x86-64 addresses. Map both the low and high
+  // halves injectively into the non-canonical hole: bit 48 marks this private
+  // namespace and bit 49 preserves the original canonical sign. Consequently
+  // no valid guest PC can alias a region-ready notification.
+  return (virt & OWC_JIT_CANONICAL_LOW48) | OWC_JIT_REGION_CHAIN_TAG |
+         ((virt >> 63) * OWC_JIT_REGION_CHAIN_HIGH);
+}
+
+// Experimental region reentry links. Backward side blocks carry a tagged
+// successor key that can only be resolved by an installed, verified region;
+// ordinary chain-ready notifications use untagged guest addresses, so a
+// non-region loop can never become a fully chained scheduler-starving cycle.
+static bool OwcJitRegionChainEnabled(void) {
+  static int on = -1;
+  const char *value;
+  if (on < 0) {
+    value = getenv("OWC_JIT_REGION_CHAIN");
+    on = value ? EnvFlag(value) : true;
+  }
+  return on;
+}
+
 // Append the block-chaining exit descriptor (kind 13 [+ kind 14]) as the
 // final record(s) and calloc the exit cells the generated epilogue will read.
 // A cell allocation failure just skips chaining (the block stays correct);
@@ -764,8 +791,8 @@ bool OwcJitAppendChain(struct JitBlock *jb) {
   if (!jb || jb->owc_failed || !jb->owc_records || !jb->virt) return true;
   if (!jb->owc_terminal_jcc && !jb->owc_chain_next) return true;
   if (OwcJitChainDisabled()) return true;
-  // Region blocks never chain: the loop back edge lives INSIDE the wasm
-  // function (kind 15) and every exit returns to the Actor.
+  // Region blocks have no outgoing chain epilogue: the loop back edge lives
+  // INSIDE the wasm function (kind 15) and every side exit returns to Actor.
   if (jb->owc_region_closed) return true;
   // With tier-2 armed, a terminal Jcc whose taken edge points BACKWARD
   // (self-loops, or — when stage-3 traces are enabled — a same-page target
@@ -797,7 +824,8 @@ bool OwcJitAppendChain(struct JitBlock *jb) {
   // ~20ns Actor bounce.
   if (!jb->owc_terminal_jcc && jb->owc_chain_next &&
       jb->owc_chain_next <= (u64)jb->virt) {
-    return true;
+    if (!OwcJitRegionChainEnabled()) return true;
+    jb->owc_chain_next = OwcJitRegionChainKey(jb->owc_chain_next);
   }
   unassert(!jb->owc_chain_cells);
   ncells = jb->owc_terminal_jcc ? 2 : 1;
@@ -1309,6 +1337,10 @@ static void OwcJitHostChainReady(u64 virt, uintptr_t func) {
 #endif
 }
 
+static void OwcJitHostRegionReady(u64 virt, uintptr_t func) {
+  OwcJitHostChainReady(OwcJitRegionChainKey(virt), func);
+}
+
 static void FreeCompiled(uintptr_t func) {
   if (func && func != (uintptr_t)JitlessDispatch) {
     OwcJitHostFree(func);
@@ -1652,11 +1684,15 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
         // Actor entry anyway (mirror its skip conditions); otherwise the
         // verify-success path reports it, preserving the invariant that a
         // block is never chain-entered before its differential check ran.
-        // Regions never chain-ready: every entry must pass OwcJitEnter
-        // (budget init) and their exits return to the Actor by design.
-        if (!jb->owc_region_closed &&
-            (!OWC_JIT_VERIFY || !jb->owc_steps || !jb->owc_verify_safe)) {
-          OwcJitHostChainReady(jb->virt, (uintptr_t)func);
+        // A verified region may be a tagged chain TARGET: the generated entry
+        // reloads its local budget from Machine, while its own side exits still
+        // return to Actor. Untagged normal loops can never resolve these edges.
+        if (!OWC_JIT_VERIFY || !jb->owc_steps || !jb->owc_verify_safe) {
+          if (jb->owc_region_closed && OwcJitRegionChainEnabled()) {
+            OwcJitHostRegionReady(jb->virt, (uintptr_t)func);
+          } else if (!jb->owc_region_closed) {
+            OwcJitHostChainReady(jb->virt, (uintptr_t)func);
+          }
         }
       } else {
         FreeCompiled((uintptr_t)func);
@@ -1947,6 +1983,7 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
     if (ok) {
       STATISTIC(++owc_jit_verify_ok);
       ClearVerify(&m->system->jit, virt, func);
+      if (OwcJitRegionChainEnabled()) OwcJitHostRegionReady(virt, func);
       RestoreMachineState(m, &sj);
     } else {
       STATISTIC(++owc_jit_verify_mismatch);
@@ -1970,7 +2007,7 @@ void OwcJitEnter(struct Machine *m, uintptr_t func) {
     ClearVerify(&m->system->jit, virt, func);
     // The differential check passed on an Actor entry — the block may now be
     // entered via chained tail calls that bypass OwcJitEnter entirely.
-    // (Regions never chain: every entry stays on the Actor path.)
+    // Verified regions may be tagged chain targets for backward side blocks.
     if (region != OWC_JIT_REGION_INSTALLED) OwcJitHostChainReady(virt, func);
     RestoreMachineState(m, &sj);
   } else {
