@@ -482,6 +482,15 @@ enum OwcJitKind {
   // the complete 128/64 division, including divide-by-zero and quotient-
   // overflow faults, so hosts which do not lower kind 30 remain exact.
   kOwcJitKindDivqReg = 30,
+  // Optional companion immediately following a kind-20 region side exit.
+  // A chain-capable host may tail-call the already-compiled short side block
+  // through this cell instead of returning through Actor. Old hosts execute
+  // the carried no-op and preserve the original side-exit behavior.
+  //   args[0] = off-trace successor guest PC
+  //   args[1] = u32 chain-cell address in guest linear memory
+  // Hosts must decrement/persist the cooperative region budget before the
+  // tail-call and return to Actor at zero or while attention is pending.
+  kOwcJitKindSideExitChain = 31,
 };
 
 // OwcJitMaterializeFlags opw encoding (args to the sig-M3 helper):
@@ -555,6 +564,7 @@ void OwcJitChainTakenInfo(struct Machine *, u64);
 bool OwcJitAppendChain(struct JitBlock *);
 void OwcJitLoopBackLayout(struct Machine *, u64, u64, u64);
 void OwcJitSideExitLayout(struct Machine *, u64, u64, u64);
+void OwcJitSideExitChainInfo(struct Machine *, u64, u64);
 // Tier-2 region plumbing.
 bool OwcJitRegionWanted(struct Jit *, u64);
 bool OwcJitRegionEnabled(void);

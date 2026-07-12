@@ -697,6 +697,12 @@ void OwcJitSideExitLayout(struct Machine *m, u64 layout0, u64 attn_cc,
   OwcJitLoopBackLayout(m, layout0, attn_cc, branch);
 }
 
+void OwcJitSideExitChainInfo(struct Machine *m, u64 target, u64 cell) {
+  (void)m;
+  (void)target;
+  (void)cell;
+}
+
 void OwcJitMovRegLayout(struct Machine *m, u64 weg_offset, u64 weg_stride,
                         u64 regs) {
   unsigned src = regs & 15;
@@ -776,6 +782,16 @@ static bool OwcJitRegionChainEnabled(void) {
     on = value ? EnvFlag(value) : true;
   }
   return on;
+}
+
+static bool OwcJitRegionSideChainEnabled(void) {
+  static int on = -1;
+  const char *value;
+  if (on < 0) {
+    value = getenv("OWC_JIT_REGION_SIDE_CHAIN");
+    on = value ? EnvFlag(value) : true;
+  }
+  return on && OwcJitRegionChainEnabled();
 }
 
 // Append the block-chaining exit descriptor (kind 13 [+ kind 14]) as the
@@ -1060,6 +1076,17 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
   // exactly the direction the interpreter will execute.
   if (m->path.region && OwcJitCanAppendSideExit(jb)) {
     bool taken = OwcJitEvalCc(m->flags, op & 15);
+    u64 offtrace = taken ? m->ip : m->ip + disp;
+    unsigned side = jb->owc_side_exits;
+    u32 *cells = 0;
+    if (OwcJitRegionSideChainEnabled()) {
+      if (!jb->owc_chain_cells) {
+        unsigned cap = MIN(g_owc_jit_trace_max_exits,
+                           OWC_JIT_TRACE_MAX_RECORDS);
+        jb->owc_chain_cells = calloc(cap, sizeof(u32));
+      }
+      cells = (u32 *)jb->owc_chain_cells;
+    }
     if (!OwcJitAppendLayout(jb)) return false;
     layout0 = OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER |
               (u32)offsetof(struct Machine, ip) |
@@ -1070,6 +1097,12 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
     if (!OwcJitAppendRecordKind(jb, kOwcJitKindSideExitJcc, kOwcJitSigM3,
                                 (void *)OwcJitSideExitLayout, layout0, layout1,
                                 branch)) {
+      return false;
+    }
+    if (cells &&
+        !OwcJitAppendRecordKind(jb, kOwcJitKindSideExitChain, kOwcJitSigM2,
+                                (void *)OwcJitSideExitChainInfo, offtrace,
+                                (u32)(uintptr_t)(cells + side), 0)) {
       return false;
     }
     ++jb->owc_side_exits;
