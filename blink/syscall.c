@@ -6022,6 +6022,7 @@ static bool OwcIsSyntheticSockopt(i32 level, i32 optname) {
         case SO_SNDTIMEO_LINUX:
         case SO_TYPE_LINUX:
         case SO_ERROR_LINUX:
+        case 17: /* SO_PEERCRED_LINUX */
           return true;
         default:
           return false;
@@ -6174,6 +6175,15 @@ static int OwcGetsockopt(struct Machine *m, i32 fildes, i32 level,
   u8 word[4];
   struct linger_linux linger;
   struct timeval_linux tv;
+  if (level == SOL_SOCKET_LINUX && optname == 17) {
+    struct {
+      i32 pid;
+      u32 uid;
+      u32 gid;
+    } cred = {OwcImportGetpid(), 0, 0};
+    if (OwcValidateSocketFd(m, fildes, &socktype) == -1) return -1;
+    return OwcCopySockopt(m, optvaladdr, optvalsizeaddr, &cred, sizeof(cred));
+  }
   if (!OwcIsSyntheticSockopt(level, optname)) return einval();
   if (OwcValidateSocketFd(m, fildes, &socktype) == -1) return -1;
   if (OwcSockoptNeedsLinger(level, optname)) {
