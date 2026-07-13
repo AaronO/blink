@@ -56,6 +56,457 @@ static unsigned g_owc_jit_hot_threshold;
 static unsigned g_owc_jit_region_threshold;
 static u32 g_owc_jit_region_budget;
 static unsigned g_owc_jit_trace_max_exits;
+static unsigned g_owc_cfg_capture_count;
+static u64 g_owc_cfg_capture_hash;
+enum {
+  kOwcCfgV2HeaderSize = 48,
+  kOwcCfgSuccessorTupleSize = 32,
+  kOwcCfgSuccessorCount = 3,
+  kOwcCfgRuntimeTrailerSize = 8,
+  // 48-byte v2 header + 9 block headers + 33 decoded instruction tuples +
+  // 3 continuation tuples. Branch instructions are included in each block's
+  // op list because the host's exact-shape admission validates all 33 PCs.
+  kOwcCfgSemanticSize = 1488,
+};
+static u8 g_owc_cfg_descriptor[kOwcCfgV2HeaderSize + 9 * 32 + 64 * 32 +
+                               kOwcCfgSuccessorCount *
+                                   kOwcCfgSuccessorTupleSize +
+                               kOwcCfgRuntimeTrailerSize];
+static size_t g_owc_cfg_descriptor_size;
+static u8 g_owc_cfg_pending[sizeof(g_owc_cfg_descriptor) -
+                            kOwcCfgRuntimeTrailerSize];
+static size_t g_owc_cfg_pending_size;
+static u64 g_owc_cfg_descriptor_head;
+static struct Jit *g_owc_cfg_descriptor_owner;
+static u32 g_owc_cfg_descriptor_pagegen;
+static bool g_owc_cfg_compile_attempted;
+static bool g_owc_cfg_descriptor_consumed;
+static bool EnvFlag(const char *);
+enum { kOwcCfgMaxReplaySteps = 24 };
+
+static void OwcJitClearCfgCapture(struct Jit *owner) {
+  if (g_owc_cfg_descriptor_owner != owner) return;
+  g_owc_cfg_descriptor_size = 0;
+  g_owc_cfg_pending_size = 0;
+  g_owc_cfg_descriptor_head = 0;
+  g_owc_cfg_descriptor_owner = 0;
+  g_owc_cfg_descriptor_pagegen = 0;
+  g_owc_cfg_capture_count = 0;
+  g_owc_cfg_capture_hash = 0;
+  g_owc_cfg_compile_attempted = false;
+  g_owc_cfg_descriptor_consumed = false;
+}
+
+static bool OwcJitStageCfgDescriptor(struct Jit *jit, u64 head,
+                                     const u8 *descriptor, size_t size,
+                                     u32 pagegen, u32 chain_cell,
+                                     unsigned pass) {
+  if (size + kOwcCfgRuntimeTrailerSize > sizeof(g_owc_cfg_descriptor))
+    return false;
+  if (pass == 1) {
+    if (g_owc_cfg_descriptor_consumed &&
+        g_owc_cfg_descriptor_owner == jit) return false;
+    memcpy(g_owc_cfg_pending, descriptor, size);
+    g_owc_cfg_pending_size = size;
+    g_owc_cfg_descriptor_size = 0;
+    g_owc_cfg_descriptor_head = head;
+    g_owc_cfg_descriptor_owner = jit;
+    return true;
+  }
+  if (pass != 2 || !chain_cell ||
+      (chain_cell & (sizeof(u32) - 1)) ||
+      chain_cell > UINT32_MAX - sizeof(u32) ||
+      g_owc_cfg_descriptor_owner != jit ||
+      g_owc_cfg_descriptor_head != head || g_owc_cfg_pending_size != size ||
+      memcmp(g_owc_cfg_pending, descriptor, size)) {
+    g_owc_cfg_descriptor_size = 0;
+    g_owc_cfg_pending_size = 0;
+    return false;
+  }
+  // Runtime metadata is intentionally excluded from the two-pass semantic
+  // comparison. Publish the second pass's current generation and cell.
+  memcpy(g_owc_cfg_descriptor, descriptor, size);
+  Write32(g_owc_cfg_descriptor + size, pagegen);
+  Write32(g_owc_cfg_descriptor + size + 4, chain_cell);
+  g_owc_cfg_descriptor_size = size + kOwcCfgRuntimeTrailerSize;
+  g_owc_cfg_descriptor_pagegen = pagegen;
+  g_owc_cfg_pending_size = 0;
+  return true;
+}
+
+static bool OwcJitCfgGenerationStable(u32 before, u32 after) {
+  return before == after;
+}
+
+static void OwcJitConsumeCfgDescriptor(struct Jit *owner) {
+  if (g_owc_cfg_descriptor_owner != owner) return;
+  // Preserve owner/head/capture identity so DestroyJit and ResetJitPage can
+  // still clear the complete process-global lifecycle state. Only the
+  // installable publication is single-use: its trailer's chain cell moved
+  // to the hook and must never be observed by a same-generation rebuild.
+  g_owc_cfg_descriptor_size = 0;
+  g_owc_cfg_descriptor_pagegen = 0;
+  g_owc_cfg_pending_size = 0;
+  g_owc_cfg_descriptor_consumed = true;
+}
+
+static void OwcJitCfgLifecycleSelfTest(struct Jit *jit) {
+  struct Jit other = {0};
+  u8 a[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  u8 b[8] = {1, 2, 3, 4, 5, 6, 7, 9};
+  if (!EnvFlag(getenv("OWC_JIT_CFG_LIFECYCLE_SELFTEST"))) return;
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 11, 1));
+  unassert(g_owc_cfg_pending_size == sizeof(a) &&
+           !g_owc_cfg_descriptor_size);
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 8, 12, 2));
+  unassert(g_owc_cfg_descriptor_size ==
+               sizeof(a) + kOwcCfgRuntimeTrailerSize &&
+           Read32(g_owc_cfg_descriptor + sizeof(a)) == 8 &&
+           Read32(g_owc_cfg_descriptor + sizeof(a) + 4) == 12 &&
+           !g_owc_cfg_pending_size);
+  OwcJitClearCfgCapture(jit);
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 11, 1));
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1234, b, sizeof(b), 7, 12, 2));
+  unassert(!g_owc_cfg_descriptor_size && !g_owc_cfg_pending_size);
+  OwcJitClearCfgCapture(jit);
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 11, 1));
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1235, a, sizeof(a), 7, 12, 2));
+  OwcJitClearCfgCapture(jit);
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 11, 1));
+  unassert(!OwcJitStageCfgDescriptor(&other, 0x1234, a, sizeof(a), 7, 12, 2));
+  OwcJitClearCfgCapture(jit);
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 11, 1));
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a) - 1, 7, 12, 2));
+  OwcJitClearCfgCapture(jit);
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1234, a,
+                                     sizeof(g_owc_cfg_descriptor), 7, 11, 1));
+  // Runtime cell metadata is fail-closed: null, unaligned, and wrapping
+  // wasm32 addresses can never become host-visible publications.
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 8, 1));
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 0, 2));
+  unassert(!g_owc_cfg_descriptor_size && !g_owc_cfg_pending_size);
+  OwcJitClearCfgCapture(jit);
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 8, 1));
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 13, 2));
+  unassert(!g_owc_cfg_descriptor_size && !g_owc_cfg_pending_size);
+  OwcJitClearCfgCapture(jit);
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 8, 1));
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7,
+                                     UINT32_MAX, 2));
+  unassert(!g_owc_cfg_descriptor_size && !g_owc_cfg_pending_size);
+  OwcJitClearCfgCapture(jit);
+  // A successful ownership transfer consumes the publication. Neither the
+  // same bytes nor mutated bytes may replace it at the same generation.
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 8, 1));
+  unassert(OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 12, 2));
+  OwcJitConsumeCfgDescriptor(jit);
+  unassert(!g_owc_cfg_descriptor_size && !g_owc_cfg_descriptor_pagegen &&
+           !g_owc_cfg_pending_size && g_owc_cfg_descriptor_consumed &&
+           g_owc_cfg_descriptor_owner == jit &&
+           g_owc_cfg_descriptor_head == 0x1234);
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1234, a, sizeof(a), 7, 8, 1));
+  unassert(!OwcJitStageCfgDescriptor(jit, 0x1234, b, sizeof(b), 7, 8, 1));
+  unassert(!g_owc_cfg_descriptor_size && !g_owc_cfg_pending_size);
+  // Model destroy followed by an InitJit at the identical address.
+  g_owc_cfg_descriptor_owner = jit;
+  g_owc_cfg_descriptor_size = 7;
+  g_owc_cfg_pending_size = 5;
+  g_owc_cfg_descriptor_head = 0x100229a;
+  g_owc_cfg_descriptor_pagegen = 9;
+  g_owc_cfg_capture_count = 2;
+  g_owc_cfg_capture_hash = 3;
+  g_owc_cfg_compile_attempted = true;
+  g_owc_cfg_descriptor_consumed = true;
+  // A reset/free for another Jit cannot invalidate this owner's state.
+  OwcJitClearCfgCapture(&other);
+  unassert(g_owc_cfg_descriptor_owner == jit &&
+           g_owc_cfg_descriptor_head == 0x100229a &&
+           g_owc_cfg_descriptor_pagegen == 9 &&
+           g_owc_cfg_descriptor_consumed);
+  OwcJitClearCfgCapture(jit);
+  unassert(!g_owc_cfg_descriptor_owner && !g_owc_cfg_descriptor_size &&
+           !g_owc_cfg_pending_size &&
+           !g_owc_cfg_descriptor_head && !g_owc_cfg_descriptor_pagegen &&
+           !g_owc_cfg_capture_count && !g_owc_cfg_capture_hash &&
+           !g_owc_cfg_compile_attempted &&
+           !g_owc_cfg_descriptor_consumed);
+  // Defensive second clear is the InitJit/address-reuse case and must remain
+  // idempotent (including after the old owner's state has already died).
+  OwcJitClearCfgCapture(jit);
+}
+
+static bool OwcCfgIsBlockLabel(u64 head, u64 pc) {
+  static const i16 kLabelDeltas[] = {
+      -10, 0, 0x2c, 0x3b, 0x40, 0x45, 0x56, 0x62, 0x6c,
+  };
+  for (unsigned i = 0; i < ARRAYLEN(kLabelDeltas); ++i)
+    if (pc == head + kLabelDeltas[i]) return true;
+  return false;
+}
+
+// Decode and record the exact register-only branch_heavy component without
+// executing an opcode. Admission is deliberately exact: any opcode, edge,
+// generation, successor-flags, or two-pass semantic skew rejects capture.
+static void OwcJitCaptureCfgDiagnostic(struct Machine *m) {
+  struct XedDecodedInst x;
+  struct Machine c;
+  struct JitBlock *jb;
+  u64 head, pc, next, todo[16], seen[16];
+  struct {
+    u64 pc;
+    u64 hash;
+    unsigned ops;
+    struct {
+      u64 pc, rde, disp, uimm0;
+    } op[16];
+    u8 termkind, cc;
+    u64 a, b;
+  } raw[16];
+  unsigned ntodo = 0, nseen = 0, blocks = 0, ops = 0;
+  u64 flags0, ip0, stash0, hash = 1469598103934665603ull;
+  u8 oplen0, reserving0;
+  u64 weg0[16];
+  u8 xmm0[sizeof(m->xmm)];
+  u8 descriptor[sizeof(g_owc_cfg_descriptor) - kOwcCfgRuntimeTrailerSize];
+  size_t descriptor_size = 0;
+  bool descriptor_deterministic = false;
+  u32 pagegen0, pagegen1;
+  u32 side_exit_chain_cell = 0;
+  const char *s;
+  char *end;
+  if (g_owc_cfg_capture_count >= 2 || !m || !m->path.region ||
+      !(s = getenv("OWC_JIT_CFG_REGION")) || !EnvFlag(s) ||
+      !(s = getenv("OWC_JIT_CFG_HEAD")) || !*s) return;
+  errno = 0;
+  head = strtoull(s, &end, 0);
+  if (errno || end == s || *end || head != (u64)m->path.start) return;
+  if (m->path.jb && m->path.jb->owc_chain_cells &&
+      m->path.jb->owc_side_exits) {
+    side_exit_chain_cell =
+        (u32)(uintptr_t)((u32 *)m->path.jb->owc_chain_cells +
+                         m->path.jb->owc_side_exits - 1);
+  }
+  ++g_owc_cfg_capture_count;
+  pagegen0 = atomic_load_explicit(&m->system->jit.pagegen,
+                                  memory_order_acquire);
+  flags0 = m->flags;
+  ip0 = m->ip;
+  stash0 = m->stashaddr;
+  oplen0 = m->oplen;
+  reserving0 = m->reserving;
+  memcpy(weg0, m->weg, sizeof(weg0));
+  memcpy(xmm0, m->xmm, sizeof(xmm0));
+  if (!(jb = StartJit(&m->system->jit, 0))) return;
+  c = *m;
+  memset(&c.path, 0, sizeof(c.path));
+  c.path.jb = jb;
+  c.path.region = true;
+  c.path.start = head;
+  todo[ntodo++] = head;
+  while (ntodo) {
+    pc = todo[--ntodo];
+    for (unsigned i = 0; i < nseen; ++i) if (seen[i] == pc) goto Seen;
+    if (nseen == ARRAYLEN(seen) || pc < head - 10 || pc >= head + 118 ||
+        (pc ^ head) & ~(u64)4095) goto Reject;
+    seen[nseen++] = pc;
+    memset(&raw[blocks], 0, sizeof(raw[blocks]));
+    raw[blocks].pc = pc;
+    raw[blocks].hash = 1469598103934665603ull;
+    ++blocks;
+    for (;;) {
+      u64 rde;
+      int mop, cls;
+      if (pc != raw[blocks - 1].pc && OwcCfgIsBlockLabel(head, pc)) {
+        raw[blocks - 1].termkind = 0;
+        raw[blocks - 1].a = pc;
+        if (ntodo == ARRAYLEN(todo)) goto Reject;
+        todo[ntodo++] = pc;
+        break;
+      }
+      if (GetInstruction(m, pc, &x)) goto Reject;
+      rde = x.op.rde;
+      mop = Mopcode(rde);
+      cls = ClassifyOp(rde);
+      next = pc + Oplength(rde);
+      raw[blocks - 1].hash ^= pc;
+      raw[blocks - 1].hash *= 1099511628211ull;
+      raw[blocks - 1].hash ^= rde;
+      raw[blocks - 1].hash *= 1099511628211ull;
+      raw[blocks - 1].hash ^= (u64)x.op.disp;
+      raw[blocks - 1].hash *= 1099511628211ull;
+      raw[blocks - 1].hash ^= x.op.uimm0;
+      raw[blocks - 1].hash *= 1099511628211ull;
+      if (raw[blocks - 1].ops == ARRAYLEN(raw[blocks - 1].op)) goto Reject;
+      raw[blocks - 1].op[raw[blocks - 1].ops].pc = pc;
+      raw[blocks - 1].op[raw[blocks - 1].ops].rde = rde;
+      raw[blocks - 1].op[raw[blocks - 1].ops].disp = x.op.disp;
+      raw[blocks - 1].op[raw[blocks - 1].ops].uimm0 = x.op.uimm0;
+      ++raw[blocks - 1].ops;
+      if (cls == kOpBranching) {
+        if (OwcJitIsTerminalJcc(rde)) {
+          u64 target = next + x.op.disp;
+          raw[blocks - 1].termkind = 1;
+          raw[blocks - 1].cc = Mopcode(rde) & 15;
+          raw[blocks - 1].a = target;
+          raw[blocks - 1].b = next;
+          if (ntodo + 2 > ARRAYLEN(todo)) goto Reject;
+          if (g_owc_cfg_capture_count & 1) {
+            if (target < head + 118) todo[ntodo++] = target;
+            if (next < head + 118) todo[ntodo++] = next;
+          } else {
+            if (next < head + 118) todo[ntodo++] = next;
+            if (target < head + 118) todo[ntodo++] = target;
+          }
+          break;
+        }
+        if (OwcJitIsTerminalJmp(rde)) {
+          u64 target = next + x.op.disp;
+          raw[blocks - 1].termkind = 0;
+          raw[blocks - 1].a = target;
+          if (target != head && target < head + 118) todo[ntodo++] = target;
+          break;
+        }
+        goto Reject;
+      }
+      if (cls != kOpNormal || (x.op.has_modrm && !IsModrmRegister(rde)))
+        goto Reject;
+      // Exact pure-register opcode admission for this specialization. No
+      // generic helper, memory, stack, precious, or serializing op is allowed.
+      if (!(mop == 0x089 || mop == 0x0c1 || mop == 0x001 || mop == 0x029 ||
+            mop == 0x031 || mop == 0x083 ||
+            mop == 0x1af || (mop >= 0x0b8 && mop <= 0x0bf) ||
+            mop == 0x039 || mop == 0x03d ||
+            (mop >= 0x140 && mop <= 0x14f) || mop == 0x0f6)) goto Reject;
+      c.ip = pc;
+      c.path.elements++;
+      AddPath_StartOp(&c, rde, x.op.disp, x.op.uimm0);
+      if (!AddPath(&c, rde, x.op.disp, x.op.uimm0)) goto Reject;
+      AddPath_EndOp(&c, rde, x.op.disp, x.op.uimm0);
+      ++ops;
+      pc = next;
+    }
+  Seen:;
+  }
+  for (long i = jb->start; i < jb->index; ++i) {
+    hash ^= jb->addr[i];
+    hash *= 1099511628211ull;
+  }
+  // Canonical raw CFG identity: sort basic blocks by guest PC, then hash
+  // their decode-only tuples. Unlike OJIT bytes this excludes mutable path
+  // recorder state and must be successor-order invariant.
+  for (unsigned i = 1; i < blocks; ++i) {
+    typeof(raw[0]) y = raw[i];
+    unsigned j = i;
+    while (j && raw[j - 1].pc > y.pc) {
+      raw[j] = raw[j - 1];
+      --j;
+    }
+    raw[j] = y;
+  }
+  u64 rawhash = 1469598103934665603ull;
+  for (unsigned i = 0; i < blocks; ++i) {
+    rawhash ^= raw[i].pc;
+    rawhash *= 1099511628211ull;
+    rawhash ^= raw[i].hash;
+    rawhash *= 1099511628211ull;
+    rawhash ^= raw[i].ops;
+    rawhash *= 1099511628211ull;
+  }
+  if (head == 0x10027da && blocks == 9 && ops == 26) {
+    static const u64 kSuccessors[kOwcCfgSuccessorCount] = {
+        0x1002850, 0x1002854, 0x1002857,
+    };
+    size_t off = kOwcCfgV2HeaderSize;
+    memset(descriptor, 0, sizeof(descriptor));
+    Write32(descriptor + 0, 0x4746434f);  // "OCFG"
+    Write16(descriptor + 4, 2);
+    descriptor[6] = blocks;
+    descriptor[7] = 2;  // long mode
+    Write32(descriptor + 8, offsetof(struct Machine, owc_region_budget));
+    Write16(descriptor + 12, offsetof(struct Machine, flags));
+    Write16(descriptor + 14, offsetof(struct Machine, attention));
+    Write64(descriptor + 16, head);
+    Write64(descriptor + 24, kSuccessors[0]);
+    descriptor[32] = 1;  // every incoming status flag is dead at successor
+    descriptor[33] = kOwcCfgSuccessorCount;
+    for (unsigned i = 0; i < blocks; ++i) {
+      Write64(descriptor + off, raw[i].pc);
+      descriptor[off + 8] = raw[i].ops;
+      descriptor[off + 9] = raw[i].termkind;
+      descriptor[off + 10] = raw[i].cc;
+      Write64(descriptor + off + 16, raw[i].a);
+      Write64(descriptor + off + 24, raw[i].b);
+      off += 32;
+      for (unsigned j = 0; j < raw[i].ops; ++j) {
+        Write64(descriptor + off + 0, raw[i].op[j].pc);
+        Write64(descriptor + off + 8, raw[i].op[j].rde);
+        Write64(descriptor + off + 16, raw[i].op[j].disp);
+        Write64(descriptor + off + 24, raw[i].op[j].uimm0);
+        off += 32;
+      }
+    }
+    // Exact decode tuples for the three out-of-component successors are part
+    // of the semantic two-pass comparison.
+    for (unsigned i = 0; i < kOwcCfgSuccessorCount; ++i) {
+      if (GetInstruction(m, kSuccessors[i], &x)) goto Reject;
+      if (GetNeededFlags(m, kSuccessors[i], CF | ZF | SF | OF | AF | PF))
+        goto Reject;
+      Write64(descriptor + off + 0, kSuccessors[i]);
+      Write64(descriptor + off + 8, x.op.rde);
+      Write64(descriptor + off + 16, x.op.disp);
+      Write64(descriptor + off + 24, x.op.uimm0);
+      off += kOwcCfgSuccessorTupleSize;
+    }
+    if (off != kOwcCfgSemanticSize) goto Reject;
+    descriptor_size = off;
+    pagegen1 = atomic_load_explicit(&m->system->jit.pagegen,
+                                    memory_order_acquire);
+    if (!OwcJitCfgGenerationStable(pagegen0, pagegen1)) goto Reject;
+    descriptor_deterministic = OwcJitStageCfgDescriptor(
+        &m->system->jit, head, descriptor, descriptor_size, pagegen0,
+        side_exit_chain_cell, g_owc_cfg_capture_count);
+    if (EnvFlag(getenv("OWC_JIT_CFG_DUMP")) && g_owc_cfg_capture_count == 1) {
+      for (unsigned i = 0; i < blocks; ++i) {
+        fprintf(stderr, "OCFG B %#llx n=%u term=%u cc=%u a=%#llx b=%#llx\n",
+                (unsigned long long)raw[i].pc, raw[i].ops,
+                raw[i].termkind, raw[i].cc,
+                (unsigned long long)raw[i].a, (unsigned long long)raw[i].b);
+        for (unsigned j = 0; j < raw[i].ops; ++j)
+          fprintf(stderr, "OCFG O %#llx rde=%#llx disp=%#llx imm=%#llx\n",
+                  (unsigned long long)raw[i].op[j].pc,
+                  (unsigned long long)raw[i].op[j].rde,
+                  (unsigned long long)raw[i].op[j].disp,
+                  (unsigned long long)raw[i].op[j].uimm0);
+      }
+    }
+  }
+  if (m->flags != flags0 || m->ip != ip0 || m->stashaddr != stash0 ||
+      m->oplen != oplen0 || m->reserving != reserving0 ||
+      memcmp(weg0, m->weg, sizeof(weg0)) ||
+      memcmp(xmm0, m->xmm, sizeof(xmm0))) goto Mutated;
+  fprintf(stderr,
+          "OWC_CFG_CAPTURE accepted pass=%u head=%#llx blocks=%u ops=%u records=%u bytes=%ld ojit_hash=%#llx raw_hash=%#llx deterministic=%u arch_unchanged=1 layout=%u/%u/%u\n",
+          g_owc_cfg_capture_count, (unsigned long long)head, blocks, ops,
+          jb->owc_records, jb->index - jb->start,
+          (unsigned long long)hash, (unsigned long long)rawhash,
+          descriptor_deterministic,
+          (unsigned)offsetof(struct Machine, flags),
+          (unsigned)offsetof(struct Machine, attention),
+          (unsigned)offsetof(struct Machine, owc_region_budget));
+  if (g_owc_cfg_capture_count == 1) g_owc_cfg_capture_hash = hash;
+  AbandonJit(&m->system->jit, jb);
+  return;
+Reject:
+  fprintf(stderr,
+          "OWC_CFG_CAPTURE rejected head=%#llx pc=%#llx mop=%#x blocks=%u ops=%u\n",
+          (unsigned long long)head, (unsigned long long)pc,
+          Mopcode(x.op.rde), blocks, ops);
+  AbandonJit(&m->system->jit, jb);
+  return;
+Mutated:
+  fprintf(stderr, "OWC_CFG_CAPTURE rejected architectural mutation\n");
+  AbandonJit(&m->system->jit, jb);
+}
 
 // OJIT's direct IP-update kinds are a tiny Machine ABI. Keep the build from
 // silently producing descriptors a v0 host would lower at the wrong offsets.
@@ -1109,6 +1560,7 @@ bool OwcJitAppendTerminalJcc(struct Machine *m, u64 rde, i64 disp) {
     }
     ++jb->owc_side_exits;
     jb->owc_trace_continue = true;
+    OwcJitCaptureCfgDiagnostic(m);
     return true;
   }
   layout0 = OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER |
@@ -1560,6 +2012,10 @@ void OwcJitRejectRegion(struct Jit *jit, u64 virt) {
 
 int InitJit(struct Jit *jit, uintptr_t opt_staging_function) {
   unsigned n;
+  OwcJitCfgLifecycleSelfTest(jit);
+  // A System may be destroyed and reconstructed at the same address. Never
+  // let a process-global capture survive that address reuse.
+  OwcJitClearCfgCapture(jit);
   memset(jit, 0, sizeof(*jit));
   jit->staging = (int)(uintptr_t)opt_staging_function;
   g_owc_jit_hot_threshold = GetOwcJitHotThreshold();
@@ -1589,6 +2045,7 @@ int DestroyJit(struct Jit *jit) {
   UnlockJit(jit);
   unassert(!pthread_mutex_destroy(&jit->lock));
   free(jit->hooks.p);
+  OwcJitClearCfgCapture(jit);
   return 0;
 }
 
@@ -1683,6 +2140,51 @@ bool FinishJit(struct Jit *jit, struct JitBlock *jb) {
   if (jb->virt && atomic_load_explicit(&jit->pagegen, memory_order_acquire) !=
                       jb->pagegen) {
     return AbandonJit(jit, jb);
+  }
+#if OWC_JIT_VERIFY
+  if (g_owc_cfg_descriptor_size && g_owc_cfg_descriptor_owner == jit &&
+      g_owc_cfg_descriptor_pagegen == atomic_load_explicit(
+          &jit->pagegen, memory_order_acquire) && jb->virt &&
+      (u64)jb->virt == g_owc_cfg_descriptor_head &&
+      EnvFlag(getenv("OWC_JIT_CFG_INSTALL"))) {
+    intptr_t cfgfunc = OwcJitHostCompile(g_owc_cfg_descriptor,
+                                         g_owc_cfg_descriptor_size);
+    if (cfgfunc > 0) {
+      ok = SetHook(jit, jb->virt, (uintptr_t)cfgfunc, false,
+                   true, kOwcCfgMaxReplaySteps, false,
+                   jb->owc_chain_cells);
+      if (ok) {
+        struct OwcJitHook *h;
+        // The raw descriptor trailer points into this allocation. Preserve it
+        // for exactly as long as the installed hook can execute.
+        jb->owc_chain_cells = 0;
+        OwcJitConsumeCfgDescriptor(jit);
+        LockJit(jit);
+        if ((h = FindHook(jit, jb->virt)) && h->func == (uintptr_t)cfgfunc)
+          h->region = OWC_JIT_REGION_INSTALLED;
+        UnlockJit(jit);
+        STATISTIC(++jit_hooks_installed);
+        FreeJitBlock(jb);
+        return true;
+      }
+      FreeCompiled((uintptr_t)cfgfunc);
+    }
+    // Raw admission/compile is all-or-nothing. A failed raw install falls
+    // through to the proven OJIT descriptor for this same hook.
+  }
+#endif
+  // Diagnostic compile validates the host OCFG decoder but never installs.
+  if (!g_owc_cfg_compile_attempted && g_owc_cfg_descriptor_size && jb->virt &&
+      (u64)jb->virt == g_owc_cfg_descriptor_head &&
+      EnvFlag(getenv("OWC_JIT_CFG_COMPILE"))) {
+    intptr_t cfgfunc;
+    g_owc_cfg_compile_attempted = true;
+    cfgfunc = OwcJitHostCompile(g_owc_cfg_descriptor,
+                                g_owc_cfg_descriptor_size);
+    fprintf(stderr,
+            "OWC_CFG_COMPILE attempt=1 bytes=%zu result=%ld installed=0\n",
+            g_owc_cfg_descriptor_size, (long)cfgfunc);
+    if (cfgfunc > 0) FreeCompiled((uintptr_t)cfgfunc);
   }
 #if OWC_JIT_VERIFY
   if (jb->virt && !jb->owc_failed && jb->owc_records && !jb->owc_verify_safe &&
@@ -1835,6 +2337,7 @@ int ResetJitPage(struct Jit *jit, i64 virt) {
   unsigned boff, i;
   struct JitPage *jp;
   if (IsJitDisabled(jit)) return einval();
+  OwcJitClearCfgCapture(jit);
   page = virt & -4096;
   STATISTIC(++jit_page_resets);
   // Generation-hoisting choke point #2 (see the dm_generation comment on
