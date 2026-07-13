@@ -183,6 +183,10 @@ void OwcFlushSharedMappings(struct Machine *m) {
   OwcShmBeginCopies(m);
   for (sm = m->system->owc_shm_maps; sm; sm = sm->next) {
     OwcShmFlushOne(m, sm, sm->virt, sm->virt + sm->size);
+    // Hostfs keeps ordinary file descriptors write-cached. MAP_SHARED
+    // coherence requires the host VFS path to observe these writes before
+    // the IPC/device operation that triggered this flush continues.
+    VfsFsync(sm->fd);
   }
   OwcShmEndCopies(m);
 }
@@ -193,6 +197,7 @@ void OwcShmFlushRange(struct Machine *m, i64 virt, i64 size) {
   OwcShmBeginCopies(m);
   for (sm = m->system->owc_shm_maps; sm; sm = sm->next) {
     OwcShmFlushOne(m, sm, virt, virt + size);
+    VfsFsync(sm->fd);
   }
   OwcShmEndCopies(m);
 }
