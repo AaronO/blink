@@ -520,6 +520,8 @@ OwcImportSocketSendmsg(int32_t, const void *, int32_t, int32_t, const void *,
 __attribute__((import_module("owc"), import_name("socket_recvmsg"))) int32_t
 OwcImportSocketRecvmsg(int32_t, void *, int32_t, int32_t, void *, int32_t,
                        void *);
+__attribute__((import_module("owc"), import_name("socket_shutdown"))) int32_t
+OwcImportSocketShutdown(int32_t, int32_t);
 __attribute__((import_module("owc"), import_name("socket_close"))) int32_t
 OwcImportSocketClose(int32_t);
 __attribute__((import_module("owc"), import_name("dns_resolve"))) int32_t
@@ -604,6 +606,7 @@ ssize_t OwcSocketSendto(int, const void *, size_t, int, const void *, int);
 ssize_t OwcSocketRecvfrom(int, void *, size_t, int, void *, void *);
 ssize_t OwcSocketSendmsg(int, const struct msghdr *, int);
 ssize_t OwcSocketRecvmsg(int, struct msghdr *, int);
+int OwcSocketShutdown(int, int);
 int OwcSocketClose(int);
 int OwcDnsResolve(const char *, size_t, void *, size_t);
 int32_t __owc_napi_host_call(int32_t, uintptr_t, uint32_t, const void *);

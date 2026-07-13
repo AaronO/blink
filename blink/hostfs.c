@@ -1469,7 +1469,6 @@ ssize_t HostfsReadv(struct VfsInfo *info, const struct iovec *iov, int iovcnt) {
 ssize_t HostfsWritev(struct VfsInfo *info, const struct iovec *iov,
                      int iovcnt) {
   struct HostfsInfo *hostinfo;
-  ssize_t total = 0;
   VFS_LOGF("HostfsWritev(%p, %p, %d)", info, iov, iovcnt);
   if (info == NULL || iov == NULL) {
     return efault();
@@ -1483,13 +1482,18 @@ ssize_t HostfsWritev(struct VfsInfo *info, const struct iovec *iov,
     msg.msg_iovlen = iovcnt;
     return HostfsSendmsg(info, &msg, 0);
   }
-  for (int i = 0; i < iovcnt; ++i) {
-    ssize_t wrote = write(hostinfo->filefd, iov[i].iov_base, iov[i].iov_len);
-    if (wrote == -1) return total ? total : -1;
-    total += wrote;
-    if ((size_t)wrote != iov[i].iov_len) break;
+  if (iovcnt > 0) {
+    unsigned char *buf;
+    size_t size = OwcIovTotal(iov, iovcnt);
+    ssize_t wrote;
+    if (!size) return 0;
+    if (!(buf = (unsigned char *)malloc(size))) return enomem();
+    OwcCopyFromIov(buf, size, iov, iovcnt);
+    wrote = write(hostinfo->filefd, buf, size);
+    free(buf);
+    return wrote;
   }
-  return total;
+  return 0;
 #else
   return writev(hostinfo->filefd, iov, iovcnt);
 #endif
@@ -1951,7 +1955,9 @@ int HostfsClosedir(struct VfsInfo *info) {
 
 int HostfsBind(struct VfsInfo *info, const struct sockaddr *addr,
                socklen_t addrlen) {
+  char path[VFS_PATH_MAX];
   struct HostfsInfo *hostinfo;
+  struct sockaddr_un resolved;
   unsigned char wire[OWC_SOCKADDR_UN_LEN];
   u32 wirelen;
   VFS_LOGF("HostfsBind(%p, %p, %i)", info, addr, addrlen);
@@ -1962,7 +1968,27 @@ int HostfsBind(struct VfsInfo *info, const struct sockaddr *addr,
     return -1;
   }
   if (addr->sa_family == AF_UNIX) {
-    if (OwcSockaddrUnToWire(addr, addrlen, wire, &wirelen) == -1) return -1;
+    const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
+    if (un->sun_path[0]) {
+      // VfsBind already resolved relative names against the guest cwd and
+      // attached this socket to the resulting VFS directory/name. Use that
+      // canonical path as the OWC registry key so bind("socket") after chdir
+      // matches a later connect("/absolute/path/socket").
+      if (HostfsGetHostPath(info, path) == -1) return -1;
+      if (getenv("OWC_SOCKET_TRACE")) {
+        fprintf(stderr, "[owc] unix bind %s -> %s\n", un->sun_path, path);
+      }
+      memset(&resolved, 0, sizeof(resolved));
+      resolved.sun_family = AF_UNIX;
+      if (strlen(path) >= sizeof(resolved.sun_path)) return enametoolong();
+      strcpy(resolved.sun_path, path);
+      if (OwcSockaddrUnToWire((const struct sockaddr *)&resolved,
+                              offsetof(struct sockaddr_un, sun_path) +
+                                  strlen(resolved.sun_path) + 1,
+                              wire, &wirelen) == -1) return -1;
+    } else if (OwcSockaddrUnToWire(addr, addrlen, wire, &wirelen) == -1) {
+      return -1;
+    }
   } else {
     if (OwcSockaddrToWire(addr, addrlen, wire) == -1) return -1;
     wirelen = OWC_SOCKADDR_IN_LEN;
@@ -1980,8 +2006,10 @@ int HostfsBind(struct VfsInfo *info, const struct sockaddr *addr,
 
 int HostfsConnect(struct VfsInfo *info, const struct sockaddr *addr,
                   socklen_t addrlen) {
+  char cwd[VFS_PATH_MAX];
   int rc;
   struct HostfsInfo *hostinfo;
+  struct sockaddr_un resolved;
   unsigned char wire[OWC_SOCKADDR_UN_LEN];
   u32 wirelen;
   VFS_LOGF("HostfsConnect(%p, %p, %i)", info, addr, addrlen);
@@ -1992,7 +2020,30 @@ int HostfsConnect(struct VfsInfo *info, const struct sockaddr *addr,
     return -1;
   }
   if (addr->sa_family == AF_UNIX) {
-    if (OwcSockaddrUnToWire(addr, addrlen, wire, &wirelen) == -1) return -1;
+    const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
+    if (un->sun_path[0] && un->sun_path[0] != '/') {
+      if (!VfsGetcwd(cwd, sizeof(cwd))) return -1;
+      memset(&resolved, 0, sizeof(resolved));
+      resolved.sun_family = AF_UNIX;
+      if (snprintf(resolved.sun_path, sizeof(resolved.sun_path), "%s%s%s",
+                   cwd, !strcmp(cwd, "/") ? "" : "/", un->sun_path) >=
+          sizeof(resolved.sun_path)) {
+        return enametoolong();
+      }
+      if (getenv("OWC_SOCKET_TRACE")) {
+        fprintf(stderr, "[owc] unix connect %s -> %s\n", un->sun_path,
+                resolved.sun_path);
+      }
+      if (OwcSockaddrUnToWire((const struct sockaddr *)&resolved,
+                              offsetof(struct sockaddr_un, sun_path) +
+                                  strlen(resolved.sun_path) + 1,
+                              wire, &wirelen) == -1) return -1;
+    } else {
+      if (getenv("OWC_SOCKET_TRACE")) {
+        fprintf(stderr, "[owc] unix connect %s\n", un->sun_path);
+      }
+      if (OwcSockaddrUnToWire(addr, addrlen, wire, &wirelen) == -1) return -1;
+    }
   } else {
     if (OwcSockaddrToWire(addr, addrlen, wire) == -1) return -1;
     wirelen = OWC_SOCKADDR_IN_LEN;
@@ -2089,13 +2140,15 @@ int HostfsListen(struct VfsInfo *info, int backlog) {
 }
 
 int HostfsShutdown(struct VfsInfo *info, int how) {
-  (void)how;
+  struct HostfsInfo *hostinfo;
   if (info == NULL) return efault();
-  if (!S_ISSOCK(((struct HostfsInfo *)info->data)->mode)) {
+  hostinfo = (struct HostfsInfo *)info->data;
+  if (!S_ISSOCK(hostinfo->mode)) {
     errno = ENOTSOCK;
     return -1;
   }
-  return 0;
+  if (hostinfo->owc_dns) return eopnotsupp();
+  return OwcSocketShutdown(hostinfo->filefd, how);
 }
 
 // Wraps a HOST (TS fd-table) fd received via SCM_RIGHTS into a hostfs

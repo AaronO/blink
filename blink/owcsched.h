@@ -40,8 +40,10 @@ int OwcSchedTimerfdRead(struct Machine *, int, i64, u64,
 #ifdef OWC_WASM
 int OwcSchedReadWait(struct Machine *, int, i64, u64);
 int OwcSchedWriteWait(struct Machine *, int, i64, u64);
+int OwcSchedRecvmsgWait(struct Machine *, int, i64, int);
 int OwcSchedPollWait(struct Machine *, i64, u64, const struct timespec *, int,
                      bool, u64);
+int OwcRecvmsgFinishWait(struct Machine *, int, i64, int, i64 *);
 #endif
 
 // process lookup + signal fan-out for kill(2), pty job control (ISIG,

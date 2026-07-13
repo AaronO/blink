@@ -1126,6 +1126,10 @@ int OwcSocketListen(int fd, int backlog) {
   return OwcReturn(OwcImportSocketListen(fd, backlog));
 }
 
+int OwcSocketShutdown(int fd, int how) {
+  return OwcReturn(OwcImportSocketShutdown(fd, how));
+}
+
 int OwcSocketAccept(int fd, void *addr, void *addrlen) {
   return OwcReturn(OwcImportSocketAccept(fd, addr, addrlen));
 }

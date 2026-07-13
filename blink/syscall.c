@@ -772,6 +772,20 @@ static int OwcCloneFdTable(struct System *dst, struct System *src) {
       UNLOCK(&src->fds.lock);
       return enomem();
     }
+#ifdef OWC_WASM
+    // Cooperative fork keeps parent and child inside one wasm instance. A
+    // host-backed Fd therefore cannot reuse the exact same imported fd number:
+    // exec's CLOEXEC cleanup in the child would delete/close the parent's host
+    // table entry too. Mint a host alias, just as a real kernel creates another
+    // descriptor reference to the shared open-file description at fork.
+    if (fd->cb == &kFdCbHost && fd->socktype) {
+      int hostfd = OwcDup(fd->fildes);
+      // Some synthetic host callbacks carry socket metadata but no entry in
+      // the imported host-fd table. Preserve ShareFd's existing semantics for
+      // those rather than turning one unaliasable descriptor into fork(ENOMEM).
+      if (hostfd != -1) fd2->fildes = hostfd;
+    }
+#endif
     (void)fd2;
   }
   UNLOCK(&dst->fds.lock);
@@ -822,7 +836,25 @@ static u64 OwcCloneMemoryLeaf(struct System *dst, struct System *src,
     OwcDmSyncByte(dst, virt, out);
     return out;
   }
-  if ((page = AllocateAnonymousPage(dst)) == -1) return -1;
+  // A fork child must keep untouched anonymous reservations lazy. Direct-map
+  // parents additionally record the guest VA in PAGE_TA, which is stripped
+  // along with PAGE_DIRECT because the child is paged. Copying these entries
+  // through AllocateAnonymousPage() would eagerly materialize every byte of
+  // large PROT_NONE reservations (Wine reserves about 1.5 GiB), exhausting
+  // wasm32 memory before a vfork child can exec.
+  if ((entry & (PAGE_RSRV | PAGE_MAP)) == PAGE_RSRV) {
+    dst->vss += 1;
+    dst->memstat.reserved += 1;
+    return entry & ~(PAGE_TA | PAGE_DIRECT | PAGE_FILE);
+  }
+  if ((page = AllocateAnonymousPage(dst)) == -1) {
+#ifdef OWC_WASM
+    OwcTraceMissing("fork leaf ENOMEM at", virt);
+    OwcTraceMissing("fork leaf entry", (i64)entry);
+    OwcTraceMissing("fork leaf dst rss", (i64)dst->rss);
+#endif
+    return -1;
+  }
   dstpage = FindHostPage(page);
   if (entry & PAGE_HOST) {
     srcpage = FindHostPage(entry);
@@ -5726,17 +5758,31 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   return HandleSigpipe(m, rc, flags);
 }
 
-static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
+static i64 SysRecvmsgImpl(struct Machine *m, i32 fildes, i64 msgaddr,
+                          i32 flags, bool park) {
+  i32 linuxflags = flags;
   ssize_t rc;
   u64 iovlen;
   i64 iovaddr;
   struct Iovs iv;
   struct msghdr msg;
   bool norestart = false;
+#ifdef OWC_WASM
+  bool nonblock = false;
+  struct Fd *fd;
+#endif
   struct msghdr_linux gm;
   struct sockaddr_storage addr;
   if ((flags = XlatRecvFlags(flags)) == -1) return -1;
   if (GetNoRestart(m, fildes, &norestart) == -1) return -1;
+#ifdef OWC_WASM
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, fildes))) {
+    nonblock = (FdOflags(fd) & O_NDELAY) != 0;
+  }
+  UNLOCK(&m->system->fds.lock);
+  if (!fd) return ebadf();
+#endif
   if (CopyFromUserRead(m, &gm, msgaddr, sizeof(gm)) == -1) return -1;
   memset(&msg, 0, sizeof(msg));
   iovaddr = Read64(gm.iov);
@@ -5780,8 +5826,28 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     }
   }
   FreeIovs(&iv);
+#ifdef OWC_WASM
+  if (park && rc == -1 && errno == EAGAIN && !nonblock &&
+      !(flags & MSG_DONTWAIT) && OwcSchedIsActive()) {
+    return OwcSchedRecvmsgWait(m, fildes, msgaddr, linuxflags);
+  }
+#endif
   return rc;
 }
+
+static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
+  return SysRecvmsgImpl(m, fildes, msgaddr, flags, true);
+}
+
+#ifdef OWC_WASM
+int OwcRecvmsgFinishWait(struct Machine *m, int fildes, i64 msgaddr,
+                         int flags, i64 *out_rc) {
+  i64 rc = SysRecvmsgImpl(m, fildes, msgaddr, flags, false);
+  if (rc == -1 && errno == EAGAIN) return 0;
+  *out_rc = rc == -1 ? -(XlatErrno(errno) & 0xfff) : rc;
+  return 1;
+}
+#endif
 
 static i64 SysSendmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
                        i32 flags) {
@@ -6629,7 +6695,11 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   ssize_t (*writev_impl)(int, const struct iovec *, int);
   // RWF_NOWAIT: writev EAGAIN already surfaces to the guest (no coop park
   // on the write path), which is exactly the requested semantics.
-  if (flags & ~RWF_NOWAIT_LINUX) {
+  // RWF_NOAPPEND requests true positional-write semantics even when the open
+  // file description carries O_APPEND. VfsPwritev is positional already, so
+  // accepting the flag is sufficient here. SQLite 3.53 uses it for rollback
+  // journal headers and treats EINVAL here as SQLITE_IOERR_WRITE.
+  if (flags & ~(RWF_NOWAIT_LINUX | RWF_NOAPPEND_LINUX)) {
     LOGF("%s flags not supported yet: %#" PRIx32, "pwritev2", flags);
     return einval();
   }

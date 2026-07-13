@@ -58,6 +58,7 @@ enum OwcTaskState {
 #ifdef OWC_WASM
   kOwcTaskRead,
   kOwcTaskWrite,  // blocked pty write (reuses the read_* park fields)
+  kOwcTaskRecvmsg,
   kOwcTaskPoll,   // blocked poll()/ppoll(); re-probed by OwcPollFinishWait
 #endif
   kOwcTaskSleep,
@@ -84,6 +85,9 @@ struct OwcTask {
   int read_fd;  // also the write fd while in kOwcTaskWrite
   i64 read_addr;
   u64 read_size;
+  int recvmsg_fd;
+  i64 recvmsg_addr;
+  int recvmsg_flags;
   i64 poll_fdsaddr;
   u64 poll_nfds;
 #endif
@@ -368,6 +372,7 @@ static void OwcSchedReparentChildren(int oldppid) {
 }
 
 static void OwcSchedRecordProcessExit(struct System *s, int rc) {
+  struct OwcTask *t;
   struct OwcZombie *z;
   if (!s || s == g_owc_sched.system) return;
   OwcSchedWakeVfork(s->pid);
@@ -379,6 +384,18 @@ static void OwcSchedRecordProcessExit(struct System *s, int rc) {
   z->status = rc < 0 ? (-rc & 0x7f) : (rc & 255) << 8;
   z->next = g_owc_zombies;
   g_owc_zombies = z;
+  // Process termination also generates SIGCHLD for the parent. waitpid's
+  // zombie bookkeeping is independent of signal delivery: event-loop based
+  // supervisors (Foot, Wine, GLib) commonly block SIGCHLD and consume the
+  // siginfo through signalfd instead of calling waitpid speculatively.
+  for (t = g_owc_sched.tasks; t; t = t->next) {
+    if (t->state == kOwcTaskExited ||
+        t->machine->system->pid != z->ppid) continue;
+    EnqueueSignalInfo(t->machine, SIGCHLD_LINUX,
+                      rc < 0 ? CLD_KILLED_LINUX : CLD_EXITED_LINUX,
+                      z->pid, 0, 0, rc < 0 ? -rc : rc & 255);
+    break;
+  }
   OwcSchedReparentChildren(s->pid);
   OwcSchedWakeWaiters();
 }
@@ -392,6 +409,7 @@ static bool OwcSchedIsBlocked(const struct OwcTask *t) {
 #ifdef OWC_WASM
     case kOwcTaskRead:
     case kOwcTaskWrite:
+    case kOwcTaskRecvmsg:
     case kOwcTaskPoll:
 #endif
     case kOwcTaskSleep:
@@ -446,6 +464,13 @@ static void OwcSchedWakeExpired(void) {
       if (OwcWriteFinishWait(t->machine, t->read_fd, t->read_addr,
                              t->read_size, &write_rc)) {
         OwcSchedMakeRunnable(t, write_rc);
+      }
+    } else if (t->state == kOwcTaskRecvmsg) {
+      i64 recvmsg_rc;
+      if (OwcRecvmsgFinishWait(t->machine, t->recvmsg_fd,
+                               t->recvmsg_addr, t->recvmsg_flags,
+                               &recvmsg_rc)) {
+        OwcSchedMakeRunnable(t, recvmsg_rc);
       }
     } else if (t->state == kOwcTaskPoll) {
       rc = OwcPollFinishWait(t->machine, t->poll_fdsaddr, t->poll_nfds);
@@ -878,6 +903,22 @@ int OwcSchedWriteWait(struct Machine *m, int fildes, i64 addr, u64 size) {
   t->read_fd = fildes;
   t->read_addr = addr;
   t->read_size = size;
+  t->has_deadline = false;
+  Put64(m->ax, 0);
+  siglongjmp(m->onhalt, kOwcSchedBlock);
+}
+
+int OwcSchedRecvmsgWait(struct Machine *m, int fildes, i64 msgaddr,
+                        int flags) {
+  struct OwcTask *t;
+  if (!g_owc_sched.active || !(t = g_owc_sched.current) ||
+      t->machine != m || t->state != kOwcTaskRunning) {
+    return enosys();
+  }
+  t->state = kOwcTaskRecvmsg;
+  t->recvmsg_fd = fildes;
+  t->recvmsg_addr = msgaddr;
+  t->recvmsg_flags = flags;
   t->has_deadline = false;
   Put64(m->ax, 0);
   siglongjmp(m->onhalt, kOwcSchedBlock);
