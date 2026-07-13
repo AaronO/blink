@@ -26,6 +26,7 @@
 #include "blink/errno.h"
 #include "blink/log.h"
 #include "blink/machine.h"
+#include "blink/pml4t.h"
 #include "blink/timespec.h"
 #include "blink/vfs.h"
 
@@ -115,6 +116,7 @@ enum {
   PROCFS_PIDDIR_CWD_TYPE,
   PROCFS_PIDDIR_ROOT_TYPE,
   PROCFS_PIDDIR_MOUNTS_TYPE,
+  PROCFS_PIDDIR_MAPS_TYPE,
   PROCFS_PIDDIR_FDDIR_TYPE,
   PROCFS_PIDDIR_LAST_TYPE = PROCFS_PIDDIR_FDDIR_TYPE
 };
@@ -131,6 +133,7 @@ static ssize_t ProcfsPiddirExeReadlink(struct VfsInfo *, char **);
 static ssize_t ProcfsPiddirCwdReadlink(struct VfsInfo *, char **);
 static ssize_t ProcfsPiddirRootReadlink(struct VfsInfo *, char **);
 static int ProcfsPiddirMountsRead(struct VfsInfo *, struct ProcfsOpenFile *);
+static int ProcfsPiddirMapsRead(struct VfsInfo *, struct ProcfsOpenFile *);
 
 static struct ProcfsInfo g_defaultinfos[] = {
     [PROCFS_ROOT_INO] = {PROCFS_ROOT_INO, S_IFDIR | 0555, 0, 0,
@@ -171,6 +174,9 @@ static struct ProcfsInfo g_piddirinfos[] = {
         PROCFS_PIDDIR_TYPE] = {0, S_IFREG | 0444, 0, 0,
                                PROCFS_PIDDIR_MOUNTS_TYPE, "mounts",
                                .read = ProcfsPiddirMountsRead},
+    [PROCFS_PIDDIR_MAPS_TYPE - PROCFS_PIDDIR_TYPE] = {
+        0, S_IFREG | 0444, 0, 0, PROCFS_PIDDIR_MAPS_TYPE, "maps",
+        .read = ProcfsPiddirMapsRead},
     [PROCFS_PIDDIR_FDDIR_TYPE - PROCFS_PIDDIR_TYPE] = {0, S_IFDIR | 0555, 0, 0,
                                                        PROCFS_PIDDIR_FDDIR_TYPE,
                                                        "fd"},
@@ -694,6 +700,7 @@ static ssize_t ProcfsReadImpl(struct VfsInfo *info, void *buf, size_t len,
         ret = -1;
         break;
       }
+      if (tmpopenfile.readbufstart == tmpopenfile.readbufend) break;
     }
     if (off > 0) {
       bytestoread = MIN(off, tmpopenfile.readbufend - tmpopenfile.readbufstart);
@@ -1441,6 +1448,18 @@ static int ProcfsPiddirMountsRead(struct VfsInfo *info,
     openfile->readbufstart = 0;
     openfile->readbufend = byteswritten;
   }
+  return 0;
+}
+
+static int ProcfsPiddirMapsRead(struct VfsInfo *info,
+                                struct ProcfsOpenFile *openfile) {
+  int len;
+  (void)info;
+  openfile->readbufstart = openfile->readbufend = 0;
+  if (!g_machine) return 0;
+  len = FormatProcMapsLine(g_machine, openfile->index++, openfile->readbuf,
+                           sizeof(openfile->readbuf));
+  if (len > 0) openfile->readbufend = len;
   return 0;
 }
 

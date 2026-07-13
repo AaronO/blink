@@ -14,5 +14,6 @@ struct ContiguousMemoryRanges {
 
 int FindContiguousMemoryRanges(struct Machine *,
                                struct ContiguousMemoryRanges *);
+int FormatProcMapsLine(struct Machine *, size_t, char *, size_t);
 
 #endif /* BLINK_PML4T_H_ */

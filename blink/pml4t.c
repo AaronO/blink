@@ -18,10 +18,130 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/pml4t.h"
 
-#include <stdlib.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "blink/bus.h"
 #include "blink/endian.h"
+#include "blink/macros.h"
+
+struct ProcMapsMaker {
+  size_t want;
+  size_t line;
+  i64 start;
+  u64 flags;
+  char *buf;
+  size_t size;
+  bool active;
+  bool found;
+};
+
+static i64 ProcMapsAddress(u16 a[4]) {
+  u64 x = a[0];
+  x = (x << 9) | a[1];
+  x = (x << 9) | a[2];
+  x = (x << 9) | a[3];
+  return x << 12;
+}
+
+static void ProcMapsEnd(struct Machine *m, struct ProcMapsMaker *u, i64 end) {
+  struct FileMap *fm;
+  u64 offset = 0;
+  const char *path = "";
+  if (u->line++ == u->want) {
+    if ((fm = GetFileMap(m->system, u->start))) {
+      offset = fm->offset + u->start - fm->virt;
+      path = fm->path;
+    }
+    snprintf(u->buf, u->size,
+             "%08" PRIx64 "-%08" PRIx64 " %c%c%cp %08" PRIx64
+             " 00:00 0%s%s\n",
+             (u64)u->start, (u64)end,
+             (u->flags & PAGE_U) ? 'r' : '-',
+             (u->flags & PAGE_RW) ? 'w' : '-',
+             (u->flags & PAGE_XD) ? '-' : 'x', offset,
+             *path ? " " : "", path);
+    u->found = true;
+  }
+  u->active = false;
+}
+
+static void ProcMapsPage(struct Machine *m, struct ProcMapsMaker *u, u64 entry,
+                         u16 a[4], int pages) {
+  i64 addr = ProcMapsAddress(a);
+  u64 flags = entry & (PAGE_U | PAGE_RW | PAGE_XD | PAGE_FILE);
+  struct FileMap *fm = GetFileMap(m->system, addr);
+  struct FileMap *oldfm = u->active ? GetFileMap(m->system, u->start) : 0;
+  if (u->active && (u->flags != flags || fm != oldfm)) ProcMapsEnd(m, u, addr);
+  if (!u->active) {
+    u->active = true;
+    u->start = addr;
+    u->flags = flags;
+  }
+  (void)pages;
+}
+
+int FormatProcMapsLine(struct Machine *m, size_t line, char *buf, size_t size) {
+  u8 *pd[4];
+  u64 entry;
+  u16 i, a[4];
+  u16 range[][2] = {{256, 512}, {0, 256}};
+  struct ProcMapsMaker u = {.want = line, .buf = buf, .size = size};
+  if (!size || !m || m->metal || m->mode.omode != XED_MODE_LONG ||
+      !m->system->cr3) return 0;
+  buf[0] = 0;
+  pd[0] = GetPageAddress(m->system, m->system->cr3, true);
+  for (i = 0; i < ARRAYLEN(range) && !u.found; ++i) {
+    a[0] = range[i][0];
+    do {
+      a[1] = a[2] = a[3] = 0;
+      entry = LoadPte(pd[0] + a[0] * 8);
+      if (!(entry & PAGE_V)) {
+        if (u.active) ProcMapsEnd(m, &u, ProcMapsAddress(a));
+      } else if (entry & PAGE_PS) {
+        ProcMapsPage(m, &u, entry, a, 1 << 27);
+      } else {
+        pd[1] = GetPageAddress(m->system, entry, false);
+        do {
+          a[2] = a[3] = 0;
+          entry = LoadPte(pd[1] + a[1] * 8);
+          if (!(entry & PAGE_V)) {
+            if (u.active) ProcMapsEnd(m, &u, ProcMapsAddress(a));
+          } else if (entry & PAGE_PS) {
+            ProcMapsPage(m, &u, entry, a, 1 << 18);
+          } else {
+            pd[2] = GetPageAddress(m->system, entry, false);
+            do {
+              a[3] = 0;
+              entry = LoadPte(pd[2] + a[2] * 8);
+              if (!(entry & PAGE_V)) {
+                if (u.active) ProcMapsEnd(m, &u, ProcMapsAddress(a));
+              } else if (entry & PAGE_PS) {
+                ProcMapsPage(m, &u, entry, a, 1 << 9);
+              } else {
+                pd[3] = GetPageAddress(m->system, entry, false);
+                do {
+                  entry = LoadPte(pd[3] + a[3] * 8);
+                  if (!(entry & PAGE_V)) {
+                    if (u.active) ProcMapsEnd(m, &u, ProcMapsAddress(a));
+                  } else {
+                    ProcMapsPage(m, &u, entry, a, 1);
+                  }
+                } while (!u.found && ++a[3] != 512);
+              }
+            } while (!u.found && ++a[2] != 512);
+          }
+        } while (!u.found && ++a[1] != 512);
+      }
+    } while (!u.found && ++a[0] != range[i][1]);
+  }
+  if (u.active && !u.found) ProcMapsEnd(m, &u, 0x800000000000);
+  return u.found ? (int)strlen(buf) : 0;
+}
+
+#include <stdlib.h>
+
 #include "blink/machine.h"
 #include "blink/x86.h"
 
