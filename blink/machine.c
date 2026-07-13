@@ -2441,6 +2441,11 @@ void ExecuteInstruction(struct Machine *m) {
   unassert(m->canhalt);
   if (CanJit(m)) {
     if ((func = GetJitHook(&m->system->jit, m->ip))) {
+      if (m->owc_jit_bypass_once == m->ip) {
+        m->owc_jit_bypass_once = 0;
+        JitlessDispatch(DISPATCH_NOTHING);
+        return;
+      }
       if (IsMakingPath(m)) {
         // Stage 3b: a region trace arriving at its OWN head between
         // instructions (fall-through or absorbed backward jmp — the

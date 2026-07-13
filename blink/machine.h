@@ -666,6 +666,8 @@ struct Machine {               //
   u64 dm_generation;                     //
 #endif
 #ifdef OWC_JIT
+  // One-shot exact guest IP whose generated hook must be bypassed once.
+  u64 owc_jit_bypass_once;
   // Tier-2 region loop budget: generated region code loads this at entry and
   // exits back to the Actor after that many back edges (never written by the
   // generated code). MUST stay the LAST field — the OJIT layout ABI pins only

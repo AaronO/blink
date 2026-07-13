@@ -716,6 +716,7 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
     m->segvcode = 0;
     m->stashaddr = 0;
     m->signals = 0;
+    m->owc_jit_bypass_once = 0;
 #ifdef OWC_WASM
     memset(m->owc_signal_head, 0, sizeof(m->owc_signal_head));
     memset(m->owc_signal_tail, 0, sizeof(m->owc_signal_tail));

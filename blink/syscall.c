@@ -1007,6 +1007,7 @@ static void OwcCopyMachineForFork(struct Machine *dst, struct Machine *src,
   dst->segvcode = 0;
   dst->stashaddr = 0;
   dst->signals = 0;
+  dst->owc_jit_bypass_once = 0;
 #ifdef OWC_WASM
   memset(dst->owc_signal_head, 0, sizeof(dst->owc_signal_head));
   memset(dst->owc_signal_tail, 0, sizeof(dst->owc_signal_tail));

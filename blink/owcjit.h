@@ -41,6 +41,7 @@
 // blacklisting, so heat rebuilds the identical region as v4 (per-access
 // window/bitmap guards, no hoisting — still correct, just not hoisted).
 #define OWC_JIT_VERSION_GEN 5
+#define OWC_JIT_VERSION_DEOPT 6
 #define OWC_JIT_LAYOUT_WORDS   12
 // v2 layout appends flags/attention/region-budget offsets (words 12..14).
 #define OWC_JIT_REGION_LAYOUT_WORDS 15
@@ -51,6 +52,7 @@
 #define OWC_JIT_DM_LAYOUT_WORDS 20
 // v5 layout appends the dm_generation Machine offset (word 20).
 #define OWC_JIT_GEN_LAYOUT_WORDS 21
+#define OWC_JIT_DEOPT_LAYOUT_WORDS 22
 #define OWC_JIT_TERMINAL_JCC_LAYOUT_MARKER (1ull << 63)
 
 #ifndef OWC_JIT_HOT_THRESHOLD_DEFAULT
@@ -530,6 +532,7 @@ enum OwcJitLayoutWord {
   // form, region paths only. Machine offset of dm_generation (mirror of
   // the System's guard-hoisting generation counter).
   kOwcJitLayoutDmGeneration,
+  kOwcJitLayoutBypassOnce,
 };
 
 #ifdef OWC_JIT_MOCK

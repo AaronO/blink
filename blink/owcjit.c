@@ -307,7 +307,7 @@ void OwcJitBlockSetDm(struct JitBlock *jb, bool dm, u32 ceil) {
 }
 
 static bool OwcJitAppendLayout(struct JitBlock *jb) {
-  u32 words[OWC_JIT_GEN_LAYOUT_WORDS];
+  u32 words[OWC_JIT_DEOPT_LAYOUT_WORDS];
   size_t i, nwords, n, off;
   if (!jb || jb->owc_failed || jb->owc_records == 0xffff) {
     return FailJitBlock(jb);
@@ -365,7 +365,9 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
     if (jb->owc_region && !g_owc_host_rejects_gen) {
       words[kOwcJitLayoutDmGeneration] =
           offsetof(struct Machine, dm_generation);
-      nwords = OWC_JIT_GEN_LAYOUT_WORDS;
+      words[kOwcJitLayoutBypassOnce] =
+          offsetof(struct Machine, owc_jit_bypass_once);
+      nwords = OWC_JIT_DEOPT_LAYOUT_WORDS;
       jb->owc_gen_layout = true;
     }
   }
@@ -382,7 +384,7 @@ static bool OwcJitAppendLayout(struct JitBlock *jb) {
   jb->owc_layout_off = off;
   jb->index += n;
   jb->owc_has_layout = true;
-  Write16(jb->addr + 4, jb->owc_gen_layout ? OWC_JIT_VERSION_GEN
+  Write16(jb->addr + 4, jb->owc_gen_layout ? OWC_JIT_VERSION_DEOPT
                         : jb->owc_dm_layout  ? OWC_JIT_VERSION_DM
                         : jb->owc_mem_layout ? OWC_JIT_VERSION_MEM
                         : jb->owc_region   ? OWC_JIT_VERSION_REGION
